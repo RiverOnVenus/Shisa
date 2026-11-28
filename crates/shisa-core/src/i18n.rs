@@ -228,6 +228,7 @@ const ERROR_TEXT: &[(&str, &str)] = &[
     ),
     ("cannot start authentication", "无法启动认证，请稍后再试。"),
     ("polkit unavailable", "认证服务不可用，请稍后再试。"),
+    ("polkit error", "认证服务出错了，请稍后再试。"),
     ("grace_seconds must be at most", "宽限期超过了允许的上限。"),
     (
         "prompt_timeout_seconds must be between",
@@ -486,6 +487,20 @@ mod tests {
         assert_eq!(
             error_text("config larger than 1048576 bytes", Language::ZhCn),
             "配置文件超过了大小上限。"
+        );
+        // The daemon's authentication failures reach the settings window as
+        // one of these three, so each has to read in the interface language.
+        assert_eq!(
+            error_text("polkit unavailable", Language::ZhCn),
+            "认证服务不可用，请稍后再试。"
+        );
+        assert_eq!(
+            error_text("polkit error", Language::ZhCn),
+            "认证服务出错了，请稍后再试。"
+        );
+        assert_eq!(
+            error_text("cannot start authentication", Language::ZhCn),
+            "无法启动认证，请稍后再试。"
         );
         assert_eq!(
             error_text("file larger than 65536 bytes", Language::ZhCn),
