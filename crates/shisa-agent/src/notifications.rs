@@ -173,6 +173,16 @@ impl<S: Store> Concealer<S> {
 /// record to restore from, never changed values without one.
 fn conceal(store: &impl Store, app: &str, group: &HashMap<String, String>) -> io::Result<()> {
     if !group.contains_key(SAVED_KEY) {
+        // A value the record cannot hold would come back as Plasma's default,
+        // so the user's setting would be lost. Leave the app alone instead.
+        if let Some(key) = KEYS
+            .iter()
+            .find(|key| group.get(**key).is_some_and(|value| !recordable(value)))
+        {
+            return Err(io::Error::other(format!(
+                "{key} has a value the saved record cannot hold, leaving the app's settings alone"
+            )));
+        }
         let saved = KEYS
             .iter()
             .map(|key| format!("{key}:{}", group.get(*key).map_or(DEFAULT, String::as_str)))
@@ -219,13 +229,21 @@ fn reveal(store: &impl Store, app: &str, group: &HashMap<String, String>) -> io:
     Ok(())
 }
 
+/// Whether a value can be stored in the record and written back unchanged.
+/// KConfig reads `true`, `on`, `yes`, `1` and their opposites in any case as
+/// booleans. Anything else alphanumeric is kept as written. A separator or a
+/// KConfig escape would not survive the round trip.
+fn recordable(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// Parse the saved record. `None` when it is not one Shisa wrote.
 fn parse_saved(text: &str) -> Option<HashMap<&'static str, String>> {
     let mut saved = HashMap::new();
     for item in text.split(',') {
         let (key, value) = item.split_once(':')?;
         let key = KEYS.into_iter().find(|known| *known == key)?;
-        if !matches!(value, DEFAULT | "true" | "false") {
+        if !recordable(value) {
             return None;
         }
         saved.insert(key, value.to_string());
@@ -475,6 +493,30 @@ mod tests {
     }
 
     #[test]
+    fn other_kconfig_booleans_are_restored_as_written() {
+        let fake = Fake::with("chat", &[("ShowPopups", "1"), ("ShowBadges", "Yes")]);
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["chat"]));
+        concealer.sync(&ids(&["chat"]), &[]);
+        assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("false"));
+        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("1"));
+        assert_eq!(fake.value("chat", "ShowBadges").as_deref(), Some("Yes"));
+        assert_eq!(fake.value("chat", "ShowInHistory"), None);
+        assert_eq!(fake.value("chat", SAVED_KEY), None);
+    }
+
+    #[test]
+    fn a_value_the_record_cannot_hold_leaves_the_app_alone() {
+        let fake = Fake::with("chat", &[("ShowPopups", "tr ue")]);
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["chat"]));
+        concealer.sync(&ids(&["chat"]), &[]);
+        assert!(fake.writes.borrow().is_empty());
+        assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("tr ue"));
+    }
+
+    #[test]
     fn a_value_the_user_changed_while_hidden_is_kept() {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
@@ -598,7 +640,9 @@ mod tests {
     fn saved_records_are_parsed_strictly() {
         assert!(parse_saved("ShowPopups:default,ShowInHistory:true,ShowBadges:false").is_some());
         assert!(parse_saved("ShowPopups:default,ShowInHistory:true").is_none());
-        assert!(parse_saved("ShowPopups:maybe,ShowInHistory:true,ShowBadges:false").is_none());
+        assert!(parse_saved("ShowPopups:1,ShowInHistory:Yes,ShowBadges:off").is_some());
+        assert!(parse_saved("ShowPopups:a b,ShowInHistory:true,ShowBadges:false").is_none());
+        assert!(parse_saved("ShowPopups:,ShowInHistory:true,ShowBadges:false").is_none());
         assert!(parse_saved("Other:true,ShowInHistory:true,ShowBadges:false").is_none());
         assert!(parse_saved("").is_none());
     }
