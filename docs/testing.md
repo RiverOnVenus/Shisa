@@ -52,6 +52,21 @@ These are the checks the matrix does not cover. A green cell is not a full verif
 - **Notification hiding.** Removing the package while an app is hidden leaves its switches off, because the removal script does not edit a user's home and only asks for the app to be unlocked first. The DEB and RPM recommendations `libkf6config-bin` and `kf6-kconfig` were not checked against the distribution archives.
 - **Restore close timing.** The last-restore confirmation and the 560 ms close are covered by `Restore.test.js`. The real panel was opened empty. Restoring a hidden window from the worktree build was not exercised.
 
+## Simulating an app's notification
+
+A live check of notification hiding does not need the app to send anything. Plasma matches a notification to its app through the `desktop-entry` hint, so `notify-send` can deliver one as any installed app:
+
+```sh
+notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "内容"
+```
+
+- The id is the desktop entry id without the `.desktop` suffix, the same id the policy file uses. `shisa status` and `ListApps` print it.
+- `-t 0` keeps the popup until it is dismissed, which leaves time to look at the screen.
+- One call covers the three switches at once, because popups, the history, and badges all read the same group. Check the popup on screen and the entry in the notification applet.
+- Plasma trusts the hint, so the check also fails loudly in the useful direction: a notification sent with the id of an app that has the option off pops up, which shows the popup channel is working and the hidden one is not just a silent desktop.
+- `grep -A6 '<id>' ~/.config/plasmanotifyrc` shows whether the agent has the record and the three false switches at that moment. Watching that group with `sed -n '/^\[Applications\]\[<id>\]$/,/^$/p'` in a loop records the transitions of a lock or a restore without watching the screen.
+- A missing, unknown, or wrong id leaves the switches untouched, so such a notification always shows. Use it as a control when a hidden notification also fails to appear.
+
 ## Verification log
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. The subsystem references linked at the end carry the full detail.
