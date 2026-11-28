@@ -109,6 +109,10 @@ const LOCKED_ICON: &str = "shisa-tray-locked-symbolic";
 /// within its grace period, whether its window is concealed or not.
 const RESTORABLE_ICON: &str = "shisa-tray-restorable-symbolic";
 const NOTIFY_SERVICE: &str = "org.freedesktop.Notifications";
+/// How long one read of the daemon may take on the action thread, which also
+/// serves the tray menu and the restore panel. A hung shisad must not hold
+/// those behind a call that zbus never times out on its own.
+const DAEMON_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the desktop keeps a lock result notification on screen. A
 /// result that still needs attention stays longer.
 const NOTIFY_TIMEOUT_MS: i32 = 5_000;
@@ -246,7 +250,13 @@ impl TicketReader {
     /// fallback, the same decision `ticket_poll` makes.
     fn read(&mut self, hidden: &HashMap<String, u32>) -> Option<TicketCounts> {
         if self.0.is_none() {
-            self.0 = Connection::system().ok();
+            // This read runs on the action thread, which also serves the tray
+            // and the restore panel, under the same lock as the ticket poll
+            // and the refresh. The connection's default timeout would hold
+            // all of them for seconds when shisad hangs.
+            self.0 = zbus::blocking::connection::Builder::system()
+                .and_then(|builder| builder.method_timeout(DAEMON_READ_TIMEOUT).build())
+                .ok();
         }
         let apps = self
             .0
@@ -286,10 +296,12 @@ fn apply_hidden_windows(
 }
 
 /// How long a ticket grant may take to show its window. One revision load can
-/// wait up to 1.2 seconds for the script acknowledgement, and the script polls
-/// every 250 milliseconds. The hold only suppresses the ticket color, and a
-/// hidden report that brings the window back ends it sooner.
-const TICKET_GRANT_HOLD: Duration = Duration::from_secs(3);
+/// wait up to `SCRIPT_START_TIMEOUT` (3 seconds) for the script
+/// acknowledgement, and the script polls every 250 milliseconds. The hold must
+/// outlast both, or the ring would fall back to its ticket color in the middle
+/// of a restore. It only suppresses the color, and a hidden report that brings
+/// the window back ends it sooner.
+const TICKET_GRANT_HOLD: Duration = Duration::from_secs(4);
 
 /// Remember a ticket grant that should bring its window back. Only an app the
 /// script still reports hidden needs the hold: a grant for a window that is
