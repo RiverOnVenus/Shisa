@@ -1515,13 +1515,15 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
         let allowed = manager.window_states().ok()?;
         let read = notifications::next_read();
         let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
-        fresh_allowed = Some((read, allowed));
+        fresh_allowed = Some((read, protected, allowed));
         Some(shown)
     })();
     // Unhide sends no StateChanged, so no refresh brings the notifications
-    // back. Apply the allowance this restore just read.
-    if let Some((read, allowed)) = fresh_allowed {
-        notifications::sync_allowed(read, &allowed);
+    // back. Apply the state this restore just read. It carries the protected
+    // apps too: a newer read replaces the older one whole, so a refresh that
+    // found a new app and lost the race cannot leave it out.
+    if let Some((read, protected, allowed)) = fresh_allowed {
+        notifications::sync(read, &protected, &allowed);
     }
     if confirmed != Some(true) {
         notify(

@@ -66,11 +66,6 @@ pub fn sync(read: u64, protected: &[String], allowed: &[String]) {
     CONCEALER.lock().unwrap().sync(read, protected, allowed);
 }
 
-/// See [`Concealer::sync_allowed`].
-pub fn sync_allowed(read: u64, allowed: &[String]) {
-    CONCEALER.lock().unwrap().sync_allowed(read, allowed);
-}
-
 /// See [`Concealer::covers`].
 pub fn covers() -> bool {
     CONCEALER.lock().unwrap().covers()
@@ -156,16 +151,6 @@ impl<S: Store> Concealer<S> {
         self.apply();
     }
 
-    /// Repeat the last sync with a new window state, for a restore that
-    /// changed the allowance without a full refresh.
-    pub fn sync_allowed(&mut self, read: u64, allowed: &[String]) {
-        if self.stale(read) {
-            return;
-        }
-        self.allowed = Some(allowed.to_vec());
-        self.apply();
-    }
-
     fn stale(&mut self, read: u64) -> bool {
         if read < self.read {
             debug!(read, last = self.read, "dropping an older window state");
@@ -196,6 +181,16 @@ impl<S: Store> Concealer<S> {
         let empty = HashMap::new();
         let mut applied = true;
         for app in &hidden {
+            // KConfig escapes such a group name and `parse_groups` cannot
+            // read it back, so the record could never be found to restore.
+            if !plain_group_name(app) {
+                warn!(
+                    app,
+                    "the app id needs escaping in plasmanotifyrc, leaving its notifications alone"
+                );
+                applied = false;
+                continue;
+            }
             if let Err(e) = conceal(&self.store, app, groups.get(*app).unwrap_or(&empty)) {
                 warn!(app, "hiding notifications: {e}");
                 applied = false;
@@ -318,6 +313,11 @@ fn parse_saved(text: &str) -> Option<HashMap<&'static str, String>> {
     (saved.len() == KEYS.len()).then_some(saved)
 }
 
+/// Whether KConfig writes the id as a group name without escaping it.
+fn plain_group_name(app: &str) -> bool {
+    !app.is_empty() && !app.contains(['[', ']', '\\']) && !app.chars().any(char::is_control)
+}
+
 /// Read the `[Applications][<id>]` groups of a KConfig file. Keys with a
 /// locale suffix and group names KConfig had to escape are not Shisa's and
 /// are skipped.
@@ -333,7 +333,7 @@ pub fn parse_groups(text: &str) -> Groups {
             current = line
                 .strip_prefix("[Applications][")
                 .and_then(|rest| rest.strip_suffix(']'))
-                .filter(|id| !id.is_empty() && !id.contains(['[', ']', '\\']))
+                .filter(|id| plain_group_name(id))
                 .map(str::to_string);
             continue;
         }
@@ -712,12 +712,12 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_through_sync_allowed_reuses_the_last_refresh() {
+    fn a_restore_shows_the_notifications_again() {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
         concealer.sync(19, &ids(&["chat"]), &[]);
-        concealer.sync_allowed(20, &ids(&["chat"]));
+        concealer.sync(20, &ids(&["chat"]), &ids(&["chat"]));
         assert!(fake.keys("chat").is_empty());
     }
 
@@ -729,10 +729,21 @@ mod tests {
         // A restore read the allowance first, then a lock read the newer
         // state and published before the restore did.
         concealer.sync(20, &ids(&["chat"]), &[]);
-        concealer.sync_allowed(19, &ids(&["chat"]));
+        concealer.sync(19, &ids(&["chat"]), &ids(&["chat"]));
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("false"));
         concealer.sync(21, &ids(&["chat"]), &ids(&["chat"]));
         assert!(fake.keys("chat").is_empty());
+    }
+
+    #[test]
+    fn an_app_id_kconfig_would_escape_is_left_alone() {
+        let fake = Fake::default();
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["a]b"]));
+        concealer.sync(1, &ids(&["a]b"]), &[]);
+        assert!(fake.writes.borrow().is_empty());
+        assert!(!concealer.covers());
+        assert!(parse_groups("[Applications][a\\x5db]\nShowPopups=false\n").is_empty());
     }
 
     #[test]
@@ -819,7 +830,7 @@ mod tests {
             group.get(SAVED_KEY).map(String::as_str),
             Some("ShowPopups:default,ShowInHistory:default,ShowBadges:default")
         );
-        concealer.sync_allowed(25, &ids(&["org.example.Chat"]));
+        concealer.sync(25, &ids(&["org.example.Chat"]), &ids(&["org.example.Chat"]));
         assert!(PlasmaStore::at(&dir).read().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
