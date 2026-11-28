@@ -223,6 +223,20 @@ async fn app_config(app_id: String) -> R<(u64, bool, bool, u64)> {
     manager.app_config(&app_id).await.map_err(err)
 }
 
+/// Whether the app's notifications follow its hidden windows. `None` when
+/// the daemon predates the option, so the page leaves the switch out instead
+/// of offering a change the daemon would refuse.
+#[tauri::command]
+async fn hide_notifications(app_id: String) -> R<Option<bool>> {
+    let conn = zbus::Connection::system().await.map_err(err)?;
+    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    match manager.hide_notifications().await {
+        Ok(apps) => Ok(Some(apps.contains(&app_id))),
+        Err(error) if method_unavailable(&error) => Ok(None),
+        Err(error) => Err(err(error)),
+    }
+}
+
 #[tauri::command]
 async fn global_config() -> R<(u64, bool, u64)> {
     let conn = zbus::Connection::system().await.map_err(err)?;
@@ -305,6 +319,20 @@ async fn set_relock(bus: State<'_, Bus>, app_id: String, seconds: u64) -> R<()> 
             &app_id,
             "relock_after_unfocus_seconds",
             zbus::zvariant::Value::from(seconds),
+        )
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_hide_notifications(bus: State<'_, Bus>, app_id: String, on: bool) -> R<()> {
+    let conn = bus.connection().await?;
+    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    manager
+        .set_option(
+            &app_id,
+            "hide_notifications",
+            zbus::zvariant::Value::from(on),
         )
         .await
         .map_err(err)
@@ -1052,6 +1080,8 @@ fn main() {
             set_grace,
             set_autostart,
             set_relock,
+            hide_notifications,
+            set_hide_notifications,
             set_paths,
             set_clear_on_lock,
             set_prompt_timeout,
