@@ -1584,6 +1584,7 @@ fn walk_desktop_files(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
         Err(_) => return false,
     };
+    let mut complete = true;
     for entry in entries.flatten() {
         if *visited >= limit {
             return false;
@@ -1595,23 +1596,27 @@ fn walk_desktop_files(
         // directory. A symlinked desktop file itself is still read.
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         if is_dir {
-            if depth < 3
-                && !walk_desktop_files(
+            if depth < 3 {
+                if !walk_desktop_files(
                     &path,
                     &format!("{prefix}{name}-"),
                     out,
                     depth + 1,
                     visited,
                     limit,
-                )
-            {
-                return false;
+                ) {
+                    complete = false;
+                }
+            } else {
+                // The depth limit skipped this subtree, so the scan was
+                // partial even with entry budget left.
+                complete = false;
             }
         } else if let Some(id) = name.strip_suffix(".desktop") {
             out.push((format!("{prefix}{id}"), path));
         }
     }
-    true
+    complete
 }
 
 fn all_desktop_files(env: &Env) -> Vec<(String, PathBuf)> {
@@ -2622,6 +2627,28 @@ mod tests {
             "a missing applications directory must count as empty, not truncated"
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_subtree_beyond_the_scan_depth_marks_the_scan_incomplete() {
+        let fx = fixture("scan-depth");
+        let apps = fx.env.data_dirs[0].join("applications");
+        let deep = apps.join("d0/d1/d2/d3");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(
+            deep.join("deep.desktop"),
+            "[Desktop Entry]\nName=Deep\nExec=deep\n",
+        )
+        .unwrap();
+        fs::write(
+            apps.join("d0/d1/d2/visible.desktop"),
+            "[Desktop Entry]\nName=Visible\nExec=visible\n",
+        )
+        .unwrap();
+        let (files, complete) = all_desktop_files_with(&fx.env, MAX_ENTRIES);
+        assert!(!complete, "a skipped subtree must mark the scan incomplete");
+        assert!(files.iter().any(|(id, _)| id == "d0-d1-d2-visible"));
+        assert!(!files.iter().any(|(id, _)| id.contains("deep")));
     }
 
     #[test]
