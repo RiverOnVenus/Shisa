@@ -699,6 +699,15 @@ fn portable_target_file(target: &str, app_id: &str, overlay: bool, env: &Env) ->
     };
     let path = Path::new(target);
     if path.is_absolute() {
+        // Portable's /usr/bin is an overlay, and the app-private bin layer
+        // sits above the host directory. An absolute target under /usr/bin
+        // starts the private file when it exists, just like a bare name.
+        if overlay
+            && let Ok(rest) = path.strip_prefix("/usr/bin")
+            && let Some(private) = portable_private_file(app_id, rest, env)
+        {
+            return markable(canonical_file(&private));
+        }
         return markable(canonical_file(path));
     }
     // A bare name is looked up in the sandbox's PATH. A relative path with a
@@ -707,24 +716,46 @@ fn portable_target_file(target: &str, app_id: &str, overlay: bool, env: &Env) ->
     if target.contains('/') || !single_component(target) {
         return None;
     }
-    if overlay
-        && single_component(app_id)
-        && let Some(system) = env.portable_roots.last()
-    {
-        let private = system.join(app_id).join("bin").join(target);
-        if private.symlink_metadata().is_ok() {
-            // Portable puts the app's private binaries above the host
-            // /usr/bin. The entry shadowed here stays in effect even when it
-            // cannot be executed, so a usable PATH file must not be marked in
-            // its place.
-            return markable(canonical_file(&private));
-        }
+    if overlay && let Some(private) = portable_private_file(app_id, Path::new(target), env) {
+        // The entry shadowed here stays in effect even when it cannot be
+        // executed, so a usable PATH file must not be marked in its place.
+        return markable(canonical_file(&private));
     }
     markable(
         env.path
             .iter()
             .find_map(|directory| canonical_file(&directory.join(target))),
     )
+}
+
+/// The app-private entry Portable's /usr/bin overlay puts above the host file.
+/// `Some` means the entry exists, even when it cannot be executed.
+fn portable_private_file(app_id: &str, relative: &Path, env: &Env) -> Option<PathBuf> {
+    if !single_component(app_id) {
+        return None;
+    }
+    let relative = normal_relative(relative)?;
+    let private = env
+        .portable_roots
+        .last()?
+        .join(app_id)
+        .join("bin")
+        .join(relative);
+    private.symlink_metadata().ok().map(|_| private)
+}
+
+/// A relative path made only of normal components. None for an empty path, a
+/// root, a parent directory, or a current-directory component, so a target
+/// cannot leave Portable's private bin directory.
+fn normal_relative(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 /// One normal path component, which Portable uses as an app id.
@@ -2170,6 +2201,32 @@ mod tests {
         assert_eq!(
             resolved.notes,
             vec![Note::PortableEntryMissing("com.example.app".into())]
+        );
+    }
+
+    #[test]
+    fn an_absolute_target_under_usr_bin_uses_the_portable_overlay() {
+        let fx = fixture("portable-absolute-overlay");
+        let portable = binary(&fx, "portable");
+        let private = fx.env.portable_roots[1].join("com.example.app/bin/run-app");
+        executable_at(&private);
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            &portable_body("com.example.app", Path::new("/usr/bin/run-app"), true),
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        assert_eq!(
+            resolve("com.example.app", &fx.env).unwrap().paths,
+            vec![fs::canonicalize(&private).unwrap()]
         );
     }
 
