@@ -1039,8 +1039,10 @@
       <span class="brand" data-tauri-drag-region>
         <svg class="logo" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
           <ellipse cx="8" cy="8" rx="6" ry="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-          <circle cx="8" cy="6.93" r="2.08" fill="currentColor"/>
-          <path d="M7.37 8.3L8.63 8.3L8.98 12.47L7.02 12.47Z" fill="currentColor"/>
+          <g class="keyhole">
+            <circle cx="8" cy="6.7" r="2.4"/>
+            <path d="M7.05 8.1L8.95 8.1L9.3 12.25L6.7 12.25Z"/>
+          </g>
         </svg>
         <span>Shisa</span>
       </span>

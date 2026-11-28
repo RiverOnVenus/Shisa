@@ -60,6 +60,13 @@ The log keeps the results that the matrix cannot show, grouped by the build that
 - The Arch archive held 58 entries and its metadata reports 0.1.9-1 from `Shisa GitHub Actions`. The DEB control reports 0.1.9-1. The RPM payload carries the four binaries and both units. The generated release notes name PRs #43 and #44, and the release PR was omitted by `skip-changelog`.
 - The release PR's `rust` and `frontend` checks passed. Local pre-release checks passed with 221 workspace tests, 37 KWin script tests, 10 Node and 31 vitest frontend tests, 8 Tauri tests, three formatting checks, and workspace Clippy. The Fedora and Debian live KDE checks are still pending.
 
+### 2026-11-28 — Settings brand keyhole
+
+- The sidebar logo changed from an all-`currentColor` keyhole to the app tile's split: ring in the text color, keyhole in `--brand`. The keyhole grew from a 2.08px to a 2.4px radius and from a 1.96px to a 2.6px stem base so the color survives 16px, keeping 1px to the ring's inner edge. `--brand` is `#b4462e` in the light theme and `#d9765a` in the dark theme.
+- Contrast against the sidebar grounds: `#b4462e` on `#f4f4f6` is 4.96:1, `#d9765a` on `#1a1a1e` is 5.53:1, and the unchanged `#b4462e` on the dark ground is 3.19:1.
+- `npm test` in `gui/shisa-settings` passed 10 Node and 31 vitest tests. `npm run build` transformed 134 modules and wrote a 19.61 kB stylesheet and a 136.92 kB script.
+- Not run: the live settings window. The mark was reviewed as a 16px render in both themes, not in the installed window or in a Wayland session.
+
 ### 2026-11-28 — Portable targets and window aliases
 
 - `cargo test --workspace --locked` passed 234 with 90 filtered across 22 suites, including the new Portable resolver and `window_aliases` tests. `node --test crates/shisa-agent/tests/gate_script.test.mjs` passed 40. `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` were clean.

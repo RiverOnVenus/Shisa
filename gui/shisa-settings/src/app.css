@@ -12,6 +12,9 @@
   --muted: #6b6b73;
   --ctl-fg: #63636b;
   --accent: #4f46e5;
+  /* The app tile's vermilion. It stays outside the four tray state colors,
+     so the logo never reads as a status. */
+  --brand: #b4462e;
   --green: #189a58;
   --green-soft: #e4f6ec;
   --red: #d64545;
@@ -60,6 +63,9 @@
   --muted: #9c9ca6;
   --ctl-fg: #a1a1aa;
   --accent: #a5b4fc;
+  /* The dark theme lifts the vermilion: #b4462e reaches only 3.19:1 on --bg
+     and would grey out at 16px. */
+  --brand: #d9765a;
   --green: #6fd99b;
   --green-soft: #1e3a2b;
   --red: #f28b82;
@@ -235,6 +241,12 @@ input:focus-visible {
 .brand .logo {
   display: block;
   color: var(--fg);
+}
+
+/* The ring follows the text color, the keyhole carries the brand, matching
+   the app tile. The keyhole leaves 1px to the ring's inner edge. */
+.brand .logo .keyhole {
+  fill: var(--brand);
 }
 
 .side-scroll {
