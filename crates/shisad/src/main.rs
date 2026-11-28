@@ -1153,6 +1153,7 @@ mod tests {
                     grace: Duration::from_secs(300),
                     autostart: false,
                     relock: Duration::ZERO,
+                    hide_notifications: false,
                     paths: Vec::new(),
                     effective: Vec::new(),
                     files: Vec::new(),

@@ -651,6 +651,17 @@ impl ManagerIface {
         Ok(self.state.lock().unwrap().relock_seconds(uid))
     }
 
+    /// Apps whose notifications the session agent hides while their windows
+    /// are hidden. Apps with the option off are left out.
+    async fn hide_notifications(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<Vec<String>> {
+        let uid = caller_uid(conn, &hdr).await?;
+        Ok(self.state.lock().unwrap().hide_notifications(uid))
+    }
+
     /// Global grace period, whether the screen lock drops tickets, and the
     /// wait limit for the settings window.
     async fn global_config(
@@ -699,6 +710,7 @@ impl ManagerIface {
 
     /// Change one option. An empty app id addresses the user's global
     /// settings. Supported keys: grace_seconds, autostart, paths,
+    /// relock_after_unfocus_seconds, hide_notifications,
     /// clear_on_screen_lock, prompt_timeout_seconds.
     async fn set_option(
         &self,
@@ -718,7 +730,10 @@ impl ManagerIface {
         // otherwise the authentication box would name one app while the change
         // lands in the global section (docs/subsystems/configuration.md).
         let global_only = matches!(key, "clear_on_screen_lock" | "prompt_timeout_seconds");
-        let app_only = matches!(key, "autostart" | "paths" | "relock_after_unfocus_seconds");
+        let app_only = matches!(
+            key,
+            "autostart" | "paths" | "relock_after_unfocus_seconds" | "hide_notifications"
+        );
         if (app_id.is_empty() && app_only) || (!app_id.is_empty() && global_only) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "option {key} does not apply to {}",
@@ -901,6 +916,10 @@ fn parse_option(key: &str, value: &zbus::zvariant::Value<'_>) -> zbus::fdo::Resu
         "relock_after_unfocus_seconds" => seconds(value).map(Change::Relock).ok_or_else(invalid),
         "clear_on_screen_lock" => match value {
             Value::Bool(on) => Ok(Change::ClearOnLock(*on)),
+            _ => Err(invalid()),
+        },
+        "hide_notifications" => match value {
+            Value::Bool(on) => Ok(Change::HideNotifications(*on)),
             _ => Err(invalid()),
         },
         "paths" => {
