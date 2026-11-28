@@ -46,18 +46,18 @@ Bind `shisa lock` to a KDE keyboard shortcut for the same manual lock from the k
 
 The Shisa tray icon is a keyhole inside a ring, and the ring carries the state:
 
-|                                   Icon                                    | Color | Meaning                                                                         |
-| :-----------------------------------------------------------------------: | ----- | ------------------------------------------------------------------------------- |
-|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | Green | No hidden windows and no app in its grace period                                |
-|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | Blue  | There are hidden windows and no app in its grace period                        |
-| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | Amber | At least one protected app can launch or restore without the password           |
-|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | Red   | shisad is offline                                                               |
+|                                   Icon                                    | Color | Meaning                                                               |
+| :-----------------------------------------------------------------------: | ----- | --------------------------------------------------------------------- |
+|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | Green | No hidden windows and no app in its grace period                      |
+|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | Blue  | There are hidden windows and no app in its grace period               |
+| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | Amber | At least one protected app can launch or restore without the password |
+|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | Red   | shisad is offline                                                     |
 
 Closing a protected app's last window drops its window permission. A reopen inside the grace period still asks no password, and a later one goes through Shisa's restore panel. The tooltip says how many hidden apps are password-free and how many apps can still launch without the password in their grace period.
 
 ## Protection scope
 
-Launch authentication covers only protected entry points that are active. Apps running under the same account can still read application data, which is not encrypted, or interfere with window hiding. Hiding covers windows only, so notifications from hidden apps still appear and the notification history can still be opened.
+Launch authentication covers only protected entry points that are active. Flatpak deployments and Portable configurations are resolved to the program the sandbox actually starts. A copied binary, a direct call to the sandbox runtime, or a configuration the resolver cannot read stays outside that coverage. Apps running under the same account can still read application data, which is not encrypted, or interfere with window hiding. Hiding covers windows only, so notifications from hidden apps still appear and the notification history can still be opened.
 
 See the [threat model](docs/architecture.md#threat-model) for the situations Shisa covers and the ones it does not.
 

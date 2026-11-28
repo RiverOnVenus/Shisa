@@ -476,6 +476,49 @@ fn hide_reports_the_ticket_it_keeps() {
 }
 
 #[test]
+fn a_refused_launch_reaches_the_agent() {
+    let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _bus = PrivateBus::start("launch-refused");
+    let state = state();
+    let (_events, tx) = start_daemon(state);
+
+    let observer = Connection::system().unwrap();
+    ManagerProxyBlocking::new(&observer)
+        .unwrap()
+        .register_agent()
+        .unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (signal_tx, signal_rx) = mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let agent = ManagerProxyBlocking::new(&observer).unwrap();
+        let mut signals = agent.receive_launch_refused().unwrap();
+        ready_tx.send(()).unwrap();
+        let seen = signals.next().map(|signal| signal.args().unwrap().app_id);
+        let _ = signal_tx.send(seen);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // The match rule reaches the bus asynchronously. Send until the observer
+    // sees the signal.
+    let seen = loop {
+        tx.send(Msg::LaunchRefused {
+            uid: uid(),
+            app: "app".into(),
+        })
+        .unwrap();
+        match signal_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Some(seen)) => break seen,
+            Ok(None) => panic!("the signal stream ended"),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(e) => panic!("no LaunchRefused arrived: {e}"),
+        }
+    };
+    assert_eq!(seen, "app");
+    watcher.join().unwrap();
+}
+
+#[test]
 fn unlock_waits_for_authentication_and_rejects_unknown_apps() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
     let _bus = PrivateBus::start("unlock");

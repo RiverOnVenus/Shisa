@@ -138,6 +138,12 @@ pub trait Manager {
     #[zbus(signal)]
     fn state_changed(&self, app_id: String, unlocked: bool) -> zbus::Result<()>;
 
+    /// A launch was refused after authentication, or a waiting launch was
+    /// revoked. The agent stops a Portable sandbox the denied exec left
+    /// behind, so a retry can start the target again.
+    #[zbus(signal)]
+    fn launch_refused(&self, app_id: String) -> zbus::Result<()>;
+
     /// The screen unlocked and the window layer has to be reapplied.
     #[zbus(signal)]
     fn session_unlocked(&self) -> zbus::Result<()>;

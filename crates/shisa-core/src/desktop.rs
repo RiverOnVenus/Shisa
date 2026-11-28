@@ -24,6 +24,11 @@ pub struct Env {
     pub path: Vec<PathBuf>,
     /// Flatpak installation roots, each containing `app/<id>/current/active`.
     pub flatpak_roots: Vec<PathBuf>,
+    /// Portable configuration roots, each containing `<id>/config.toml`, in
+    /// lookup order. The last one is the system installation, whose `bin`
+    /// directory Portable lays over `/usr/bin` for an app that enables
+    /// `exec.overlay`.
+    pub portable_roots: Vec<PathBuf>,
     /// Set when another process reads on behalf of this account: its uid and
     /// home directory. Files outside the system directories must then belong
     /// to the account.
@@ -194,6 +199,11 @@ impl Env {
                 dirs.push(dir);
             }
         }
+        // Portable checks the user configuration before the system one.
+        let portable_roots = vec![
+            config_home.join("portable/info"),
+            PathBuf::from("/usr/lib/portable/info"),
+        ];
         Env {
             data_dirs: dirs,
             path: path
@@ -203,6 +213,7 @@ impl Env {
                 .filter(|p| p.is_absolute())
                 .collect(),
             flatpak_roots,
+            portable_roots,
             owner: None,
             config_home,
             locale: None,
@@ -316,6 +327,8 @@ pub enum Note {
     SharedRuntime(PathBuf),
     /// The Flatpak entry binary could not be found.
     FlatpakEntryMissing(String),
+    /// Portable's configuration or the target it names could not be resolved.
+    PortableEntryMissing(String),
     /// The command could not be found at all.
     CommandNotFound(String),
 }
@@ -339,6 +352,12 @@ impl Note {
             (Note::FlatpakEntryMissing(id), Language::En) => {
                 format!("The entry binary for {id} was not found, so it is not covered.")
             }
+            (Note::PortableEntryMissing(id), Language::ZhCn) => {
+                format!("{id} 的 Portable 配置或目标解析不到，覆盖不到。")
+            }
+            (Note::PortableEntryMissing(id), Language::En) => format!(
+                "The Portable configuration or target for {id} could not be resolved, so it is not covered."
+            ),
             (Note::CommandNotFound(c), Language::ZhCn) => {
                 format!("找不到命令 {c}，覆盖不到。")
             }
@@ -422,6 +441,89 @@ pub fn display_name(app_id: &str, env: &Env) -> String {
     app_id.to_string()
 }
 
+/// Window identifiers KWin can report for the given apps, mapped to the app
+/// id. KWin reports a Wayland window's own `app_id` (or an X11 window's
+/// `WM_CLASS`), which is not always the desktop file id. `StartupWMClass` is
+/// the desktop entry's declared mapping for that case. Portable 20.2 on KWin
+/// 6.8.3 already reported the full desktop id, so this is a fallback for
+/// versions that report a shorter name.
+///
+/// The first desktop file for an id wins, as in [`installed`]. An identifier
+/// that is another installed app's id, or that two apps claim as
+/// `StartupWMClass`, is dropped instead of hiding one app's windows under the
+/// other's lock, even when only one of them is protected. A scan that stops
+/// at the byte budget returns no aliases: a partial table cannot tell which
+/// identifiers are ambiguous.
+pub fn window_aliases(app_ids: &[String], env: &Env) -> Vec<(String, String)> {
+    if app_ids.is_empty() {
+        return Vec::new();
+    }
+    let wanted: HashSet<&str> = app_ids.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut desktop_ids: HashSet<String> = HashSet::new();
+    let mut claims: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut bytes = 0usize;
+    for (id, path) in all_desktop_files(env) {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        // A window can report any desktop id as its class, including one
+        // whose file is hidden or unreadable. Collected before the read so a
+        // truncated or unreadable entry still blocks an alias.
+        desktop_ids.insert(id.clone());
+        let Ok(text) = env.read(&path) else { continue };
+        bytes += text.len();
+        if bytes > MAX_SCAN_BYTES {
+            return Vec::new();
+        }
+        if is_hidden(&text) {
+            continue;
+        }
+        let Some(class) = startup_wm_class(&text) else {
+            continue;
+        };
+        if class.is_empty() || class == id {
+            continue;
+        }
+        claims.entry(class).or_default().insert(id);
+    }
+    let mut aliases = Vec::new();
+    for (class, apps) in claims {
+        if apps.len() != 1 || desktop_ids.contains(&class) {
+            continue;
+        }
+        let Some(app) = apps.into_iter().next() else {
+            continue;
+        };
+        if wanted.contains(app.as_str()) {
+            aliases.push((class, app));
+        }
+    }
+    aliases.sort();
+    aliases
+}
+
+/// `StartupWMClass` from the main group.
+fn startup_wm_class(text: &str) -> Option<String> {
+    let mut group = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            group = name.to_string();
+            continue;
+        }
+        if group != "Desktop Entry" {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "StartupWMClass"
+        {
+            return Some(decode_escapes(value.trim()));
+        }
+    }
+    None
+}
+
 /// `Icon` from the main group.
 fn desktop_icon(text: &str) -> String {
     let mut group = String::new();
@@ -472,20 +574,160 @@ fn is_application(text: &str) -> bool {
     kind.as_deref().map_or(has_exec, |k| k == "Application") && has_exec && !no_display && !hidden
 }
 
-/// One pass over the desktop files: where each id lives and which binaries
-/// are shared runtimes. Building it reads every desktop file, so a caller
-/// that resolves several apps in a row keeps it around.
+/// One pass over the desktop files: where each id lives, which binaries
+/// are shared runtimes, and the Portable targets the entries select. Building
+/// it reads every desktop file and the Portable configs they name, so a
+/// caller that resolves several apps in a row keeps it around.
 pub struct Index {
     files: Vec<(String, PathBuf)>,
     shared: HashSet<PathBuf>,
+    portable: PortableEntries,
 }
 
 impl Index {
     pub fn scan(env: &Env) -> Self {
         let files = all_desktop_files(env);
-        let shared = shared_commands(&files, env);
-        Index { files, shared }
+        let (shared, portable) = shared_commands(&files, env);
+        Index {
+            files,
+            shared,
+            portable,
+        }
     }
+}
+
+/// Portable configs read during one scan, keyed by the value of
+/// `PORTABLE_CONF`. `None` means the config or the target it names could not
+/// be used. The byte budget keeps a user directory full of Portable entries
+/// from making shisad read without bound.
+#[derive(Debug, Default)]
+struct PortableEntries {
+    by_conf: HashMap<String, Option<PathBuf>>,
+    bytes: usize,
+}
+
+impl PortableEntries {
+    fn target(&self, conf: &str) -> Option<PathBuf> {
+        self.by_conf.get(conf).cloned().flatten()
+    }
+
+    fn ensure(&mut self, conf: &str, env: &Env) {
+        if self.by_conf.contains_key(conf) {
+            return;
+        }
+        if self.bytes >= MAX_SCAN_BYTES {
+            self.by_conf.insert(conf.to_string(), None);
+            return;
+        }
+        let entry = read_portable_target(conf, env, &mut self.bytes);
+        self.by_conf.insert(conf.to_string(), entry);
+    }
+}
+
+/// Read the target Portable starts for `conf`. `conf` is either an app id
+/// looked up in `portable_roots` or an absolute path to a config file.
+fn read_portable_target(conf: &str, env: &Env, bytes: &mut usize) -> Option<PathBuf> {
+    let path = Path::new(conf);
+    let (text, id_hint) = if path.is_absolute() {
+        (env.read(path).ok()?, None)
+    } else {
+        // A relative path is interpreted against Portable's working
+        // directory, which the resolver does not know.
+        if !single_component(conf) {
+            return None;
+        }
+        let mut text = None;
+        for root in &env.portable_roots {
+            match env.read(&root.join(conf).join("config.toml")) {
+                Ok(read) => {
+                    text = Some(read);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // Portable selects the first config that exists and then
+                // fails if it cannot parse it, instead of falling through.
+                Err(_) => return None,
+            }
+        }
+        (text?, Some(conf))
+    };
+    *bytes += text.len();
+    let PortableConfig { metadata, exec } = toml::from_str::<PortableConfig>(&text).ok()?;
+    let app_id = metadata
+        .as_ref()
+        .and_then(|metadata| metadata.app_id.as_deref())
+        .or(id_hint)?;
+    let exec = exec?;
+    let target = exec.target?;
+    portable_target_file(&target, app_id, exec.overlay, env)
+}
+
+fn portable_target_file(target: &str, app_id: &str, overlay: bool, env: &Env) -> Option<PathBuf> {
+    if target.is_empty() || target.contains('\0') {
+        return None;
+    }
+    // Marking Portable's own runtime would gate every sandbox and still
+    // leave the configured target unmarked.
+    let markable = |file: Option<PathBuf>| {
+        file.filter(|file| file.file_name().is_none_or(|name| name != "portable"))
+    };
+    let path = Path::new(target);
+    if path.is_absolute() {
+        return markable(canonical_file(path));
+    }
+    // A bare name is looked up in the sandbox's PATH. A relative path with a
+    // slash is resolved against the sandbox's working directory instead,
+    // which the resolver cannot know.
+    if target.contains('/') || !single_component(target) {
+        return None;
+    }
+    if overlay
+        && single_component(app_id)
+        && let Some(system) = env.portable_roots.last()
+    {
+        let private = system.join(app_id).join("bin").join(target);
+        if private.symlink_metadata().is_ok() {
+            // Portable puts the app's private binaries above the host
+            // /usr/bin. The entry shadowed here stays in effect even when it
+            // cannot be executed, so a usable PATH file must not be marked in
+            // its place.
+            return markable(canonical_file(&private));
+        }
+    }
+    markable(
+        env.path
+            .iter()
+            .find_map(|directory| canonical_file(&directory.join(target))),
+    )
+}
+
+/// One normal path component, which Portable uses as an app id.
+fn single_component(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('\0')
+        && matches!(
+            Path::new(value).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+}
+
+#[derive(serde::Deserialize)]
+struct PortableConfig {
+    metadata: Option<PortableMetadata>,
+    exec: Option<PortableExec>,
+}
+
+#[derive(serde::Deserialize)]
+struct PortableMetadata {
+    #[serde(rename = "appID")]
+    app_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PortableExec {
+    target: Option<String>,
+    #[serde(default)]
+    overlay: bool,
 }
 
 /// Resolve every `Exec` line of an installed application.
@@ -529,12 +771,12 @@ pub fn resolve_in(index: &Index, app_id: &str, env: &Env) -> Result<Resolved, Er
     let mut seen = HashSet::new();
     let mut notes = Vec::new();
     for exec in exec_lines(&text) {
-        let args = split_exec(&exec);
-        let args = skip_env(&args);
+        let all = split_exec(&exec);
+        let args = skip_env(&all);
         let Some(command) = args.first() else {
             continue;
         };
-        let file = match resolve_command(args, command, env) {
+        let file = match resolve_command(&all, env, &index.portable) {
             Command::File(file) => file,
             Command::Missing => {
                 let note = Note::CommandNotFound(command.clone());
@@ -545,6 +787,13 @@ pub fn resolve_in(index: &Index, app_id: &str, env: &Env) -> Result<Resolved, Er
             }
             Command::FlatpakEntryMissing(id) => {
                 let note = Note::FlatpakEntryMissing(id);
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                continue;
+            }
+            Command::PortableEntryMissing(id) => {
+                let note = Note::PortableEntryMissing(id);
                 if !notes.contains(&note) {
                     notes.push(note);
                 }
@@ -814,6 +1063,7 @@ const SYSTEM_PROGRAMS: &[&str] = &[
     "wish",
     "java",
     "flatpak",
+    "portable",
     "bwrap",
     "xdg-open",
     "kioclient",
@@ -955,21 +1205,29 @@ enum Command {
     File(PathBuf),
     Missing,
     FlatpakEntryMissing(String),
+    PortableEntryMissing(String),
 }
 
-/// Find the executable behind the first argument of an Exec line.
-fn resolve_command(args: &[String], command: &str, env: &Env) -> Command {
-    let found = if command.contains('/') {
-        canonical_file(Path::new(command))
-    } else {
-        env.path
-            .iter()
-            .map(|dir| dir.join(command))
-            .find_map(|p| canonical_file(&p))
-    };
-    let Some(file) = found else {
+/// Find the executable behind the first argument of an Exec line. A Portable
+/// entry names the shared `portable` binary in `Exec`, but the sandbox starts
+/// the target from its configuration, so that target is what gets marked.
+fn resolve_command(all: &[String], env: &Env, portable: &PortableEntries) -> Command {
+    let args = skip_env(all);
+    let Some(command) = args.first() else {
         return Command::Missing;
     };
+    let Some(file) = find_file(command, env) else {
+        return Command::Missing;
+    };
+    // `portable` starts the target named by `PORTABLE_CONF`.
+    if file.file_name().is_some_and(|n| n == "portable")
+        && let Some(conf) = portable_conf(all)
+    {
+        return match portable.target(&conf) {
+            Some(target) => Command::File(target),
+            None => Command::PortableEntryMissing(conf),
+        };
+    }
     // `flatpak run <id>` names the shared flatpak binary. The application
     // itself is the entry inside its deployment. The `run` subcommand may
     // follow global options such as `--user`.
@@ -981,6 +1239,39 @@ fn resolve_command(args: &[String], command: &str, env: &Env) -> Command {
         };
     }
     Command::File(file)
+}
+
+fn find_file(command: &str, env: &Env) -> Option<PathBuf> {
+    if command.contains('/') {
+        canonical_file(Path::new(command))
+    } else {
+        env.path
+            .iter()
+            .map(|dir| dir.join(command))
+            .find_map(|p| canonical_file(&p))
+    }
+}
+
+/// The Portable sandbox an Exec line selects, from `PORTABLE_CONF` or its
+/// legacy name `_portableConfig`. The value is an app id or an absolute
+/// config path.
+fn portable_conf(all: &[String]) -> Option<String> {
+    env_value(all, "PORTABLE_CONF")
+        .or_else(|| env_value(all, "_portableConfig"))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// The last assignment of `key` in the `env` prefix of an Exec line.
+fn env_value<'a>(all: &'a [String], key: &str) -> Option<&'a str> {
+    let args = skip_env(all);
+    let prefix = &all[..all.len().saturating_sub(args.len())];
+    prefix
+        .iter()
+        .filter_map(|arg| arg.split_once('='))
+        .filter(|(name, _)| *name == key)
+        .map(|(_, value)| value)
+        .next_back()
 }
 
 /// The position of the `run` subcommand in a `flatpak` command line, after
@@ -1140,8 +1431,9 @@ fn file_id(path: &Path) -> io::Result<(u64, u64)> {
 /// the protected path (docs/subsystems/launch-gate.md), so every entry of one id counts as that
 /// one application. Electron apps pass different `app.asar` files and a
 /// launcher gets different `env` assignments, so those differ.
-fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> HashSet<PathBuf> {
+fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<PathBuf>, PortableEntries) {
     let mut targets: HashMap<PathBuf, HashMap<&str, HashSet<String>>> = HashMap::new();
+    let mut portable = PortableEntries::default();
     let mut seen = HashSet::new();
     let mut bytes = 0usize;
     for (id, path) in files {
@@ -1159,10 +1451,17 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> HashSet<PathBuf> {
         for exec in exec_lines(&text) {
             let all = split_exec(&exec);
             let args = skip_env(&all);
-            let Some(command) = args.first() else {
+            if args.is_empty() {
                 continue;
-            };
-            if let Command::File(file) = resolve_command(args, command, env) {
+            }
+            // Resolve the Portable config once for the whole scan. A command
+            // that reaches `portable` through a symlink has a different
+            // Exec word, so collect from the assignment rather than the
+            // command name.
+            if let Some(conf) = portable_conf(&all) {
+                portable.ensure(&conf, env);
+            }
+            if let Command::File(file) = resolve_command(&all, env, &portable) {
                 targets
                     .entry(file)
                     .or_default()
@@ -1172,7 +1471,7 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> HashSet<PathBuf> {
             }
         }
     }
-    targets
+    let shared = targets
         .into_iter()
         .filter(|(_, apps)| {
             let mut sets = apps.values();
@@ -1182,7 +1481,8 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> HashSet<PathBuf> {
             apps.len() > 1 && sets.any(|set| set != first)
         })
         .map(|(file, _)| file)
-        .collect()
+        .collect();
+    (shared, portable)
 }
 
 /// What an Exec line makes its command run: the `env` assignments in front of
@@ -1307,6 +1607,10 @@ mod tests {
             data_dirs: vec![data],
             path: vec![bin],
             flatpak_roots: vec![dir.join("home/.local/share/flatpak")],
+            portable_roots: vec![
+                dir.join("home/.config/portable/info"),
+                dir.join("portable-info"),
+            ],
             owner: None,
             config_home: dir.join("home/.config"),
             locale: None,
@@ -1326,6 +1630,27 @@ mod tests {
         fs::write(&path, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    fn executable_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// `root` indexes `Env::portable_roots`: 0 is the account's config, 1 is
+    /// the system installation.
+    fn portable_config(fx: &Fixture, root: usize, id: &str, body: &str) {
+        let dir = fx.env.portable_roots[root].join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), body).unwrap();
+    }
+
+    fn portable_body(id: &str, target: &Path, overlay: bool) -> String {
+        format!(
+            "[metadata]\nappID = \"{id}\"\n[exec]\ntarget = \"{}\"\noverlay = {overlay}\n",
+            target.display()
+        )
     }
 
     #[test]
@@ -1533,6 +1858,8 @@ mod tests {
         assert!(unsuitable(Path::new("/usr/bin/tcsh")).is_some());
         assert!(unsuitable(Path::new("/usr/bin/busybox")).is_some());
         assert!(unsuitable(Path::new("/usr/bin/lua")).is_some());
+        // The shared Portable runtime would gate every sandbox.
+        assert_eq!(program_class("portable"), Some(Unsuitable::SystemProgram));
         assert!(unsuitable(Path::new("/usr/bin/kwrite")).is_none());
         assert!(unsuitable(Path::new("/opt/firefox-nightly/firefox")).is_none());
     }
@@ -1669,6 +1996,339 @@ mod tests {
             &format!("[Desktop Entry]\nName=X\nExec={}\n", own.display()),
         );
         assert_eq!(resolve("app.three", &fx.env).unwrap().paths.len(), 1);
+    }
+
+    #[test]
+    fn a_portable_entry_marks_the_configured_target() {
+        let fx = fixture("portable-absolute");
+        let portable = binary(&fx, "portable");
+        let target = binary(&fx, "example-target");
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            &portable_body("com.example.app", &target, false),
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {} -- %u\n",
+                portable.display()
+            ),
+        );
+        let resolved = resolve("com.example.app", &fx.env).unwrap();
+        assert_eq!(resolved.paths, vec![fs::canonicalize(&target).unwrap()]);
+        assert!(resolved.notes.is_empty());
+    }
+
+    #[test]
+    fn a_portable_bare_target_prefers_the_app_bin_layer() {
+        let fx = fixture("portable-overlay");
+        let portable = binary(&fx, "portable");
+        let overlay = fx.env.portable_roots[1].join("com.example.app/bin/run-app");
+        executable_at(&overlay);
+        // The same name in PATH must lose to the layer Portable puts on top.
+        executable_at(&fx.env.path[0].join("run-app"));
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            "[metadata]\nappID = \"com.example.app\"\n[exec]\ntarget = \"run-app\"\noverlay = true\n",
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        assert_eq!(
+            resolve("com.example.app", &fx.env).unwrap().paths,
+            vec![fs::canonicalize(&overlay).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_portable_private_entry_shadows_path_even_without_an_exec_bit() {
+        let fx = fixture("portable-shadowed");
+        let portable = binary(&fx, "portable");
+        let private = fx.env.portable_roots[1].join("com.example.app/bin/run-app");
+        fs::create_dir_all(private.parent().unwrap()).unwrap();
+        fs::write(&private, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o644)).unwrap();
+        executable_at(&fx.env.path[0].join("run-app"));
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            "[metadata]\nappID = \"com.example.app\"\n[exec]\ntarget = \"run-app\"\noverlay = true\n",
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        let resolved = resolve("com.example.app", &fx.env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert_eq!(
+            resolved.notes,
+            vec![Note::PortableEntryMissing("com.example.app".into())]
+        );
+    }
+
+    #[test]
+    fn a_portable_bare_target_without_overlay_uses_path() {
+        let fx = fixture("portable-path");
+        let portable = binary(&fx, "portable");
+        let target = fx.env.path[0].join("run-app");
+        executable_at(&target);
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            "[metadata]\nappID = \"com.example.app\"\n[exec]\ntarget = \"run-app\"\noverlay = false\n",
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        assert_eq!(
+            resolve("com.example.app", &fx.env).unwrap().paths,
+            vec![fs::canonicalize(&target).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_portable_app_id_cannot_leave_the_info_directory() {
+        let fx = fixture("portable-traversal");
+        let portable = binary(&fx, "portable");
+        let outside = fx.dir.join("escape/bin/run-app");
+        executable_at(&outside);
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            "[metadata]\nappID = \"../escape\"\n[exec]\ntarget = \"run-app\"\noverlay = true\n",
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        let resolved = resolve("com.example.app", &fx.env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert_eq!(
+            resolved.notes,
+            vec![Note::PortableEntryMissing("com.example.app".into())]
+        );
+    }
+
+    #[test]
+    fn a_portable_target_that_is_the_runtime_is_not_marked() {
+        let fx = fixture("portable-runtime");
+        let portable = binary(&fx, "portable");
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            &portable_body("com.example.app", &portable, false),
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        let resolved = resolve("com.example.app", &fx.env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert_eq!(
+            resolved.notes,
+            vec![Note::PortableEntryMissing("com.example.app".into())]
+        );
+    }
+
+    #[test]
+    fn a_portable_user_config_shadows_the_system_config() {
+        let fx = fixture("portable-shadow");
+        let portable = binary(&fx, "portable");
+        let user_target = binary(&fx, "user-target");
+        let system_target = binary(&fx, "system-target");
+        portable_config(
+            &fx,
+            0,
+            "com.example.app",
+            &portable_body("com.example.app", &user_target, false),
+        );
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            &portable_body("com.example.app", &system_target, false),
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        assert_eq!(
+            resolve("com.example.app", &fx.env).unwrap().paths,
+            vec![fs::canonicalize(&user_target).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_broken_portable_user_config_does_not_fall_back_to_system() {
+        let fx = fixture("portable-broken");
+        let portable = binary(&fx, "portable");
+        let system_target = binary(&fx, "system-target");
+        portable_config(&fx, 0, "com.example.app", "[metadata\nappID =");
+        portable_config(
+            &fx,
+            1,
+            "com.example.app",
+            &portable_body("com.example.app", &system_target, false),
+        );
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        let resolved = resolve("com.example.app", &fx.env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert_eq!(
+            resolved.notes,
+            vec![Note::PortableEntryMissing("com.example.app".into())]
+        );
+    }
+
+    #[test]
+    fn a_missing_portable_target_is_a_note() {
+        let fx = fixture("portable-missing");
+        let portable = binary(&fx, "portable");
+        app(
+            &fx,
+            "com.example.app",
+            &format!(
+                "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
+                portable.display()
+            ),
+        );
+        let resolved = resolve("com.example.app", &fx.env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert_eq!(
+            resolved.notes,
+            vec![Note::PortableEntryMissing("com.example.app".into())]
+        );
+    }
+
+    #[test]
+    fn portable_entries_do_not_share_the_runtime_binary() {
+        let fx = fixture("portable-shared");
+        let portable = binary(&fx, "portable");
+        for id in ["app.one", "app.two"] {
+            let target = binary(&fx, &format!("{id}-target"));
+            portable_config(&fx, 1, id, &portable_body(id, &target, false));
+            app(
+                &fx,
+                id,
+                &format!(
+                    "[Desktop Entry]\nName=X\nExec=env PORTABLE_CONF={id} {}\n",
+                    portable.display()
+                ),
+            );
+        }
+        for id in ["app.one", "app.two"] {
+            let resolved = resolve(id, &fx.env).unwrap();
+            assert_eq!(resolved.paths.len(), 1, "{id}");
+            assert!(
+                !resolved
+                    .notes
+                    .iter()
+                    .any(|note| matches!(note, Note::SharedRuntime(_))),
+                "{id}: {:?}",
+                resolved.notes
+            );
+        }
+    }
+
+    #[test]
+    fn window_aliases_follow_startup_wm_class() {
+        let fx = fixture("aliases");
+        app(
+            &fx,
+            "com.tencent.wechat",
+            "[Desktop Entry]\nName=WeChat\nExec=wechat\nStartupWMClass=wechat\n",
+        );
+        assert_eq!(
+            window_aliases(&["com.tencent.wechat".into()], &fx.env),
+            vec![("wechat".into(), "com.tencent.wechat".into())]
+        );
+        // The same class on two apps is ambiguous and must not attribute a
+        // window to either one.
+        app(
+            &fx,
+            "com.example.other",
+            "[Desktop Entry]\nName=Other\nExec=other\nStartupWMClass=wechat\n",
+        );
+        assert!(
+            window_aliases(
+                &["com.tencent.wechat".into(), "com.example.other".into()],
+                &fx.env
+            )
+            .is_empty()
+        );
+        // An unprotected app's claim is ambiguous too, so hiding the
+        // protected app must not take over that class.
+        assert!(window_aliases(&["com.tencent.wechat".into()], &fx.env).is_empty());
+    }
+
+    #[test]
+    fn a_class_equal_to_another_apps_id_is_not_an_alias() {
+        let fx = fixture("alias-other-id");
+        app(
+            &fx,
+            "com.example.one",
+            "[Desktop Entry]\nName=One\nExec=one\nStartupWMClass=com.example.two\n",
+        );
+        app(
+            &fx,
+            "com.example.two",
+            "[Desktop Entry]\nName=Two\nExec=two\n",
+        );
+        // App two's windows report its own id as the class. Mapping that id
+        // to app one would conceal them under app one's lock.
+        assert!(window_aliases(&["com.example.one".into()], &fx.env).is_empty());
+    }
+
+    #[test]
+    fn a_startup_wm_class_equal_to_the_id_is_not_an_alias() {
+        let fx = fixture("alias-self");
+        app(
+            &fx,
+            "org.kde.kate",
+            "[Desktop Entry]\nName=Kate\nExec=kate\nStartupWMClass=org.kde.kate\n",
+        );
+        assert!(window_aliases(&["org.kde.kate".into()], &fx.env).is_empty());
     }
 
     #[test]

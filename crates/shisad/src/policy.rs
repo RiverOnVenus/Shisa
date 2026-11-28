@@ -616,6 +616,14 @@ impl State {
         }
     }
 
+    /// Whether the app has an admitted instance that is still alive. A
+    /// refused second launch must not stop a sandbox that is serving it.
+    pub fn instance_alive(&self, uid: u32, app: &str, procs: &impl Procs) -> bool {
+        self.instances
+            .get(&(uid, app.to_string()))
+            .is_some_and(|list| list.iter().any(|instance| alive(procs, instance)))
+    }
+
     fn take_ticket(&mut self, key: &Key, now: Instant) -> TicketUse {
         match self.tickets.get(key) {
             Some(t) if t.expires > now => {
@@ -1127,6 +1135,20 @@ mod tests {
         s.prune(&p, late);
         assert!(s.instances.is_empty());
         assert!(s.tickets.is_empty());
+    }
+
+    #[test]
+    fn instance_alive_follows_the_process() {
+        let mut s = state();
+        let mut p = procs();
+        let t0 = Instant::now();
+        s.grant(UID, "app", t0);
+        assert_eq!(s.decide(&p, APP_BIN, 200, t0).why, Why::Ticket);
+        assert!(s.instance_alive(UID, "app", &p));
+        assert!(!s.instance_alive(UID, "other", &p));
+        // A dead instance is gone even before the periodic prune runs.
+        p.0.remove(&200);
+        assert!(!s.instance_alive(UID, "app", &p));
     }
 
     #[test]

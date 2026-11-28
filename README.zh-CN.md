@@ -46,18 +46,18 @@ systemctl --user enable --now shisa-agent.service
 
 托盘里 Shisa 图标是一个圆环包着锁孔，圆环表示状态：
 
-|                                   图标                                    | 颜色   | 状态                                       |
-| :-----------------------------------------------------------------------: | ------ | ------------------------------------------ |
-|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | 绿色   | 没有隐藏窗口，也没有宽限期内的应用         |
-|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | 蓝色   | 有隐藏窗口，且没有宽限期内的应用           |
-| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | 琥珀色 | 至少有一个受保护应用可免密启动或还原       |
-|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | 红色   | shisad 离线                                |
+|                                   图标                                    | 颜色   | 状态                                 |
+| :-----------------------------------------------------------------------: | ------ | ------------------------------------ |
+|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | 绿色   | 没有隐藏窗口，也没有宽限期内的应用   |
+|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | 蓝色   | 有隐藏窗口，且没有宽限期内的应用     |
+| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | 琥珀色 | 至少有一个受保护应用可免密启动或还原 |
+|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | 红色   | shisad 离线                          |
 
 受保护应用关掉最后一个窗口后会失去窗口权限。宽限期内重新打开仍然免密，宽限期过后要通过 Shisa 的恢复面板认证。tooltip 会说明有几个隐藏应用可免密还原，以及还有几个应用可在宽限期内免密启动。
 
 ## 保护范围
 
-启动认证只覆盖当前生效的保护入口，应用数据不加密，同一账号下的程序仍可读取数据，也可能干扰窗口隐藏。隐藏只管窗口，被隐藏的应用照常弹通知，通知历史也照常能打开。
+启动认证只覆盖当前生效的保护入口。Shisa 会按 Flatpak 部署元数据和 Portable 配置解析到沙盒实际启动的程序。复制出来的二进制、直接调用沙盒运行时，或解析器读不到的配置，不在覆盖范围内。应用数据不加密，同一账号下的程序仍可读取数据，也可能干扰窗口隐藏。隐藏只管窗口，被隐藏的应用照常弹通知，通知历史也照常能打开。
 
 各种情况下的防护边界见[威胁模型](docs/architecture.md#threat-model)。
 

@@ -312,6 +312,11 @@ fn on_request(
         // user's app names no app of this caller, so nothing is recorded.
         if let (Some(uid), Some(app)) = (decision.uid, decision.app.as_deref()) {
             activity.record(uid, events.next_id(), app, pid, kind_of(decision.why), 0);
+            // A refused launch can leave a sandbox behind. The agent stops a
+            // Portable one after this signal.
+            if !decision.why.allows() {
+                notify_refused(state, bus, uid, app);
+            }
             // A ticket or autostart launch can restore the window permission
             // that focus-loss hiding removed. Tell the agent so its cached
             // window state catches up. A consumed one-shot ticket was already
@@ -341,6 +346,7 @@ fn on_request(
             pid,
             uid, %app, "authentication decision has no lock generation"
         );
+        notify_refused(state, bus, uid, &app);
         let _ = req.answer(false);
         return;
     };
@@ -350,6 +356,7 @@ fn on_request(
     if held_exec_crowded(pending.iter().map(|p| (p.uid, p.app.as_str())), uid, &app) {
         debug!(pid, uid, %app, "too many held launches, denying");
         activity.record(uid, events.next_id(), &app, pid, activity::DENIED, 0);
+        notify_refused(state, bus, uid, &app);
         let _ = req.answer(false);
         return;
     }
@@ -379,6 +386,7 @@ fn on_request(
     let Some(start) = RealProcs.stat(pid).map(|(_, start)| start) else {
         debug!(pid, "caller disappeared before authentication");
         activity.record(uid, events.next_id(), &app, pid, activity::DENIED, 0);
+        notify_refused(state, bus, uid, &app);
         let _ = req.answer(false);
         return;
     };
@@ -473,9 +481,25 @@ impl Ending {
     }
 }
 
+/// Tell the user's agent that a launch was refused. The agent uses it to stop
+/// a Portable sandbox left behind by the denied exec. A live instance means
+/// the app is already running, so the refused exec was a second launch and
+/// its sandbox is not stale.
+fn notify_refused(state: &Mutex<State>, bus: &mpsc::Sender<Msg>, uid: u32, app: &str) {
+    if state.lock().unwrap().instance_alive(uid, app, &RealProcs) {
+        return;
+    }
+    let _ = bus.send(Msg::LaunchRefused {
+        uid,
+        app: app.to_string(),
+    });
+}
+
 /// Everything that was waiting on `request` is refused: held execs are
 /// denied, and bus callers get the reason.
+#[allow(clippy::too_many_arguments)]
 fn refuse(
+    state: &Mutex<State>,
     pending: &mut Vec<Pending>,
     changes: &mut Vec<PendingChange>,
     unlocks: &mut Vec<PendingUnlock>,
@@ -492,6 +516,7 @@ fn refuse(
             "refusing a held exec"
         );
         activity.resolve(held.id, ending.kind());
+        notify_refused(state, bus, held.uid, &held.app);
         held.deny();
     }
     for change in take(changes, |c| c.id == request) {
@@ -776,6 +801,7 @@ fn main() {
         };
         for held in take(&mut pending, |p| p.deadline <= now) {
             activity.resolve(held.id, activity::TIMEOUT);
+            notify_refused(state.as_ref(), &bus_tx, held.uid, &held.app);
             held.deny();
         }
         for change in take(&mut changes, |c| c.deadline <= now) {
@@ -788,6 +814,7 @@ fn main() {
             match event {
                 Event::Cancelled { request } => {
                     refuse(
+                        state.as_ref(),
                         &mut pending,
                         &mut changes,
                         &mut unlocks,
@@ -799,6 +826,7 @@ fn main() {
                 }
                 Event::Denied { request } => {
                     refuse(
+                        state.as_ref(),
                         &mut pending,
                         &mut changes,
                         &mut unlocks,
@@ -813,6 +841,7 @@ fn main() {
                     // this request any more. Refuse it now instead of leaving
                     // the caller held until the wait limit.
                     refuse(
+                        state.as_ref(),
                         &mut pending,
                         &mut changes,
                         &mut unlocks,
@@ -989,6 +1018,7 @@ fn main() {
                                 activity.resolve(p.id, activity::REVOKED);
                             }
                             for p in held {
+                                notify_refused(state.as_ref(), &bus_tx, p.uid, &p.app);
                                 p.deny();
                             }
                             continue;
