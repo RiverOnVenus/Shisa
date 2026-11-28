@@ -34,6 +34,9 @@ pub enum Msg {
         app: String,
         unlocked: bool,
     },
+    /// A launch of this user's app was refused. The agent stops a Portable
+    /// sandbox left behind by the denied exec.
+    LaunchRefused { uid: u32, app: String },
     /// The settings change is done, or refused. Answers the waiting method call.
     ChangeDone { id: u64, result: Result<(), String> },
     /// The screen of this user unlocked. KWin ignored the window changes made
@@ -257,6 +260,21 @@ fn run(
                     &(app, unlocked),
                 ) {
                     debug!("StateChanged: {e}");
+                }
+            }
+            Msg::LaunchRefused { uid, app } => {
+                // Addressed to the user's agent, like StateChanged.
+                let Some(dest) = agents.lock().unwrap().get(&uid).cloned() else {
+                    continue;
+                };
+                if let Err(e) = conn.emit_signal(
+                    Some(dest.as_str()),
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "LaunchRefused",
+                    &(app,),
+                ) {
+                    debug!("LaunchRefused: {e}");
                 }
             }
             Msg::ChangeDone { id, result } => {

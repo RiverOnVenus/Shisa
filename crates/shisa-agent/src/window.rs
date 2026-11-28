@@ -11,6 +11,7 @@
 
 use futures_channel::oneshot;
 use shisa_core::dbus::{LockReport, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH};
+use shisa_core::desktop::{self, Env};
 use shisa_core::files::{WriteDurability, write_atomic};
 use std::collections::HashMap;
 use std::env;
@@ -35,6 +36,10 @@ const MAX_SNAPSHOT_BYTES: u64 = 1 << 20;
 /// retried for about a second before the script falls back to the values it
 /// holds in memory, so the wait must outlast that path, not just the load.
 const SCRIPT_START_TIMEOUT: Duration = Duration::from_millis(3000);
+/// A cached alias map is rebuilt after this long, so a desktop entry
+/// installed or changed while the agent runs cannot stay behind a stale
+/// collision check. A forced verification also rebuilds it.
+const ALIAS_TTL: Duration = Duration::from_secs(30);
 /// The focus and relock state shared by the session-bus service and the
 /// refresh that follows shisad.
 #[derive(Default)]
@@ -515,11 +520,16 @@ pub struct Gate {
     plugin: String,
     /// Set when a script of a generation has started.
     ready: Arc<Ready>,
+    /// The protected and restore ids the alias map was built from, and the
+    /// map. A load that only changes the allowed list reuses it.
+    alias_cache: AliasCache,
     /// Scripts left by earlier generations or agents. They are unloaded only
     /// after a fresh script has reported started: unloading one script right
     /// before loading another makes KWin ignore the new one.
     stale: Vec<String>,
 }
+
+type AliasCache = Option<(Vec<String>, Vec<(String, String)>, Instant)>;
 
 impl Gate {
     /// None when there is no runtime directory to keep the script in. The
@@ -542,6 +552,7 @@ impl Gate {
                 .as_micros() as u64,
             plugin: String::new(),
             ready,
+            alias_cache: None,
             stale: vec![LEGACY_PLUGIN.to_string()],
             instance: 0,
             foreground: String::new(),
@@ -615,7 +626,7 @@ impl Gate {
             // Nothing stays protected, but the windows of the dropped apps
             // are still hidden by the running script. Load one generation
             // that gives them back, then stop.
-            match self.load(&protected, &allowed, &restore) {
+            match self.load(&protected, &allowed, &restore, verify) {
                 Ok(()) => {
                     self.unload();
                     self.loaded = Some((protected, allowed));
@@ -631,7 +642,7 @@ impl Gate {
             }
             return Err(NoReport::Unconfirmed);
         }
-        match self.load(&protected, &allowed, &restore) {
+        match self.load(&protected, &allowed, &restore, verify) {
             Ok(()) => {
                 debug!(
                     protected = protected.len(),
@@ -747,27 +758,36 @@ impl Gate {
         protected: &[String],
         allowed: &[String],
         restore: &[String],
+        refresh_aliases: bool,
     ) -> Result<(), LoadError> {
+        let aliases = self.aliases_for(protected, restore, refresh_aliases);
         if self.is_loaded() {
             self.generation += 1;
             self.ready.expect(self.generation);
-            self.publish_state(protected, allowed, restore);
+            self.publish_state(protected, allowed, restore, &aliases);
             if self.ready.wait(self.generation, SCRIPT_START_TIMEOUT) {
                 return Ok(());
             }
         }
-        self.bootstrap(protected, allowed, restore)
+        self.bootstrap(protected, allowed, restore, &aliases)
     }
 
-    fn publish_state(&self, protected: &[String], allowed: &[String], restore: &[String]) {
+    fn publish_state(
+        &self,
+        protected: &[String],
+        allowed: &[String],
+        restore: &[String],
+        aliases: &[(String, String)],
+    ) {
         *self.ready.desired.lock().unwrap() = format!(
-            "[{},{},{},{},{},{}]",
+            "[{},{},{},{},{},{},{}]",
             self.instance,
             self.generation,
             js_list(protected),
             js_list(allowed),
             js_list(restore),
             js_string(&self.foreground),
+            js_object(aliases),
         );
     }
 
@@ -776,6 +796,7 @@ impl Gate {
         protected: &[String],
         allowed: &[String],
         restore: &[String],
+        aliases: &[(String, String)],
     ) -> Result<(), LoadError> {
         // KWin compiles the source asynchronously and `run` can silently do
         // nothing. The script calls back once it has started, and a fresh
@@ -791,7 +812,7 @@ impl Gate {
             self.generation += 1;
             self.instance = self.generation;
             self.ready.expect(self.generation);
-            self.publish_state(protected, allowed, restore);
+            self.publish_state(protected, allowed, restore, aliases);
             let path = self
                 .directory
                 .join(format!("kwin-gate-{}.js", self.generation));
@@ -805,12 +826,10 @@ impl Gate {
                 protected,
                 allowed,
                 restore,
+                aliases,
                 self.generation,
                 &self.foreground,
-            )
-            .replace(
-                "/* @SNAPSHOTS@ */ \"[]\"",
-                &js_string(snapshots.as_deref().unwrap_or("[]")),
+                snapshots.as_deref().unwrap_or("[]"),
             );
             write_atomic(
                 &path,
@@ -880,7 +899,7 @@ impl Gate {
         if protected.is_empty() {
             return;
         }
-        match self.load(&protected, &allowed, &[]) {
+        match self.load(&protected, &allowed, &[], true) {
             Ok(()) => debug!("window gate reapplied after unlock"),
             Err(LoadError::Missing) => debug!("window gate: KWin scripting is not available"),
             Err(LoadError::Other(why)) => warn!("window gate: {why}"),
@@ -949,6 +968,27 @@ enum LoadError {
 }
 
 impl Gate {
+    /// Window identifiers that differ from the app id, mapped back to it.
+    /// The map depends on the protected and restore lists and on the installed
+    /// desktop files. A normal load reuses a map built within `ALIAS_TTL`, and
+    /// a forced verification rebuilds it so a newly installed entry cannot
+    /// stay behind a stale collision check.
+    fn aliases_for(
+        &mut self,
+        protected: &[String],
+        restore: &[String],
+        refresh: bool,
+    ) -> Vec<(String, String)> {
+        let ids = alias_ids(protected, restore);
+        let now = Instant::now();
+        if let Some(aliases) = cached_aliases(&self.alias_cache, &ids, refresh, now) {
+            return aliases;
+        }
+        let aliases = desktop::window_aliases(&ids, &Env::current());
+        self.alias_cache = Some((ids, aliases.clone(), now));
+        aliases
+    }
+
     /// The object path that `loadScript` just handed out, if the script with
     /// that ID is the one this process loaded.
     ///
@@ -1001,10 +1041,11 @@ fn read_snapshots(path: &Path) -> Option<String> {
     }
 }
 
-/// The script the agent writes for KWin. The arrays and the generation are
-/// the only values that change between loads. `restore` holds apps that were
-/// protected at the previous load and whose windows may still be hidden.
-/// The script with no restart foreground. Only the tests need this shape.
+/// The script the agent writes for KWin. The arrays, the alias map, the
+/// snapshot journal and the generation are the values that change between
+/// loads. `restore` holds apps that were protected at the previous load and
+/// whose windows may still be hidden. The script with no restart foreground.
+/// Only the tests need this shape.
 #[cfg(test)]
 fn script_for(
     protected: &[String],
@@ -1012,18 +1053,48 @@ fn script_for(
     restore: &[String],
     generation: u64,
 ) -> String {
-    script_for_foreground(protected, allowed, restore, generation, "")
+    script_for_foreground(protected, allowed, restore, &[], generation, "", "[]")
+}
+
+/// A cached alias map, when it still matches and has not expired. A forced
+/// verification never uses the cache.
+fn cached_aliases(
+    cache: &AliasCache,
+    ids: &[String],
+    refresh: bool,
+    now: Instant,
+) -> Option<Vec<(String, String)>> {
+    if refresh {
+        return None;
+    }
+    let (cached, aliases, built) = cache.as_ref()?;
+    if cached != ids || now.duration_since(*built) >= ALIAS_TTL {
+        return None;
+    }
+    Some(aliases.clone())
+}
+
+/// The app ids whose window identities may need an alias. `restore` covers
+/// windows a previous generation hid after the app lost protection.
+fn alias_ids(protected: &[String], restore: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = protected.iter().chain(restore).cloned().collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// `foreground` is the app that had focus when the agent restarted. The
 /// first reconcile raises its window, and later polls pass the daemon's
-/// value instead.
+/// value instead. `snapshots` is the journal text; `aliases` goes in last so
+/// a desktop-file value that looks like a later placeholder is not rewritten.
 fn script_for_foreground(
     protected: &[String],
     allowed: &[String],
     restore: &[String],
+    aliases: &[(String, String)],
     generation: u64,
     foreground: &str,
+    snapshots: &str,
 ) -> String {
     TEMPLATE
         .replace("\"@SERVICE@\"", &js_string(WINDOW_BUS_NAME))
@@ -1034,11 +1105,21 @@ fn script_for_foreground(
         .replace("/* @RESTORE@ */ []", &js_list(restore))
         .replace("/* @GENERATION@ */ 0", &generation.to_string())
         .replace("/* @FOREGROUND@ */ \"\"", &js_string(foreground))
+        .replace("/* @SNAPSHOTS@ */ \"[]\"", &js_string(snapshots))
+        .replace("/* @ALIASES@ */ {}", &js_object(aliases))
 }
 
 fn js_list(ids: &[String]) -> String {
     let items = ids.iter().map(|id| js_string(id)).collect::<Vec<_>>();
     format!("[{}]", items.join(", "))
+}
+
+fn js_object(pairs: &[(String, String)]) -> String {
+    let items = pairs
+        .iter()
+        .map(|(key, value)| format!("{}: {}", js_string(key), js_string(value)))
+        .collect::<Vec<_>>();
+    format!("{{{}}}", items.join(", "))
 }
 
 fn js_string(value: &str) -> String {
@@ -1173,9 +1254,67 @@ mod tests {
 
     #[test]
     fn the_restart_foreground_reaches_the_first_reconcile() {
-        let source = script_for_foreground(&[], &[], &[], 3, "org.kde.kate");
+        let source = script_for_foreground(&[], &[], &[], &[], 3, "org.kde.kate", "[]");
         assert!(source.contains(r#"reconcile("org.kde.kate");"#));
         assert!(script_for(&[], &[], &[], 3).contains(r#"reconcile("");"#));
+    }
+
+    #[test]
+    fn the_script_carries_window_aliases() {
+        let script = script_for_foreground(
+            &["com.tencent.wechat".into()],
+            &[],
+            &[],
+            &[("wechat".into(), "com.tencent.wechat".into())],
+            1,
+            "",
+            "[]",
+        );
+        assert!(script.contains(r#"let ALIASES = {"wechat": "com.tencent.wechat"};"#));
+        assert!(script_for(&[], &[], &[], 1).contains("let ALIASES = {};"));
+    }
+
+    #[test]
+    fn an_alias_that_looks_like_a_placeholder_is_not_rewritten() {
+        let script = script_for_foreground(
+            &["app".into()],
+            &[],
+            &[],
+            &[("/* @GENERATION@ */ 0".into(), "app".into())],
+            5,
+            "",
+            "[]",
+        );
+        assert!(script.contains(r#"{"/* @GENERATION@ */ 0": "app"}"#));
+        assert!(script.contains("let generation = 5;"));
+    }
+
+    #[test]
+    fn a_cached_alias_map_expires_and_a_forced_check_ignores_it() {
+        let ids = vec!["app".to_string()];
+        let aliases = vec![("class".to_string(), "app".to_string())];
+        let now = Instant::now();
+        let fresh: AliasCache = Some((ids.clone(), aliases.clone(), now - Duration::from_secs(1)));
+        assert_eq!(
+            cached_aliases(&fresh, &ids, false, now),
+            Some(aliases.clone())
+        );
+        assert_eq!(cached_aliases(&fresh, &ids, true, now), None);
+        let stale: AliasCache = Some((ids.clone(), aliases, now - ALIAS_TTL));
+        assert_eq!(cached_aliases(&stale, &ids, false, now), None);
+        assert_eq!(
+            cached_aliases(&stale, &["other".to_string()], false, now),
+            None
+        );
+    }
+
+    #[test]
+    fn alias_keys_and_values_are_escaped_for_the_script() {
+        assert_eq!(
+            js_object(&[("a\"b".into(), "c\\d".into())]),
+            r#"{"a\"b": "c\\d"}"#
+        );
+        assert_eq!(js_object(&[]), "{}");
     }
 
     #[test]

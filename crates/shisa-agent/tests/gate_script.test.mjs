@@ -9,7 +9,7 @@ import vm from "node:vm";
 // focus reporting.
 const template = readFileSync(new URL("../src/gate-script.js", import.meta.url), "utf8");
 
-function render({ locked = [], allowed = [], restore = [], generation = 1, foreground = "", journal = { value: "[]" } }) {
+function render({ locked = [], allowed = [], restore = [], aliases = {}, generation = 1, foreground = "", journal = { value: "[]" } }) {
   const script = template
     .replace('"@SERVICE@"', JSON.stringify("svc"))
     .replace('/* @SNAPSHOTS@ */ "[]"', JSON.stringify(journal.value))
@@ -18,6 +18,7 @@ function render({ locked = [], allowed = [], restore = [], generation = 1, foreg
     .replace("/* @PROTECTED@ */ []", JSON.stringify(locked))
     .replace("/* @ALLOWED@ */ []", JSON.stringify(allowed))
     .replace("/* @RESTORE@ */ []", JSON.stringify(restore))
+    .replace("/* @ALIASES@ */ {}", JSON.stringify(aliases))
     .replace("/* @GENERATION@ */ 0", String(generation))
     .replace('/* @FOREGROUND@ */ ""', JSON.stringify(foreground));
   assert.ok(!script.includes("@"), "the template has an unreplaced placeholder");
@@ -222,6 +223,47 @@ test("an allowed app is left visible", () => {
 test("resourceClass matches when desktopFileName does not", () => {
   const window = makeWindow("something.else", "org.kde.kate");
   boot({ locked: ["org.kde.kate"], windows: [window] });
+  assert.equal(window.opacity, 0);
+  assert.equal(window.minimized, true);
+});
+
+test("a window alias maps a short app id to the protected app", () => {
+  const window = makeWindow("wechat", "wechat");
+  const env = boot({
+    locked: ["com.tencent.wechat"],
+    aliases: { wechat: "com.tencent.wechat" },
+    windows: [window],
+  });
+  assert.equal(window.opacity, 0);
+  assert.equal(window.minimized, true);
+  // Reports and hides carry the desktop id, not the window's short id.
+  assert.equal(methodCalls(env, "HiddenWindows")[0][6], "1\tcom.tencent.wechat");
+});
+
+test("a window alias applies to the resource class too", () => {
+  const window = makeWindow("something.else", "wechat");
+  boot({
+    locked: ["com.tencent.wechat"],
+    aliases: { wechat: "com.tencent.wechat" },
+    windows: [window],
+  });
+  assert.equal(window.opacity, 0);
+});
+
+test("an alias from a new state revision hides a newly matching window", () => {
+  const window = makeWindow("wechat", "wechat");
+  const env = boot({ windows: [window] });
+  assert.equal(window.opacity, 1);
+  env.options.state = [
+    1,
+    2,
+    ["com.tencent.wechat"],
+    [],
+    [],
+    "",
+    { wechat: "com.tencent.wechat" },
+  ];
+  env.timers[0].onTimeout();
   assert.equal(window.opacity, 0);
   assert.equal(window.minimized, true);
 });

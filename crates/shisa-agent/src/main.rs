@@ -937,6 +937,15 @@ fn signal_loop(
             }
             refresh(handle, &manager, gate, tracker, ticket_sync, refresh_sync);
         }
+        if member == "LaunchRefused"
+            && let Ok((app,)) = message.body().deserialize::<(String,)>()
+        {
+            // The denied exec leaves Portable's controller and an empty
+            // sandbox alive. Stop it so a retry can execute the target again.
+            // The signal arrives on the system bus; the controller is on the
+            // session bus.
+            thread::spawn(move || stop_portable(&app));
+        }
         if member == "SessionUnlocked" {
             // KWin drops the window changes the script makes while the lock
             // screen is still up. The unlock hint arrives a moment before
@@ -975,6 +984,39 @@ fn signal_loop(
     // unit restarts it with new connections and match rules.
     error!("signal stream ended, restarting the agent");
     std::process::exit(1);
+}
+
+/// Stop the Portable sandbox left behind when a protected target's exec is
+/// refused. Portable keeps the controller and an empty sandbox otherwise, so
+/// a later launch connects to it without executing the target again. The
+/// controller is named by the Portable config's sandbox id, which can differ
+/// from the desktop id.
+fn stop_portable(app_id: &str) {
+    let Some(sandbox) =
+        shisa_core::desktop::portable_sandbox_id(app_id, &shisa_core::desktop::Env::current())
+    else {
+        return;
+    };
+    stop_portable_sandbox(&sandbox);
+}
+
+fn stop_portable_sandbox(sandbox: &str) {
+    let Ok(conn) = Connection::session() else {
+        debug!("portable stop for {sandbox}: no session bus");
+        return;
+    };
+    let name = format!("top.kimiblock.portable.{sandbox}");
+    let Ok(proxy) = Proxy::new(
+        &conn,
+        name.as_str(),
+        "/top/kimiblock/portable/daemon",
+        "top.kimiblock.Portable.Controller",
+    ) else {
+        return;
+    };
+    if let Err(error) = proxy.call::<_, _, ()>("Stop", &()) {
+        debug!("portable stop for {sandbox}: {error}");
+    }
 }
 
 fn refresh(
@@ -1618,12 +1660,151 @@ fn open_settings(gate: &Arc<Mutex<Option<window::Gate>>>, restore: bool) {
 mod tests {
     use super::*;
 
+    /// Only one test may change `DBUS_SESSION_BUS_ADDRESS`.
+    static PORTABLE_TEST: Mutex<()> = Mutex::new(());
+
+    struct FakePortable {
+        stopped: Arc<AtomicBool>,
+    }
+
+    #[zbus::interface(name = "top.kimiblock.Portable.Controller")]
+    impl FakePortable {
+        fn stop(&self) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct TestBus {
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A private session bus, or None when `dbus-daemon` is unavailable.
+    fn test_bus(name: &str) -> Option<TestBus> {
+        let dir = std::env::temp_dir().join(format!(
+            "shisa-agent-portable-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let socket = dir.join("bus.sock");
+        let config = dir.join("bus.conf");
+        let xml = format!(
+            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="*"/>
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+            socket.display()
+        );
+        std::fs::write(&config, xml).ok()?;
+        let child = std::process::Command::new("dbus-daemon")
+            .args(["--config-file", config.to_str()?, "--nofork"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !socket.exists() {
+            if Instant::now() >= deadline {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        Some(TestBus { child, dir })
+    }
+
+    /// Restore the session address after the test, including on panic.
+    struct SessionAddress(Option<std::ffi::OsString>);
+
+    impl SessionAddress {
+        fn set(address: &str) -> Self {
+            let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+            unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for SessionAddress {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value) },
+                None => unsafe { std::env::remove_var("DBUS_SESSION_BUS_ADDRESS") },
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_launch_stops_the_portable_controller_on_the_session_bus() {
+        let _serial = PORTABLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = test_bus("stop") else {
+            eprintln!("skip portable stop: no dbus-daemon");
+            return;
+        };
+        let address = format!("unix:path={}", bus.dir.join("bus.sock").display());
+        let _env = SessionAddress::set(&address);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let service = zbus::blocking::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name("top.kimiblock.portable.com.example.app")
+            .unwrap()
+            .serve_at(
+                "/top/kimiblock/portable/daemon",
+                FakePortable {
+                    stopped: stopped.clone(),
+                },
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+
+        stop_portable_sandbox("com.example.app");
+        assert!(stopped.load(Ordering::SeqCst), "Stop was not called");
+
+        // A missing controller is ignored, not a panic.
+        stop_portable_sandbox("com.example.missing");
+        drop(service);
+    }
+
     fn tray_action_channel() -> (ActionSender, Receiver<Action>) {
         let (tx, rx) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
         (
             ActionSender::new(tx, Arc::new(Mutex::new(0)), ACTION_QUEUE_CAPACITY),
             rx,
         )
+    }
+
+    #[test]
+    fn a_launch_refused_body_deserializes_to_the_app() {
+        let message = zbus::Message::signal("/Test", "io.Test", "LaunchRefused")
+            .unwrap()
+            .build(&("app",))
+            .unwrap();
+        assert_eq!(
+            message.body().deserialize::<(String,)>().unwrap(),
+            ("app".to_string(),)
+        );
     }
 
     #[test]

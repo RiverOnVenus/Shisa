@@ -349,6 +349,7 @@ mod tests {
             data_dirs: Vec::new(),
             path: Vec::new(),
             flatpak_roots: Vec::new(),
+            portable_roots: Vec::new(),
             owner: None,
             config_home: PathBuf::new(),
             locale: None,

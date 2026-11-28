@@ -8,6 +8,10 @@ const instance = generation;
 let PROTECTED = /* @PROTECTED@ */ [];
 let ALLOWED = /* @ALLOWED@ */ [];
 let RESTORE = /* @RESTORE@ */ [];
+// A window identity that differs from the app id, mapped back to the app id.
+// A sandboxed app can set its own short Wayland app_id while the desktop file
+// and the daemon use a reverse-DNS id.
+let ALIASES = /* @ALIASES@ */ {};
 
 // internalId identifies one KWin window for its lifetime, including across
 // agent restarts. Capture the whole batch before minimizing any parent.
@@ -163,13 +167,22 @@ function reportHiddenWindows() {
   );
 }
 
+function canonical(id) {
+  if (!id) return "";
+  if (PROTECTED.includes(id) || RESTORE.includes(id)) return id;
+  const app = ALIASES[id];
+  if (app && (PROTECTED.includes(app) || RESTORE.includes(app))) return app;
+  return "";
+}
+
 function appOf(w) {
-  const known = (id) => id && (PROTECTED.includes(id) || RESTORE.includes(id));
   const visited = new Set();
   while (w && !visited.has(w)) {
     visited.add(w);
-    if (known(w.desktopFileName)) return w.desktopFileName;
-    if (known(w.resourceClass)) return w.resourceClass;
+    const byDesktop = canonical(w.desktopFileName);
+    if (byDesktop) return byDesktop;
+    const byClass = canonical(w.resourceClass);
+    if (byClass) return byClass;
     const parent = w.transientFor;
     // A separately identified process (for example a portal) can present a
     // dialog for another app without belonging to that app.
@@ -445,7 +458,8 @@ function sendReport(key) {
     report.event,
     function (accepted) {
       const current = pendingReports.get(key);
-      const ok = accepted === true || (Array.isArray(accepted) && accepted[0] === true);
+      const ok =
+        accepted === true || (Array.isArray(accepted) && accepted[0] === true);
       if (current && current.sequence === report.sequence && ok)
         pendingReports.delete(key);
     },
@@ -495,6 +509,7 @@ timer.timeout.connect(function () {
       allowedApps,
       restoreApps,
       foreground,
+      aliases,
     ] = JSON.parse(payload);
     if (owner !== instance) return;
     if (revision <= generation) {
@@ -510,6 +525,7 @@ timer.timeout.connect(function () {
     PROTECTED = protectedApps;
     ALLOWED = allowedApps;
     RESTORE = restoreApps;
+    ALIASES = aliases || {};
     syncFocus(workspace.activeWindow);
     reconcile(foreground);
   });
