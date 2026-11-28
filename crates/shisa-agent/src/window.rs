@@ -36,6 +36,10 @@ const MAX_SNAPSHOT_BYTES: u64 = 1 << 20;
 /// retried for about a second before the script falls back to the values it
 /// holds in memory, so the wait must outlast that path, not just the load.
 const SCRIPT_START_TIMEOUT: Duration = Duration::from_millis(3000);
+/// A cached alias map is rebuilt after this long, so a desktop entry
+/// installed or changed while the agent runs cannot stay behind a stale
+/// collision check. A forced verification also rebuilds it.
+const ALIAS_TTL: Duration = Duration::from_secs(30);
 /// The focus and relock state shared by the session-bus service and the
 /// refresh that follows shisad.
 #[derive(Default)]
@@ -525,7 +529,7 @@ pub struct Gate {
     stale: Vec<String>,
 }
 
-type AliasCache = Option<(Vec<String>, Vec<(String, String)>)>;
+type AliasCache = Option<(Vec<String>, Vec<(String, String)>, Instant)>;
 
 impl Gate {
     /// None when there is no runtime directory to keep the script in. The
@@ -622,7 +626,7 @@ impl Gate {
             // Nothing stays protected, but the windows of the dropped apps
             // are still hidden by the running script. Load one generation
             // that gives them back, then stop.
-            match self.load(&protected, &allowed, &restore) {
+            match self.load(&protected, &allowed, &restore, verify) {
                 Ok(()) => {
                     self.unload();
                     self.loaded = Some((protected, allowed));
@@ -638,7 +642,7 @@ impl Gate {
             }
             return Err(NoReport::Unconfirmed);
         }
-        match self.load(&protected, &allowed, &restore) {
+        match self.load(&protected, &allowed, &restore, verify) {
             Ok(()) => {
                 debug!(
                     protected = protected.len(),
@@ -754,8 +758,9 @@ impl Gate {
         protected: &[String],
         allowed: &[String],
         restore: &[String],
+        refresh_aliases: bool,
     ) -> Result<(), LoadError> {
-        let aliases = self.aliases_for(protected, restore);
+        let aliases = self.aliases_for(protected, restore, refresh_aliases);
         if self.is_loaded() {
             self.generation += 1;
             self.ready.expect(self.generation);
@@ -894,7 +899,7 @@ impl Gate {
         if protected.is_empty() {
             return;
         }
-        match self.load(&protected, &allowed, &[]) {
+        match self.load(&protected, &allowed, &[], true) {
             Ok(()) => debug!("window gate reapplied after unlock"),
             Err(LoadError::Missing) => debug!("window gate: KWin scripting is not available"),
             Err(LoadError::Other(why)) => warn!("window gate: {why}"),
@@ -964,18 +969,23 @@ enum LoadError {
 
 impl Gate {
     /// Window identifiers that differ from the app id, mapped back to it.
-    /// The map depends only on the protected and restore lists, so a load
-    /// that changes only the allowed list reuses the cached one instead of
-    /// reading every desktop file again.
-    fn aliases_for(&mut self, protected: &[String], restore: &[String]) -> Vec<(String, String)> {
+    /// The map depends on the protected and restore lists and on the installed
+    /// desktop files. A normal load reuses a map built within `ALIAS_TTL`, and
+    /// a forced verification rebuilds it so a newly installed entry cannot
+    /// stay behind a stale collision check.
+    fn aliases_for(
+        &mut self,
+        protected: &[String],
+        restore: &[String],
+        refresh: bool,
+    ) -> Vec<(String, String)> {
         let ids = alias_ids(protected, restore);
-        if let Some((cached, aliases)) = &self.alias_cache
-            && *cached == ids
-        {
-            return aliases.clone();
+        let now = Instant::now();
+        if let Some(aliases) = cached_aliases(&self.alias_cache, &ids, refresh, now) {
+            return aliases;
         }
         let aliases = desktop::window_aliases(&ids, &Env::current());
-        self.alias_cache = Some((ids, aliases.clone()));
+        self.alias_cache = Some((ids, aliases.clone(), now));
         aliases
     }
 
@@ -1044,6 +1054,24 @@ fn script_for(
     generation: u64,
 ) -> String {
     script_for_foreground(protected, allowed, restore, &[], generation, "", "[]")
+}
+
+/// A cached alias map, when it still matches and has not expired. A forced
+/// verification never uses the cache.
+fn cached_aliases(
+    cache: &AliasCache,
+    ids: &[String],
+    refresh: bool,
+    now: Instant,
+) -> Option<Vec<(String, String)>> {
+    if refresh {
+        return None;
+    }
+    let (cached, aliases, built) = cache.as_ref()?;
+    if cached != ids || now.duration_since(*built) >= ALIAS_TTL {
+        return None;
+    }
+    Some(aliases.clone())
 }
 
 /// The app ids whose window identities may need an alias. `restore` covers
@@ -1259,6 +1287,25 @@ mod tests {
         );
         assert!(script.contains(r#"{"/* @GENERATION@ */ 0": "app"}"#));
         assert!(script.contains("let generation = 5;"));
+    }
+
+    #[test]
+    fn a_cached_alias_map_expires_and_a_forced_check_ignores_it() {
+        let ids = vec!["app".to_string()];
+        let aliases = vec![("class".to_string(), "app".to_string())];
+        let now = Instant::now();
+        let fresh: AliasCache = Some((ids.clone(), aliases.clone(), now - Duration::from_secs(1)));
+        assert_eq!(
+            cached_aliases(&fresh, &ids, false, now),
+            Some(aliases.clone())
+        );
+        assert_eq!(cached_aliases(&fresh, &ids, true, now), None);
+        let stale: AliasCache = Some((ids.clone(), aliases, now - ALIAS_TTL));
+        assert_eq!(cached_aliases(&stale, &ids, false, now), None);
+        assert_eq!(
+            cached_aliases(&stale, &["other".to_string()], false, now),
+            None
+        );
     }
 
     #[test]
