@@ -49,7 +49,7 @@ Plasma 6.8.3 was probed in a live Wayland session and its `libnotificationmanage
 ### Coverage limits
 
 - A notification that Plasma cannot match to the app stays visible.
-- An app id with `[`, `]`, `\\`, or a control character is left alone, because KConfig escapes such a group name and the agent could not read its record back.
+- An app id with `[`, `]`, `\`, or a control character is left alone, because KConfig escapes such a group name and the agent could not read its record back.
 - Turning on Do Not Disturb while an app is hidden lists its new notifications in the history.
 - The app's own tray icon, its unread badge there, and sounds the app plays itself are outside Plasma's notification settings.
 - Same-account processes, including System Settings, can change the keys back.
