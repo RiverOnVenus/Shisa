@@ -88,6 +88,11 @@ pub fn saved(config_home: &Path) -> Option<Language> {
 /// account's uid: the opened file must then belong to it, so a link to a
 /// root-only file is not read on the account's behalf.
 pub fn saved_as(config_home: &Path, owner: Option<u32>) -> Option<Language> {
+    // A relative directory would name a file under the process's working
+    // directory, which is not the account's preference.
+    if !config_home.is_absolute() {
+        return None;
+    }
     let text = read_preference(&config_path(config_home), owner).ok()?;
     let config: UiConfig = toml::from_str(&text).ok()?;
     Language::from_tag(config.language.as_deref()?)
@@ -127,13 +132,20 @@ pub fn for_account_as(config_home: &Path, locale: Option<&str>, owner: Option<u3
     saved_as(config_home, owner).unwrap_or_else(|| Language::from_locale(locale))
 }
 
-/// The config directory for this process, when HOME is known.
+/// The config directory for this process, when HOME is known. A relative
+/// HOME would name a directory under the working directory, which is not the
+/// account's configuration.
 fn config_home() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".config"))
+        })
 }
 
 /// The language for this process.
@@ -162,6 +174,12 @@ pub fn save(language: Language) -> io::Result<()> {
 
 /// Save a choice in an explicit config directory. Used by `save` and tests.
 pub fn save_to(config_home: &Path, language: Language) -> io::Result<()> {
+    if !config_home.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "config directory is not absolute",
+        ));
+    }
     let path = config_path(config_home);
     let Some(dir) = path.parent() else {
         return Err(io::Error::new(
