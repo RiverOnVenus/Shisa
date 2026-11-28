@@ -1545,8 +1545,13 @@ fn walk_desktop_files(
     if *visited >= limit {
         return false;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A data directory without an applications subtree is empty, not a
+        // truncated scan. Env includes optional Flatpak export directories
+        // that need not exist.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     };
     for entry in entries.flatten() {
         if *visited >= limit {
@@ -2547,6 +2552,19 @@ mod tests {
             !complete,
             "a truncated directory must mark the scan incomplete"
         );
+    }
+
+    #[test]
+    fn a_missing_applications_directory_is_complete() {
+        let fx = fixture("missing-applications");
+        let missing = fx.dir.join("not-installed");
+        let mut out = Vec::new();
+        let mut visited = 0;
+        assert!(
+            walk_desktop_files(&missing, "", &mut out, 0, &mut visited, 16),
+            "a missing applications directory must count as empty, not truncated"
+        );
+        assert!(out.is_empty());
     }
 
     #[test]
