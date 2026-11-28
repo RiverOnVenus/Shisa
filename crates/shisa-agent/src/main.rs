@@ -988,13 +988,24 @@ fn signal_loop(
 
 /// Stop the Portable sandbox left behind when a protected target's exec is
 /// refused. Portable keeps the controller and an empty sandbox otherwise, so
-/// a later launch connects to it without executing the target again.
+/// a later launch connects to it without executing the target again. The
+/// controller is named by the Portable config's sandbox id, which can differ
+/// from the desktop id.
 fn stop_portable(app_id: &str) {
-    let Ok(conn) = Connection::session() else {
-        debug!("portable stop for {app_id}: no session bus");
+    let Some(sandbox) =
+        shisa_core::desktop::portable_sandbox_id(app_id, &shisa_core::desktop::Env::current())
+    else {
         return;
     };
-    let name = format!("top.kimiblock.portable.{app_id}");
+    stop_portable_sandbox(&sandbox);
+}
+
+fn stop_portable_sandbox(sandbox: &str) {
+    let Ok(conn) = Connection::session() else {
+        debug!("portable stop for {sandbox}: no session bus");
+        return;
+    };
+    let name = format!("top.kimiblock.portable.{sandbox}");
     let Ok(proxy) = Proxy::new(
         &conn,
         name.as_str(),
@@ -1004,7 +1015,7 @@ fn stop_portable(app_id: &str) {
         return;
     };
     if let Err(error) = proxy.call::<_, _, ()>("Stop", &()) {
-        debug!("portable stop for {app_id}: {error}");
+        debug!("portable stop for {sandbox}: {error}");
     }
 }
 
@@ -1768,11 +1779,11 @@ mod tests {
             .build()
             .unwrap();
 
-        stop_portable("com.example.app");
+        stop_portable_sandbox("com.example.app");
         assert!(stopped.load(Ordering::SeqCst), "Stop was not called");
 
         // A missing controller is ignored, not a panic.
-        stop_portable("com.example.missing");
+        stop_portable_sandbox("com.example.missing");
         drop(service);
     }
 

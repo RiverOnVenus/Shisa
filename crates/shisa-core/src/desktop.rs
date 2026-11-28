@@ -452,10 +452,14 @@ pub fn display_name(app_id: &str, env: &Env) -> String {
 /// that is another installed app's id, or that two apps claim as
 /// `StartupWMClass`, is dropped instead of hiding one app's windows under the
 /// other's lock, even when only one of them is protected. A scan that stops
-/// at the byte budget returns no aliases: a partial table cannot tell which
-/// identifiers are ambiguous.
+/// at the entry or byte budget returns no aliases: a partial table cannot
+/// tell which identifiers are ambiguous.
 pub fn window_aliases(app_ids: &[String], env: &Env) -> Vec<(String, String)> {
     if app_ids.is_empty() {
+        return Vec::new();
+    }
+    let (files, complete) = all_desktop_files_with(env, MAX_ENTRIES);
+    if !complete {
         return Vec::new();
     }
     let wanted: HashSet<&str> = app_ids.iter().map(String::as_str).collect();
@@ -463,7 +467,7 @@ pub fn window_aliases(app_ids: &[String], env: &Env) -> Vec<(String, String)> {
     let mut desktop_ids: HashSet<String> = HashSet::new();
     let mut claims: HashMap<String, HashSet<String>> = HashMap::new();
     let mut bytes = 0usize;
-    for (id, path) in all_desktop_files(env) {
+    for (id, path) in files {
         if !seen.insert(id.clone()) {
             continue;
         }
@@ -624,34 +628,36 @@ impl PortableEntries {
     }
 }
 
-/// Read the target Portable starts for `conf`. `conf` is either an app id
-/// looked up in `portable_roots` or an absolute path to a config file.
-fn read_portable_target(conf: &str, env: &Env, bytes: &mut usize) -> Option<PathBuf> {
+/// Read the Portable configuration `conf` selects. `conf` is an app id looked
+/// up in `portable_roots` or an absolute path to a config file. This mirrors
+/// Portable's precedence.
+fn read_portable_config(conf: &str, env: &Env) -> Option<String> {
     let path = Path::new(conf);
-    let (text, id_hint) = if path.is_absolute() {
-        (env.read(path).ok()?, None)
-    } else {
-        // A relative path is interpreted against Portable's working
-        // directory, which the resolver does not know.
-        if !single_component(conf) {
-            return None;
+    if path.is_absolute() {
+        return env.read(path).ok();
+    }
+    // A relative path is interpreted against Portable's working directory,
+    // which the resolver does not know.
+    if !single_component(conf) {
+        return None;
+    }
+    for root in &env.portable_roots {
+        match env.read(&root.join(conf).join("config.toml")) {
+            Ok(text) => return Some(text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Portable selects the first config that exists and then fails if
+            // it cannot parse it, instead of falling through.
+            Err(_) => return None,
         }
-        let mut text = None;
-        for root in &env.portable_roots {
-            match env.read(&root.join(conf).join("config.toml")) {
-                Ok(read) => {
-                    text = Some(read);
-                    break;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                // Portable selects the first config that exists and then
-                // fails if it cannot parse it, instead of falling through.
-                Err(_) => return None,
-            }
-        }
-        (text?, Some(conf))
-    };
+    }
+    None
+}
+
+/// Read the target Portable starts for `conf`.
+fn read_portable_target(conf: &str, env: &Env, bytes: &mut usize) -> Option<PathBuf> {
+    let text = read_portable_config(conf, env)?;
     *bytes += text.len();
+    let id_hint = (!Path::new(conf).is_absolute()).then_some(conf);
     let PortableConfig { metadata, exec } = toml::from_str::<PortableConfig>(&text).ok()?;
     let app_id = metadata
         .as_ref()
@@ -660,6 +666,26 @@ fn read_portable_target(conf: &str, env: &Env, bytes: &mut usize) -> Option<Path
     let exec = exec?;
     let target = exec.target?;
     portable_target_file(&target, app_id, exec.overlay, env)
+}
+
+/// The Portable sandbox id whose controller serves `app_id` on the session
+/// bus. None when the desktop entry does not invoke Portable or the selected
+/// config cannot be read. A renamed desktop entry can select a config with a
+/// different `metadata.appID`, so this is not always the desktop id.
+pub fn portable_sandbox_id(app_id: &str, env: &Env) -> Option<String> {
+    let (_, desktop) = all_desktop_files(env)
+        .into_iter()
+        .find(|(id, _)| id == app_id)?;
+    let text = env.read(&desktop).ok()?;
+    if is_hidden(&text) {
+        return None;
+    }
+    let conf = exec_lines(&text)
+        .into_iter()
+        .find_map(|exec| portable_conf(&split_exec(&exec)))?;
+    let config: PortableConfig = toml::from_str(&read_portable_config(&conf, env)?).ok()?;
+    let id = config.metadata?.app_id?;
+    single_component(&id).then_some(id)
 }
 
 fn portable_target_file(target: &str, app_id: &str, overlay: bool, env: &Env) -> Option<PathBuf> {
@@ -1506,7 +1532,8 @@ fn target_of(all: &[String], args: &[String]) -> String {
 /// Walk one applications directory, counting every entry against the scan
 /// budget. The budget is on entries visited, not on the `.desktop` files that
 /// make it into `out`: a directory full of unrelated files must not make the
-/// root-side scan walk it without bound.
+/// root-side scan walk it without bound. Returns whether the directory was
+/// scanned completely.
 fn walk_desktop_files(
     dir: &Path,
     prefix: &str,
@@ -1514,16 +1541,16 @@ fn walk_desktop_files(
     depth: u8,
     visited: &mut usize,
     limit: usize,
-) {
+) -> bool {
     if *visited >= limit {
-        return;
+        return false;
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return false;
     };
     for entry in entries.flatten() {
         if *visited >= limit {
-            return;
+            return false;
         }
         *visited += 1;
         let path = entry.path();
@@ -1532,33 +1559,42 @@ fn walk_desktop_files(
         // directory. A symlinked desktop file itself is still read.
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         if is_dir {
-            if depth < 3 {
-                walk_desktop_files(
+            if depth < 3
+                && !walk_desktop_files(
                     &path,
                     &format!("{prefix}{name}-"),
                     out,
                     depth + 1,
                     visited,
                     limit,
-                );
+                )
+            {
+                return false;
             }
         } else if let Some(id) = name.strip_suffix(".desktop") {
             out.push((format!("{prefix}{id}"), path));
         }
     }
+    true
 }
 
 fn all_desktop_files(env: &Env) -> Vec<(String, PathBuf)> {
-    all_desktop_files_with(env, MAX_ENTRIES)
+    all_desktop_files_with(env, MAX_ENTRIES).0
 }
 
-fn all_desktop_files_with(env: &Env, limit: usize) -> Vec<(String, PathBuf)> {
+/// The desktop files found within `limit` directory entries, and whether every
+/// directory was scanned completely. A truncated scan can miss a desktop id or
+/// a competing claim, so callers that need an unambiguous view must not use a
+/// partial result.
+fn all_desktop_files_with(env: &Env, limit: usize) -> (Vec<(String, PathBuf)>, bool) {
     let mut out = Vec::new();
     let mut visited = 0;
+    let mut complete = true;
     let dirs = env.data_dirs.len();
     for (index, dir) in env.data_dirs.iter().enumerate() {
         let left = limit.saturating_sub(visited);
         if left == 0 {
+            complete = false;
             break;
         }
         // Divide what is left by the directories still to scan, so one
@@ -1566,16 +1602,18 @@ fn all_desktop_files_with(env: &Env, limit: usize) -> Vec<(String, PathBuf)> {
         // the directories after it.
         let share = (left / (dirs - index)).max(1);
         let stop = visited + share.min(left);
-        walk_desktop_files(
+        if !walk_desktop_files(
             &dir.join("applications"),
             "",
             &mut out,
             0,
             &mut visited,
             stop,
-        );
+        ) {
+            complete = false;
+        }
     }
-    out
+    (out, complete)
 }
 
 #[cfg(test)]
@@ -2023,6 +2061,55 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_portable_entry_reports_the_config_sandbox_id() {
+        let fx = fixture("portable-renamed");
+        let portable = binary(&fx, "portable");
+        let target = binary(&fx, "renamed-target");
+        portable_config(
+            &fx,
+            1,
+            "renamed.entry",
+            &portable_body("com.example.sandbox", &target, false),
+        );
+        app(
+            &fx,
+            "renamed.entry",
+            &format!(
+                "[Desktop Entry]\nName=Renamed\nExec=env PORTABLE_CONF=renamed.entry {}\n",
+                portable.display()
+            ),
+        );
+        assert_eq!(
+            portable_sandbox_id("renamed.entry", &fx.env),
+            Some("com.example.sandbox".into())
+        );
+        app(&fx, "plain", "[Desktop Entry]\nName=Plain\nExec=plain\n");
+        assert_eq!(portable_sandbox_id("plain", &fx.env), None);
+    }
+
+    #[test]
+    fn an_absolute_portable_config_reports_its_sandbox_id() {
+        let fx = fixture("portable-absolute-config");
+        let portable = binary(&fx, "portable");
+        let target = binary(&fx, "custom-target");
+        let config = fx.dir.join("custom.toml");
+        fs::write(&config, portable_body("com.example.custom", &target, false)).unwrap();
+        app(
+            &fx,
+            "custom.entry",
+            &format!(
+                "[Desktop Entry]\nName=Custom\nExec=env PORTABLE_CONF={} {}\n",
+                config.display(),
+                portable.display()
+            ),
+        );
+        assert_eq!(
+            portable_sandbox_id("custom.entry", &fx.env),
+            Some("com.example.custom".into())
+        );
+    }
+
+    #[test]
     fn a_portable_bare_target_prefers_the_app_bin_layer() {
         let fx = fixture("portable-overlay");
         let portable = binary(&fx, "portable");
@@ -2412,7 +2499,8 @@ mod tests {
         }
         let mut out = Vec::new();
         let mut visited = 0;
-        walk_desktop_files(&dir, "", &mut out, 0, &mut visited, 4);
+        let complete = walk_desktop_files(&dir, "", &mut out, 0, &mut visited, 4);
+        assert!(!complete);
         assert_eq!(visited, 4);
         assert!(out.is_empty());
 
@@ -2425,12 +2513,12 @@ mod tests {
             "budget.test",
             &format!("[Desktop Entry]\nName=Budget\nExec={}\n", bin.display()),
         );
-        assert!(all_desktop_files_with(&fx.env, 0).is_empty());
-        assert!(
-            all_desktop_files_with(&fx.env, MAX_ENTRIES)
-                .iter()
-                .any(|(id, _)| id == "budget.test")
-        );
+        let (empty, complete) = all_desktop_files_with(&fx.env, 0);
+        assert!(empty.is_empty());
+        assert!(!complete);
+        let (files, complete) = all_desktop_files_with(&fx.env, MAX_ENTRIES);
+        assert!(complete);
+        assert!(files.iter().any(|(id, _)| id == "budget.test"));
     }
 
     #[test]
@@ -2450,11 +2538,14 @@ mod tests {
         .unwrap();
         let mut env = fx.env.clone();
         env.data_dirs.push(second);
+        let (files, complete) = all_desktop_files_with(&env, 4);
         assert!(
-            all_desktop_files_with(&env, 4)
-                .iter()
-                .any(|(id, _)| id == "share.test"),
+            files.iter().any(|(id, _)| id == "share.test"),
             "a directory full of unrelated files used the whole scan budget"
+        );
+        assert!(
+            !complete,
+            "a truncated directory must mark the scan incomplete"
         );
     }
 
