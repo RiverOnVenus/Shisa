@@ -216,26 +216,45 @@ impl<S: Store> Concealer<S> {
     }
 }
 
-/// Save the original values once, then turn the three switches off. The
-/// record is written first: a crash between the two steps must leave a
-/// record to restore from, never changed values without one.
+/// Save the values to restore, then turn the three switches off. The record
+/// is written first: a crash between the two steps must leave a record to
+/// restore from, never changed values without one.
+///
+/// A key that does not read false while the app is hidden was changed by
+/// the user, or was never hidden. Its current value, or `default` when the
+/// key is gone, replaces the saved one before the switch goes off again, so
+/// a change made while hidden survives a later refresh. A key that reads
+/// false keeps its saved value.
 fn conceal(store: &impl Store, app: &str, group: &HashMap<String, String>) -> io::Result<()> {
-    if !group.contains_key(SAVED_KEY) {
-        // A value the record cannot hold would come back as Plasma's default,
-        // so the user's setting would be lost. Leave the app alone instead.
-        if let Some(key) = KEYS
-            .iter()
-            .find(|key| group.get(**key).is_some_and(|value| !recordable(value)))
-        {
-            return Err(io::Error::other(format!(
-                "{key} has a value the saved record cannot hold, leaving the app's settings alone"
-            )));
-        }
-        let saved = KEYS
-            .iter()
-            .map(|key| format!("{key}:{}", group.get(*key).map_or(DEFAULT, String::as_str)))
-            .collect::<Vec<_>>()
-            .join(",");
+    let old = group.get(SAVED_KEY).map(|text| parse_saved(text));
+    let mut values = Vec::with_capacity(KEYS.len());
+    for key in KEYS {
+        let value = match group.get(key).map(String::as_str) {
+            Some(HIDDEN) => match &old {
+                // No record yet: the user had the switch off.
+                None => HIDDEN,
+                Some(Some(saved)) => saved.get(key).map_or(DEFAULT, String::as_str),
+                // A damaged record falls back to Plasma's default, as
+                // `reveal` would.
+                Some(None) => DEFAULT,
+            },
+            Some(value) => {
+                // A value the record cannot hold would come back as Plasma's
+                // default, so the user's setting would be lost. Leave the app
+                // alone instead.
+                if !recordable(value) {
+                    return Err(io::Error::other(format!(
+                        "{key} has a value the saved record cannot hold, leaving the app's settings alone"
+                    )));
+                }
+                value
+            }
+            None => DEFAULT,
+        };
+        values.push(format!("{key}:{value}"));
+    }
+    let saved = values.join(",");
+    if group.get(SAVED_KEY) != Some(&saved) {
         store.write(app, SAVED_KEY, Some(&saved))?;
         debug!(app, saved, "saved notification settings");
     }
@@ -571,6 +590,29 @@ mod tests {
         concealer.sync(7, &ids(&["chat"]), &[]);
         assert!(fake.writes.borrow().is_empty());
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("tr ue"));
+    }
+
+    #[test]
+    fn a_change_made_while_hidden_survives_another_refresh() {
+        let fake = Fake::with("chat", &[("ShowPopups", "false")]);
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["chat"]));
+        concealer.sync(1, &ids(&["chat"]), &[]);
+        {
+            let mut groups = fake.groups.borrow_mut();
+            let group = groups.get_mut("chat").unwrap();
+            group.insert("ShowPopups".into(), "true".into());
+            group.remove("ShowInHistory");
+        }
+        concealer.sync(2, &ids(&["chat"]), &[]);
+        for key in KEYS {
+            assert_eq!(fake.value("chat", key).as_deref(), Some("false"));
+        }
+        concealer.sync(3, &ids(&["chat"]), &ids(&["chat"]));
+        assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("true"));
+        assert_eq!(fake.value("chat", "ShowInHistory"), None);
+        assert_eq!(fake.value("chat", "ShowBadges"), None);
+        assert_eq!(fake.value("chat", SAVED_KEY), None);
     }
 
     #[test]
