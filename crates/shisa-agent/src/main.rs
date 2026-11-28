@@ -18,7 +18,7 @@ use shisa_core::dbus::{
     LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH, method_unavailable,
 };
 use shisa_core::i18n::{self, Language, lock_report_text};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -894,6 +894,9 @@ fn signal_loop(
     ticket_sync: &Arc<Mutex<()>>,
     refresh_sync: &Arc<Mutex<()>>,
 ) {
+    // One worker for the whole life of the process. The thread that receives
+    // the signals must not scan the desktop files itself.
+    let portable = PortableStops::start();
     let rule = match MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(BUS_NAME)
@@ -955,9 +958,9 @@ fn signal_loop(
         {
             // The denied exec leaves Portable's controller and an empty
             // sandbox alive. Stop it so a retry can execute the target again.
-            // The signal arrives on the system bus; the controller is on the
-            // session bus.
-            thread::spawn(move || stop_portable(&app));
+            // The signal arrives on the system bus and the controller is on
+            // the session bus.
+            portable.stop(&app);
         }
         if member == "SessionUnlocked" {
             // KWin drops the window changes the script makes while the lock
@@ -999,11 +1002,110 @@ fn signal_loop(
     std::process::exit(1);
 }
 
-/// Stop the Portable sandbox left behind when a protected target's exec is
-/// refused. Portable keeps the controller and an empty sandbox otherwise, so
-/// a later launch connects to it without executing the target again. The
-/// controller is named by the Portable config's sandbox id, which can differ
-/// from the desktop id.
+/// How long a resolved Portable sandbox id is reused for a refused launch.
+/// The desktop files and Portable configs are re-read after this, so a
+/// renamed entry or a repaired configuration is picked up without a restart.
+const PORTABLE_LOOKUP_TTL: Duration = Duration::from_secs(60);
+
+/// App ids waiting for a Portable cleanup, with the sender that queues them.
+type PortableQueue = (mpsc::Sender<String>, Arc<Mutex<HashSet<String>>>);
+
+/// Stops the Portable sandboxes left behind by refused launches.
+///
+/// Portable keeps the controller and an empty sandbox alive after a denied
+/// exec, so a later launch connects to that sandbox without executing the
+/// target again. The controller is named by the Portable config's sandbox
+/// id, which can differ from the desktop id.
+///
+/// A refused launch is often retried in a loop and the daemon sends one
+/// signal per refusal. Each signal used to start its own thread and walk
+/// every desktop file, so a burst multiplied both. One worker serializes the
+/// work, the queued set collapses repeats of an app that is still waiting,
+/// and a resolved id is reused for [`PORTABLE_LOOKUP_TTL`].
+struct PortableStops {
+    queue: Option<PortableQueue>,
+}
+
+impl PortableStops {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::channel::<String>();
+        let queued: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let taken = queued.clone();
+        let spawned = thread::Builder::new()
+            .name("portable".into())
+            .spawn(move || {
+                let mut cache = PortableCache::default();
+                for app in rx {
+                    taken.lock().unwrap().remove(&app);
+                    cache.stop(&app);
+                }
+            });
+        match spawned {
+            Ok(_) => PortableStops {
+                queue: Some((tx, queued)),
+            },
+            Err(e) => {
+                // Without the worker the caller stops the sandbox itself on
+                // the receiving thread, as it did before.
+                warn!("portable cleanup: {e}");
+                PortableStops { queue: None }
+            }
+        }
+    }
+
+    fn stop(&self, app: &str) {
+        let Some((tx, queued)) = &self.queue else {
+            stop_portable(app);
+            return;
+        };
+        {
+            let mut queued = queued.lock().unwrap();
+            if !queued.insert(app.to_string()) {
+                return;
+            }
+        }
+        if tx.send(app.to_string()).is_err() {
+            queued.lock().unwrap().remove(app);
+        }
+    }
+}
+
+/// Sandbox ids resolved recently, keyed by app id. A resolution walks the
+/// desktop files and the Portable configs, so a burst of refusals for one
+/// app must not repeat it.
+#[derive(Default)]
+struct PortableCache {
+    ids: HashMap<String, (Instant, Option<String>)>,
+}
+
+impl PortableCache {
+    fn stop(&mut self, app: &str) {
+        let now = Instant::now();
+        self.ids
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < PORTABLE_LOOKUP_TTL);
+        let sandbox = match self.ids.get(app) {
+            Some((_, id)) => id.clone(),
+            None => {
+                // A renamed entry or a changed Portable config is picked up
+                // after the TTL. A stale id only means one Stop call is
+                // missed, which is the same result as a failed resolution.
+                let id = shisa_core::desktop::portable_sandbox_id(
+                    app,
+                    &shisa_core::desktop::Env::current(),
+                );
+                self.ids.insert(app.to_string(), (now, id.clone()));
+                id
+            }
+        };
+        if let Some(sandbox) = sandbox {
+            stop_portable_sandbox(&sandbox);
+        }
+    }
+}
+
+/// Stop the Portable sandbox of `app_id` on the calling thread. This is the
+/// fallback for a process that could not start the cleanup worker. See
+/// [`PortableStops`] for the normal path and why the sandbox has to go.
 fn stop_portable(app_id: &str) {
     let Some(sandbox) =
         shisa_core::desktop::portable_sandbox_id(app_id, &shisa_core::desktop::Env::current())
@@ -1189,7 +1291,7 @@ fn hide_after_window_close(app: &str) {
         // Keep a hung shisad from holding the action thread, which also
         // serves the tray menu and restores.
         let conn = zbus::blocking::connection::Builder::system()?
-            .method_timeout(Duration::from_secs(2))
+            .method_timeout(DAEMON_READ_TIMEOUT)
             .build()?;
         ManagerProxyBlocking::new(&conn)?.hide(app)
     })();
@@ -1216,7 +1318,7 @@ fn check_lock(gate: &Mutex<Option<window::Gate>>) -> LockReport {
         // action thread and the caller's report.
         let conn = zbus::blocking::connection::Builder::system()
             .ok()?
-            .method_timeout(Duration::from_secs(2))
+            .method_timeout(DAEMON_READ_TIMEOUT)
             .build()
             .ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
