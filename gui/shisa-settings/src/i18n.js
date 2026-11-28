@@ -131,6 +131,9 @@ const zh = {
   "app.relock.sub": "宽限期内恢复不再询问。",
   "app.relock.warn":
     "失焦隐藏保留启动凭证，宽限期内从恢复面板或应用自己的托盘图标都能免密还原。借出桌面前请先「锁定受保护应用」。",
+  "app.notifications.name": "隐藏通知",
+  "app.notifications.sub": "窗口隐藏期间，弹窗和通知历史里也看不到它，恢复后通知还在。",
+  "app.notifications.warn": "开着勿扰时收到的通知仍会进入通知历史。",
   "app.advanced": "高级设置",
   "app.customRelock": "自定义失焦时长",
   "app.autostart.name": "自启动",
@@ -351,6 +354,11 @@ const en = {
   "app.relock.sub": "Restoring in the grace period does not ask again.",
   "app.relock.warn":
     "A focus-loss hide keeps the launch ticket, so the restore panel and the app's own tray icon can restore the window without a password until the grace period ends. Use Lock protected apps before lending the desktop.",
+  "app.notifications.name": "Hide notifications",
+  "app.notifications.sub":
+    "While the windows are hidden, its popups and history entries are hidden too. They come back with the windows.",
+  "app.notifications.warn":
+    "Notifications that arrive during Do Not Disturb still appear in the history.",
   "app.advanced": "Advanced settings",
   "app.customRelock": "Custom focus-loss delay",
   "app.autostart.name": "Autostart",

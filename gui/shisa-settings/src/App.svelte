@@ -61,7 +61,9 @@
 
   // App page. `ready` keeps the controls hidden until the daemon answered, so
   // they never show defaults and then jump.
-  let config = $state({ grace: 300, autostart: false, relock: 0, protected: false, ready: false });
+  // hideNotifications is null when the daemon predates the option or the
+  // read failed, and the page then leaves the switch out.
+  let config = $state({ grace: 300, autostart: false, relock: 0, hideNotifications: null, protected: false, ready: false });
   let resolved = $state([]);
   let notes = $state([]);
   // Null while the resolve request is in flight, true on a successful read,
@@ -480,24 +482,33 @@
     newPath = "";
     rememberApp(id);
     const row = apps.find((a) => a.id === id);
-    config = { grace: 0, autostart: false, relock: 0, protected: row?.protected === true, ready: false };
+    config = { grace: 0, autostart: false, relock: 0, hideNotifications: null, protected: row?.protected === true, ready: false };
     resolved = [];
     notes = [];
     resolveOk = null;
     // Asking both at once avoids a half-loaded page. A failed resolve is
     // kept as an unknown, not as "this app cannot be protected".
     try {
-      const [cfg, res] = await Promise.all([
+      const [cfg, res, hideNotifications] = await Promise.all([
         invoke("app_config", { appId: id }),
         invoke("resolve_app", { appId: id }).then(
           (value) => ({ ok: true, value }),
           (reason) => ({ ok: false, reason }),
         ),
+        // An unknown answer hides the switch rather than showing a guess.
+        invoke("hide_notifications", { appId: id }).catch(() => null),
       ]);
       // The user may have moved on while the daemon was answering. The
       // generation orders two reads of the same app in an A → B → A switch.
       if (gen !== selectGeneration || currentId !== id || page !== "app") return;
-      config = { grace: cfg[0], autostart: cfg[1], relock: cfg[3], protected: cfg[2], ready: true };
+      config = {
+        grace: cfg[0],
+        autostart: cfg[1],
+        relock: cfg[3],
+        hideNotifications: typeof hideNotifications === "boolean" ? hideNotifications : null,
+        protected: cfg[2],
+        ready: true,
+      };
       graceApp = !isPreset(cfg[0]);
       relockApp = !isRelockPreset(cfg[3]);
       // A protected app whose desktop file is gone keeps its switch so it can
@@ -726,6 +737,17 @@
     const id = currentId;
     change(
       () => invoke("set_relock", { appId: id, seconds }),
+      async () => {
+        if (currentId === id) await select(id);
+      },
+    );
+  }
+
+  function setHideNotifications(on) {
+    if (on === config.hideNotifications) return;
+    const id = currentId;
+    change(
+      () => invoke("set_hide_notifications", { appId: id, on }),
       async () => {
         if (currentId === id) await select(id);
       },
@@ -1580,6 +1602,25 @@
                     <div class="who">
                       <div class="sub warn">{t("app.relock.warn")}</div>
                     </div>
+                  </div>
+                {/if}
+                {#if config.hideNotifications !== null}
+                  <div class="prefrow" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
+                    <div class="who">
+                      <div class="name">{t("app.notifications.name")}</div>
+                      <div class="sub">{t("app.notifications.sub")}</div>
+                      {#if config.hideNotifications}
+                        <div class="sub warn">{t("app.notifications.warn")}</div>
+                      {/if}
+                    </div>
+                    <button
+                      class="lib-switch"
+                      class:on={config.hideNotifications}
+                      role="switch"
+                      aria-checked={config.hideNotifications}
+                      aria-label={t("app.notifications.name")}
+                      onclick={() => setHideNotifications(!config.hideNotifications)}
+                    ><i></i></button>
                   </div>
                 {/if}
                 <details class="advanced" use:fold transition:slide={{ duration: motionMs(180), easing: cubicOut }}>

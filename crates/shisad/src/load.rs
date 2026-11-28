@@ -235,6 +235,7 @@ pub fn apply(
                 grace_seconds: None,
                 autostart: Autostart::Prompt,
                 relock_after_unfocus_seconds: 0,
+                hide_notifications: false,
             });
         }
         Change::Protected(false) => config.apps.retain(|a| a.id != app),
@@ -266,6 +267,7 @@ pub fn apply(
         Change::Relock(seconds) => {
             entry(config, app)?.relock_after_unfocus_seconds = *seconds;
         }
+        Change::HideNotifications(on) => entry(config, app)?.hide_notifications = *on,
     }
     Ok(())
 }
@@ -404,6 +406,7 @@ fn load_with(
                 relock: Duration::from_secs(
                     app.relock_after_unfocus_seconds.min(MAX_RELOCK_SECONDS),
                 ),
+                hide_notifications: app.hide_notifications,
                 paths: app.paths.clone(),
                 effective,
                 files: ids,
@@ -556,6 +559,7 @@ mod tests {
             grace: Duration::ZERO,
             autostart: false,
             relock: Duration::ZERO,
+            hide_notifications: false,
             paths: vec![bin.clone()],
             effective: vec![bin.clone()],
             files: vec![id],
@@ -611,6 +615,7 @@ mod tests {
                         grace: Duration::ZERO,
                         autostart: false,
                         relock: Duration::ZERO,
+                        hide_notifications: false,
                         paths: vec![path],
                         effective,
                         files,
@@ -723,6 +728,31 @@ mod tests {
         assert_eq!(config.apps[0].relock_after_unfocus_seconds, 300);
         assert!(check_range(&Change::Relock(MAX_RELOCK_SECONDS)).is_ok());
         assert!(check_range(&Change::Relock(MAX_RELOCK_SECONDS + 1)).is_err());
+        apply(
+            &mut config,
+            "app",
+            &Change::HideNotifications(true),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(config.apps[0].hide_notifications);
+        apply(
+            &mut config,
+            "app",
+            &Change::HideNotifications(false),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(!config.apps[0].hide_notifications);
+        assert!(
+            apply(
+                &mut config,
+                "other",
+                &Change::HideNotifications(true),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
         let first = paths().pop().unwrap();
         let second = first.with_file_name("launch");
         fs::write(&second, "x").unwrap();
@@ -1135,6 +1165,7 @@ mod tests {
                 grace: Duration::from_secs(300),
                 autostart: false,
                 relock: Duration::ZERO,
+                hide_notifications: false,
                 paths: vec!["/usr/bin/app".into()],
                 effective: vec!["/usr/bin/app".into()],
                 files: vec![FileId { dev: 1, ino: 10 }],

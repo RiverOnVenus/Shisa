@@ -16,6 +16,7 @@ const { calls, languageWrites, state } = vi.hoisted(() => ({
     agentReads: [],
     listReads: [],
     configReads: [],
+    hideNotifications: false,
     schemeRead: null,
     listeners: [],
     diagnostics: [
@@ -41,6 +42,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         "list_installed",
         "list_apps",
         "app_config",
+        "hide_notifications",
         "resolve_app",
         "global_config",
         "recent_launches",
@@ -63,6 +65,11 @@ vi.mock("@tauri-apps/api/core", () => ({
         return args.appId === "org.kde.dolphin"
           ? [300, false, false, 0]
           : [300, false, true, 0];
+      case "hide_notifications":
+        return state.hideNotifications;
+      case "set_hide_notifications":
+        state.hideNotifications = args.on;
+        return null;
       case "resolve_app":
         return args.appId === "org.kde.dolphin"
           ? [[], []]
@@ -124,6 +131,7 @@ beforeEach(() => {
   state.agentReads = [];
   state.listReads = [];
   state.configReads = [];
+  state.hideNotifications = false;
   state.schemeRead = null;
   state.listeners = [];
   state.diagnostics = [
@@ -516,6 +524,33 @@ test("an app with no launch entry cannot be protected", async () => {
   );
   expect(card.querySelector(".lib-switch").disabled).toBe(true);
   expect(card.textContent).toContain("No launch entry can be gated");
+});
+
+test("the notification switch turns the option on for the selected app", async () => {
+  await render();
+  const toggle = () =>
+    document.querySelector('button[role="switch"][aria-label="Hide notifications"]');
+  await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("false"));
+  expect(document.body.textContent).not.toContain("during Do Not Disturb");
+  toggle().click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      "set_hide_notifications",
+      { appId: "org.kde.kate", on: true },
+    ]),
+  );
+  // The page reads the option back from the daemon after the change.
+  await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("true"));
+  expect(document.body.textContent).toContain("during Do Not Disturb");
+});
+
+test("an older daemon without the option shows no notification switch", async () => {
+  state.hideNotifications = null;
+  await render();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Hide when focus is lost"),
+  );
+  expect(document.body.textContent).not.toContain("Hide notifications");
 });
 
 test("arrow keys move through the app list's single tab stop", async () => {

@@ -69,6 +69,7 @@ timer.start();
 struct ManagerState {
     apps: Vec<AppRow>,
     allowed: Vec<String>,
+    hide_notifications: Vec<String>,
 }
 
 struct FakeManager {
@@ -87,6 +88,10 @@ impl FakeManager {
 
     fn relock_seconds(&self) -> Vec<(String, u64)> {
         Vec::new()
+    }
+
+    fn hide_notifications(&self) -> Vec<String> {
+        self.state.lock().unwrap().hide_notifications.clone()
     }
 
     fn register_agent(&self) {}
@@ -225,6 +230,7 @@ impl Harness {
         let manager = Arc::new(Mutex::new(ManagerState {
             apps: vec![("test.parent".to_string(), false, Vec::new(), Vec::new())],
             allowed: Vec::new(),
+            hide_notifications: vec!["test.parent".to_string()],
         }));
         let reports: Arc<Mutex<Vec<ProbeReport>>> = Arc::new(Mutex::new(Vec::new()));
         let probe_name = format!("{BUS_NAME}.TestProbe");
@@ -554,6 +560,42 @@ impl Harness {
         })
     }
 
+    /// Wait for the app's notification switches in the private config
+    /// directory. Skipped where kwriteconfig6 is not installed, because the
+    /// agent then logs the failure and leaves notifications alone.
+    fn wait_notifications(&self, hidden: bool) -> Result<(), String> {
+        if !Path::new("/usr/bin/kwriteconfig6").exists() {
+            return Ok(());
+        }
+        let path = self.root.join("config").join("plasmanotifyrc");
+        let what = if hidden {
+            "the notifications to be hidden"
+        } else {
+            "the notifications to be restored"
+        };
+        wait_until(Duration::from_secs(10), what, || {
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let group = text
+                .split("[Applications][test.parent]")
+                .nth(1)
+                .map(|rest| rest.split("\n[").next().unwrap_or(""))
+                .unwrap_or("");
+            let concealed = [
+                "ShowPopups=false",
+                "ShowInHistory=false",
+                "ShowBadges=false",
+            ]
+            .iter()
+            .all(|line| group.lines().any(|l| l.trim() == *line))
+                && group.contains("ShisaSaved=");
+            if hidden {
+                concealed
+            } else {
+                !group.contains("ShisaSaved=") && !group.contains("=false")
+            }
+        })
+    }
+
     fn log(&self, path: &Path) -> String {
         let text = fs::read_to_string(path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().rev().take(20).collect();
@@ -583,6 +625,7 @@ impl Harness {
             return Err("the journal contains the unrelated window".into());
         }
         self.wait_hidden("test.parent", 2)?;
+        self.wait_notifications(true)?;
         self.allow("test.parent")?;
         self.wait_pair("the restored windows", |p, d| {
             *p == original.parent && *d == original.dialog
@@ -590,6 +633,7 @@ impl Harness {
         self.wait_hidden_empty()?;
         self.wait_journal_empty()?;
         self.wait_unrelated(&original.unrelated)?;
+        self.wait_notifications(false)?;
 
         // A failed journal write still conceals, and the in-memory originals
         // restore when the app is allowed again.

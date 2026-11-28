@@ -113,6 +113,9 @@ overrides:
       - libgtk-3-0
       - hicolor-icon-theme
       - systemd
+    # kwriteconfig6, for hiding the notifications of locked apps.
+    recommends:
+      - libkf6config-bin
   rpm:
     depends:
       - polkit
@@ -121,6 +124,9 @@ overrides:
       - gtk3
       - hicolor-icon-theme
       - systemd
+    # kwriteconfig6, for hiding the notifications of locked apps.
+    recommends:
+      - kf6-kconfig
 
 rpm:
   summary: App lock for KDE Plasma 6 on Wayland

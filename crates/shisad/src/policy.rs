@@ -28,6 +28,9 @@ pub struct AppPolicy {
     /// How long an allowed window may sit unfocused before it is hidden.
     /// Zero turns this off (docs/subsystems/window-management.md).
     pub relock: Duration,
+    /// Hide the app's desktop notifications while its windows are hidden.
+    /// The session agent applies it (docs/subsystems/window-management.md).
+    pub hide_notifications: bool,
     /// Paths from the config, including ones that could not be marked.
     pub paths: Vec<PathBuf>,
     /// The subset of `paths` that was marked at the last load. What the
@@ -60,6 +63,8 @@ pub enum Change {
     PromptTimeout(u64),
     /// Unfocus relock delay of one app, zero turns it off.
     Relock(u64),
+    /// Whether one app's notifications follow its hidden windows.
+    HideNotifications(bool),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,6 +351,19 @@ impl State {
             .iter()
             .filter(|a| !a.relock.is_zero())
             .map(|a| (a.id.clone(), a.relock.as_secs()))
+            .collect()
+    }
+
+    /// Apps whose notifications the window layer hides while their windows
+    /// are hidden.
+    pub fn hide_notifications(&self, uid: u32) -> Vec<String> {
+        let Some(user) = self.policy.users.get(&uid) else {
+            return Vec::new();
+        };
+        user.apps
+            .iter()
+            .filter(|a| a.hide_notifications)
+            .map(|a| a.id.clone())
             .collect()
     }
 
@@ -821,6 +839,7 @@ mod tests {
             grace: Duration::from_secs(grace),
             autostart: false,
             relock: Duration::ZERO,
+            hide_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: files.to_vec(),
@@ -1306,6 +1325,17 @@ mod tests {
     }
 
     #[test]
+    fn hide_notifications_lists_only_apps_with_the_option_on() {
+        let mut s = state();
+        assert!(s.hide_notifications(UID).is_empty());
+        let mut policy = s.policy().clone();
+        policy.users.get_mut(&UID).unwrap().apps[0].hide_notifications = true;
+        s.set_policy(policy);
+        assert_eq!(s.hide_notifications(UID), vec!["app".to_string()]);
+        assert!(s.hide_notifications(1001).is_empty());
+    }
+
+    #[test]
     fn global_config_reports_the_users_settings_or_the_defaults() {
         let mut s = state();
         assert_eq!(s.global_config(UID), (120, true, 60));
@@ -1404,6 +1434,7 @@ mod tests {
             grace: Duration::ZERO,
             autostart: false,
             relock: Duration::ZERO,
+            hide_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: vec![SHARED, b_only],
@@ -1413,6 +1444,7 @@ mod tests {
             grace: Duration::ZERO,
             autostart: true,
             relock: Duration::ZERO,
+            hide_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: vec![SHARED, a_only],

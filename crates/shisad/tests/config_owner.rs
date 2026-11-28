@@ -115,6 +115,7 @@ fn previous_policy(user: &str) -> (Policy, u32) {
         grace: Duration::from_secs(300),
         autostart: false,
         relock: Duration::ZERO,
+        hide_notifications: false,
         paths: vec!["/usr/bin/previous".into()],
         effective: vec!["/usr/bin/previous".into()],
         files: vec![FileId { dev: 1, ino: 9 }],

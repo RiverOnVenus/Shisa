@@ -64,6 +64,16 @@ pub struct App {
     pub autostart: Autostart,
     #[serde(default)]
     pub relock_after_unfocus_seconds: u64,
+    /// Hide this app's desktop notifications while its windows are hidden
+    /// (docs/subsystems/window-management.md). Written only when on, so a
+    /// policy that never used it stays readable by an older shisad, which
+    /// refuses unknown fields.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_notifications: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -227,6 +237,24 @@ mod tests {
         assert!(written.contains("paths = [\"/usr/bin/app\"]"));
         assert!(written.contains("autostart = \"allow\""));
         assert!(!written.contains("None"));
+        assert!(!written.contains("hide_notifications"));
+    }
+
+    #[test]
+    fn hide_notifications_defaults_off_and_round_trips() {
+        let cfg = UserConfig::parse("[[apps]]\nid = \"a\"\n").unwrap();
+        assert!(!cfg.apps[0].hide_notifications);
+
+        let off = UserConfig::parse("[[apps]]\nid = \"a\"\nhide_notifications = false\n").unwrap();
+        assert!(!off.apps[0].hide_notifications);
+        assert!(!off.to_toml().unwrap().contains("hide_notifications"));
+
+        let on = UserConfig::parse("[[apps]]\nid = \"a\"\nhide_notifications = true\n").unwrap();
+        assert!(on.apps[0].hide_notifications);
+        let written = on.to_toml().unwrap();
+        assert!(written.contains("hide_notifications = true"));
+        assert_eq!(UserConfig::parse(&written).unwrap(), on);
+        assert!(UserConfig::parse("[[apps]]\nid = \"a\"\nhide_notifications = 1\n").is_err());
     }
 
     #[test]

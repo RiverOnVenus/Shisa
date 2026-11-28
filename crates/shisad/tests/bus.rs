@@ -94,6 +94,7 @@ fn state() -> Arc<Mutex<State>> {
         grace: Duration::from_secs(300),
         autostart: false,
         relock: Duration::ZERO,
+        hide_notifications: false,
         paths: vec!["/usr/bin/app".into()],
         effective: vec!["/usr/bin/app".into()],
         files: Vec::new(),
@@ -210,6 +211,29 @@ fn interface_and_settings_changes() {
             .is_ok()
     );
 
+    // The notification option is a boolean of one app and reaches the event
+    // loop as its own change.
+    let (result_tx, result_rx) = mpsc::channel();
+    let caller = conn.clone();
+    std::thread::spawn(move || {
+        let manager = ManagerProxyBlocking::new(&caller).unwrap();
+        let _ = result_tx.send(manager.set_option(
+            "app",
+            "hide_notifications",
+            zbus::zvariant::Value::from(true),
+        ));
+    });
+    let (id, _, app, change) = wait_change(&events);
+    assert_eq!(app, "app");
+    assert_eq!(change, Change::HideNotifications(true));
+    tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok()
+    );
+
     // A refused change comes back to the caller as an error.
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();
@@ -243,6 +267,14 @@ fn interface_and_settings_changes() {
     );
     assert!(bad.is_err());
     let bad = manager.set_option("", "autostart", zbus::zvariant::Value::from(true));
+    assert!(bad.is_err());
+    let bad = manager.set_option("", "hide_notifications", zbus::zvariant::Value::from(true));
+    assert!(bad.is_err());
+    let bad = manager.set_option(
+        "app",
+        "hide_notifications",
+        zbus::zvariant::Value::from(1u64),
+    );
     assert!(bad.is_err());
     // Values the daemon would not use as written never reach the event loop.
     let bad = manager.set_option("", "grace_seconds", zbus::zvariant::Value::from(u64::MAX));
@@ -339,6 +371,27 @@ fn window_states_and_relock_seconds_follow_the_policy() {
         manager.relock_seconds().unwrap(),
         vec![("app".to_string(), 300)]
     );
+}
+
+#[test]
+fn hide_notifications_lists_the_apps_with_the_option_on() {
+    let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _bus = PrivateBus::start("notifications");
+    let state = state();
+    let (_events, _tx) = start_daemon(state.clone());
+    let conn = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&conn).unwrap();
+    assert!(manager.hide_notifications().unwrap().is_empty());
+    {
+        let mut state = state.lock().unwrap();
+        let mut policy = state.policy().clone();
+        policy.users.get_mut(&uid()).unwrap().apps[0].hide_notifications = true;
+        state.set_policy(policy);
+    }
+    assert_eq!(manager.hide_notifications().unwrap(), vec!["app"]);
+    // The option is a setting, so a lock leaves it in place.
+    manager.lock("").unwrap();
+    assert_eq!(manager.hide_notifications().unwrap(), vec!["app"]);
 }
 
 #[test]

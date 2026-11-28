@@ -10,6 +10,7 @@ depends=('polkit' 'dbus' 'webkit2gtk-4.1' 'gtk3' 'hicolor-icon-theme')
 makedepends=('cargo' 'nodejs' 'npm')
 optdepends=(
     'noto-fonts-cjk: Chinese UI font'
+    'kconfig: hide the notifications of locked apps (kwriteconfig6)'
 )
 install=shisa.install
 # The release tarball is built by make-source.sh from tag v$pkgver.
