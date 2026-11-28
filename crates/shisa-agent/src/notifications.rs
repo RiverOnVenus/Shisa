@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use tracing::{debug, warn};
@@ -43,19 +44,31 @@ const KWRITECONFIG: &str = "/usr/bin/kwriteconfig6";
 static CONCEALER: LazyLock<Mutex<Concealer<PlasmaStore>>> =
     LazyLock::new(|| Mutex::new(Concealer::new(PlasmaStore::new())));
 
+/// Numbers the `WindowStates` reads. The refresh and a tray restore read
+/// under the gate lock, so the numbers follow the daemon's order, but they
+/// publish after releasing it. Without the number an older restore could
+/// land after a newer lock and show a locked app's notifications.
+static READS: AtomicU64 = AtomicU64::new(1);
+
+/// Number a `WindowStates` read. Call it while holding the lock that orders
+/// the reads.
+pub fn next_read() -> u64 {
+    READS.fetch_add(1, Ordering::Relaxed)
+}
+
 /// See [`Concealer::set_enabled`].
 pub fn set_enabled(apps: Vec<String>) {
     CONCEALER.lock().unwrap().set_enabled(apps);
 }
 
 /// See [`Concealer::sync`].
-pub fn sync(protected: &[String], allowed: &[String]) {
-    CONCEALER.lock().unwrap().sync(protected, allowed);
+pub fn sync(read: u64, protected: &[String], allowed: &[String]) {
+    CONCEALER.lock().unwrap().sync(read, protected, allowed);
 }
 
 /// See [`Concealer::sync_allowed`].
-pub fn sync_allowed(allowed: &[String]) {
-    CONCEALER.lock().unwrap().sync_allowed(allowed);
+pub fn sync_allowed(read: u64, allowed: &[String]) {
+    CONCEALER.lock().unwrap().sync_allowed(read, allowed);
 }
 
 /// See [`Concealer::covers`].
@@ -74,6 +87,9 @@ pub trait Store {
     /// Write one key of an app's group, or delete it with `None`, and tell
     /// Plasma about the change.
     fn write(&self, app: &str, key: &str, value: Option<&str>) -> io::Result<()>;
+    /// Whether writes can work at all. A lock result relies on it before
+    /// the first write fails.
+    fn ready(&self) -> bool;
 }
 
 /// Hides and restores notifications as the window state changes.
@@ -86,6 +102,10 @@ pub struct Concealer<S> {
     protected: Vec<String>,
     /// The apps whose windows may show, from the last refresh.
     allowed: Option<Vec<String>>,
+    /// The number of the `WindowStates` read behind `allowed`.
+    read: u64,
+    /// Whether the last pass read the file and every write succeeded.
+    applied: bool,
 }
 
 impl<S: Store> Concealer<S> {
@@ -95,6 +115,8 @@ impl<S: Store> Concealer<S> {
             enabled: None,
             protected: Vec::new(),
             allowed: None,
+            read: 0,
+            applied: false,
         }
     }
 
@@ -107,19 +129,28 @@ impl<S: Store> Concealer<S> {
 
     /// Whether every protected app of the last refresh hides its
     /// notifications while hidden, so the lock result does not need the Do
-    /// Not Disturb reminder.
+    /// Not Disturb reminder. A failed pass or a missing `kwriteconfig6`
+    /// keeps the reminder, because the notifications may still show.
     pub fn covers(&self) -> bool {
         let Some(enabled) = &self.enabled else {
             return false;
         };
-        !self.protected.is_empty() && self.protected.iter().all(|app| enabled.contains(app))
+        self.applied
+            && self.store.ready()
+            && !self.protected.is_empty()
+            && self.protected.iter().all(|app| enabled.contains(app))
     }
 
     /// Bring the notification settings in line with the window state.
     /// `allowed` must be a fresh `WindowStates` reply. A failed daemon read
     /// must skip the call instead of passing an empty list, which would hide
     /// every protected app's notifications.
-    pub fn sync(&mut self, protected: &[String], allowed: &[String]) {
+    /// `read` is the number [`next_read`] gave that reply. An older reply
+    /// than the last one applied is dropped.
+    pub fn sync(&mut self, read: u64, protected: &[String], allowed: &[String]) {
+        if self.stale(read) {
+            return;
+        }
         self.protected = protected.to_vec();
         self.allowed = Some(allowed.to_vec());
         self.apply();
@@ -127,12 +158,25 @@ impl<S: Store> Concealer<S> {
 
     /// Repeat the last sync with a new window state, for a restore that
     /// changed the allowance without a full refresh.
-    pub fn sync_allowed(&mut self, allowed: &[String]) {
+    pub fn sync_allowed(&mut self, read: u64, allowed: &[String]) {
+        if self.stale(read) {
+            return;
+        }
         self.allowed = Some(allowed.to_vec());
         self.apply();
     }
 
+    fn stale(&mut self, read: u64) -> bool {
+        if read < self.read {
+            debug!(read, last = self.read, "dropping an older window state");
+            return true;
+        }
+        self.read = read;
+        false
+    }
+
     fn apply(&mut self) {
+        self.applied = false;
         let (Some(enabled), Some(allowed)) = (&self.enabled, &self.allowed) else {
             return;
         };
@@ -150,9 +194,11 @@ impl<S: Store> Concealer<S> {
             }
         };
         let empty = HashMap::new();
+        let mut applied = true;
         for app in &hidden {
             if let Err(e) = conceal(&self.store, app, groups.get(*app).unwrap_or(&empty)) {
                 warn!(app, "hiding notifications: {e}");
+                applied = false;
             }
         }
         // Restore from the saved record rather than from memory, so an app
@@ -163,8 +209,10 @@ impl<S: Store> Concealer<S> {
                 && let Err(e) = reveal(&self.store, app, group)
             {
                 warn!(app, "restoring notifications: {e}");
+                applied = false;
             }
         }
+        self.applied = applied;
     }
 }
 
@@ -367,6 +415,10 @@ impl Store for PlasmaStore {
         }
         Ok(())
     }
+
+    fn ready(&self) -> bool {
+        self.dir.is_some() && Path::new(KWRITECONFIG).is_file()
+    }
 }
 
 /// The config directory KConfig uses for this process.
@@ -389,6 +441,7 @@ mod tests {
         groups: RefCell<Groups>,
         writes: RefCell<Vec<(String, String, Option<String>)>>,
         broken: bool,
+        no_tool: bool,
     }
 
     impl Fake {
@@ -447,6 +500,10 @@ mod tests {
             }
             Ok(())
         }
+
+        fn ready(&self) -> bool {
+            !self.no_tool
+        }
     }
 
     fn ids(apps: &[&str]) -> Vec<String> {
@@ -459,7 +516,7 @@ mod tests {
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
 
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(1, &ids(&["chat"]), &[]);
         for key in KEYS {
             assert_eq!(fake.value("chat", key).as_deref(), Some("false"));
         }
@@ -470,7 +527,7 @@ mod tests {
         // The record is written before any switch changes.
         assert_eq!(fake.writes.borrow()[0].1, SAVED_KEY);
 
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(2, &ids(&["chat"]), &ids(&["chat"]));
         assert_eq!(fake.keys("chat"), vec!["Seen".to_string()]);
         // The record is removed after the switches are back.
         assert_eq!(fake.writes.borrow().last().unwrap().1, SAVED_KEY);
@@ -484,8 +541,8 @@ mod tests {
         );
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(3, &ids(&["chat"]), &[]);
+        concealer.sync(4, &ids(&["chat"]), &ids(&["chat"]));
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("false"));
         assert_eq!(fake.value("chat", "ShowInHistory").as_deref(), Some("true"));
         assert_eq!(fake.value("chat", "ShowBadges"), None);
@@ -497,9 +554,9 @@ mod tests {
         let fake = Fake::with("chat", &[("ShowPopups", "1"), ("ShowBadges", "Yes")]);
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(5, &ids(&["chat"]), &[]);
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("false"));
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(6, &ids(&["chat"]), &ids(&["chat"]));
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("1"));
         assert_eq!(fake.value("chat", "ShowBadges").as_deref(), Some("Yes"));
         assert_eq!(fake.value("chat", "ShowInHistory"), None);
@@ -511,7 +568,7 @@ mod tests {
         let fake = Fake::with("chat", &[("ShowPopups", "tr ue")]);
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(7, &ids(&["chat"]), &[]);
         assert!(fake.writes.borrow().is_empty());
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("tr ue"));
     }
@@ -521,13 +578,13 @@ mod tests {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(8, &ids(&["chat"]), &[]);
         fake.groups
             .borrow_mut()
             .get_mut("chat")
             .unwrap()
             .insert("ShowPopups".into(), "true".into());
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(9, &ids(&["chat"]), &ids(&["chat"]));
         assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("true"));
         assert_eq!(fake.value("chat", "ShowInHistory"), None);
     }
@@ -537,13 +594,13 @@ mod tests {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(10, &ids(&["chat"]), &[]);
         let count = fake.writes.borrow().len();
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(11, &ids(&["chat"]), &[]);
         assert_eq!(fake.writes.borrow().len(), count);
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(12, &ids(&["chat"]), &ids(&["chat"]));
         let count = fake.writes.borrow().len();
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(13, &ids(&["chat"]), &ids(&["chat"]));
         assert_eq!(fake.writes.borrow().len(), count);
     }
 
@@ -552,7 +609,7 @@ mod tests {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat", "mail"]));
-        concealer.sync(&ids(&["chat", "mail", "other"]), &ids(&["mail"]));
+        concealer.sync(14, &ids(&["chat", "mail", "other"]), &ids(&["mail"]));
         assert!(fake.value("chat", SAVED_KEY).is_some());
         assert!(fake.value("mail", SAVED_KEY).is_none());
         assert!(fake.value("other", SAVED_KEY).is_none());
@@ -562,7 +619,7 @@ mod tests {
     fn an_unknown_option_or_config_changes_nothing() {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(15, &ids(&["chat"]), &[]);
         assert!(fake.writes.borrow().is_empty());
 
         let broken = Fake {
@@ -571,7 +628,7 @@ mod tests {
         };
         let mut concealer = Concealer::new(&broken);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
+        concealer.sync(16, &ids(&["chat"]), &[]);
         assert!(broken.writes.borrow().is_empty());
     }
 
@@ -591,7 +648,7 @@ mod tests {
         );
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(Vec::new());
-        concealer.sync(&[], &[]);
+        concealer.sync(17, &[], &[]);
         assert_eq!(fake.keys("gone"), vec!["ShowPopups".to_string()]);
         assert_eq!(fake.value("gone", "ShowPopups").as_deref(), Some("true"));
     }
@@ -608,7 +665,7 @@ mod tests {
         );
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(Vec::new());
-        concealer.sync(&[], &[]);
+        concealer.sync(18, &[], &[]);
         assert_eq!(fake.keys("chat"), vec!["Seen".to_string()]);
     }
 
@@ -617,22 +674,57 @@ mod tests {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
         concealer.set_enabled(ids(&["chat"]));
-        concealer.sync(&ids(&["chat"]), &[]);
-        concealer.sync_allowed(&ids(&["chat"]));
+        concealer.sync(19, &ids(&["chat"]), &[]);
+        concealer.sync_allowed(20, &ids(&["chat"]));
         assert!(fake.keys("chat").is_empty());
+    }
+
+    #[test]
+    fn an_older_window_state_is_dropped() {
+        let fake = Fake::default();
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["chat"]));
+        // A restore read the allowance first, then a lock read the newer
+        // state and published before the restore did.
+        concealer.sync(20, &ids(&["chat"]), &[]);
+        concealer.sync_allowed(19, &ids(&["chat"]));
+        assert_eq!(fake.value("chat", "ShowPopups").as_deref(), Some("false"));
+        concealer.sync(21, &ids(&["chat"]), &ids(&["chat"]));
+        assert!(fake.keys("chat").is_empty());
+    }
+
+    #[test]
+    fn covers_requires_a_working_store() {
+        let fake = Fake {
+            no_tool: true,
+            ..Fake::default()
+        };
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["chat"]));
+        concealer.sync(1, &ids(&["chat"]), &ids(&["chat"]));
+        assert!(!concealer.covers());
+
+        let fake = Fake::with("chat", &[("ShowPopups", "tr ue")]);
+        let mut concealer = Concealer::new(&fake);
+        concealer.set_enabled(ids(&["chat"]));
+        concealer.sync(1, &ids(&["chat"]), &ids(&["chat"]));
+        assert!(concealer.covers());
+        concealer.sync(2, &ids(&["chat"]), &[]);
+        assert!(!concealer.covers());
     }
 
     #[test]
     fn covers_requires_every_protected_app() {
         let fake = Fake::default();
         let mut concealer = Concealer::new(&fake);
-        concealer.sync(&ids(&["chat"]), &ids(&["chat"]));
+        concealer.sync(21, &ids(&["chat"]), &ids(&["chat"]));
         assert!(!concealer.covers());
         concealer.set_enabled(ids(&["chat"]));
+        concealer.sync(22, &ids(&["chat"]), &ids(&["chat"]));
         assert!(concealer.covers());
-        concealer.sync(&ids(&["chat", "mail"]), &ids(&["chat", "mail"]));
+        concealer.sync(23, &ids(&["chat", "mail"]), &ids(&["chat", "mail"]));
         assert!(!concealer.covers());
-        concealer.sync(&[], &[]);
+        concealer.sync(24, &[], &[]);
         assert!(!concealer.covers());
     }
 
@@ -673,7 +765,7 @@ mod tests {
         assert!(store.read().unwrap().is_empty());
         let mut concealer = Concealer::new(store);
         concealer.set_enabled(ids(&["org.example.Chat"]));
-        concealer.sync(&ids(&["org.example.Chat"]), &[]);
+        concealer.sync(24, &ids(&["org.example.Chat"]), &[]);
         let groups = PlasmaStore::at(&dir).read().unwrap();
         let group = &groups["org.example.Chat"];
         for key in KEYS {
@@ -685,7 +777,7 @@ mod tests {
             group.get(SAVED_KEY).map(String::as_str),
             Some("ShowPopups:default,ShowInHistory:default,ShowBadges:default")
         );
-        concealer.sync_allowed(&ids(&["org.example.Chat"]));
+        concealer.sync_allowed(25, &ids(&["org.example.Chat"]));
         assert!(PlasmaStore::at(&dir).read().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }

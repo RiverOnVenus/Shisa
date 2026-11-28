@@ -1078,6 +1078,7 @@ fn refresh(
     let mut gate = gate.lock().unwrap();
     let allowed = match manager.window_states() {
         Ok(allowed) => {
+            let read = notifications::next_read();
             // A window that is not allowed any more is hidden. A relock clock
             // started before the lock must not survive it, or it would hide
             // the window again shortly after the user unlocks and shows it.
@@ -1085,7 +1086,7 @@ fn refresh(
             if let Some(gate) = gate.as_mut() {
                 let _ = gate.sync(&protected, &allowed, false);
             }
-            allowed
+            (read, allowed)
         }
         Err(e) => {
             warn!("window states: {e}");
@@ -1094,8 +1095,10 @@ fn refresh(
     };
     drop(gate);
     // Notifications follow the window state. This runs after the windows,
-    // outside the gate lock, because each write starts kwriteconfig6.
-    notifications::sync(&protected, &allowed);
+    // outside the gate lock, because each write starts kwriteconfig6. The
+    // read number keeps a restore that read earlier from undoing it.
+    let (read, allowed) = allowed;
+    notifications::sync(read, &protected, &allowed);
 }
 
 fn action_loop(
@@ -1510,14 +1513,15 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
             .map(|row| row.0)
             .collect::<Vec<_>>();
         let allowed = manager.window_states().ok()?;
+        let read = notifications::next_read();
         let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
-        fresh_allowed = Some(allowed);
+        fresh_allowed = Some((read, allowed));
         Some(shown)
     })();
     // Unhide sends no StateChanged, so no refresh brings the notifications
     // back. Apply the allowance this restore just read.
-    if let Some(allowed) = fresh_allowed {
-        notifications::sync_allowed(&allowed);
+    if let Some((read, allowed)) = fresh_allowed {
+        notifications::sync_allowed(read, &allowed);
     }
     if confirmed != Some(true) {
         notify(
