@@ -15,7 +15,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED,
-    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH,
+    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH, method_unavailable,
 };
 use shisa_core::i18n::{self, Language, lock_report_text};
 use std::collections::HashMap;
@@ -31,6 +31,7 @@ use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::message::Type;
 
+mod notifications;
 mod window;
 
 use window::{NoReport, WindowReport};
@@ -1059,6 +1060,14 @@ fn refresh(
         }
         Err(e) => warn!("relock seconds: {e}"),
     }
+    // The notification option also changes with the settings. A daemon
+    // without the method has it off for every app. Any other failure keeps
+    // the last good list, like the relock delays above.
+    match manager.hide_notifications() {
+        Ok(apps) => notifications::set_enabled(apps),
+        Err(e) if method_unavailable(&e) => notifications::set_enabled(Vec::new()),
+        Err(e) => warn!("hide notifications: {e}"),
+    }
     // Hide or show the windows of the protected apps to match the window
     // state shisad just reported. Locks and activations land here. The
     // window state is separate from the tickets, so an expiring ticket does
@@ -1067,7 +1076,7 @@ fn refresh(
     // A failed call is not "nothing is allowed". Keep the window layer as it
     // is rather than hiding every protected window on a transient error.
     let mut gate = gate.lock().unwrap();
-    match manager.window_states() {
+    let allowed = match manager.window_states() {
         Ok(allowed) => {
             // A window that is not allowed any more is hidden. A relock clock
             // started before the lock must not survive it, or it would hide
@@ -1076,6 +1085,7 @@ fn refresh(
             if let Some(gate) = gate.as_mut() {
                 let _ = gate.sync(&protected, &allowed, false);
             }
+            allowed
         }
         Err(e) => {
             warn!("window states: {e}");
@@ -1083,6 +1093,9 @@ fn refresh(
         }
     };
     drop(gate);
+    // Notifications follow the window state. This runs after the windows,
+    // outside the gate lock, because each write starts kwriteconfig6.
+    notifications::sync(&protected, &allowed);
 }
 
 fn action_loop(
@@ -1219,7 +1232,11 @@ fn check_lock(gate: &Mutex<Option<window::Gate>>) -> LockReport {
 fn notify_lock_result(handle: &Handle<TrayState>, dnd_hinted: &AtomicBool, report: &LockReport) {
     let language = i18n::current();
     let concealed = report.3 > 0;
-    let hint = concealed && should_hint_dnd(dnd_hinted);
+    // When every protected app hides its own notifications, the reminder has
+    // nothing left to cover. Do Not Disturb would even work against it:
+    // Plasma lists notifications that arrive during Do Not Disturb in the
+    // history regardless of the per-app setting.
+    let hint = concealed && !notifications::covers() && should_hint_dnd(dnd_hinted);
     let text = lock_notification(report, language, hint);
     let timeout = if report.0 == LOCK_CONFIRMED {
         NOTIFY_TIMEOUT_MS
@@ -1480,6 +1497,7 @@ fn restore_if_ticketed(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
 }
 
 fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
+    let mut fresh_allowed = None;
     let confirmed = (|| -> Option<bool> {
         let mut gate = gate.lock().unwrap();
         let gate = gate.as_mut()?;
@@ -1492,8 +1510,15 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
             .map(|row| row.0)
             .collect::<Vec<_>>();
         let allowed = manager.window_states().ok()?;
-        Some(allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app))
+        let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
+        fresh_allowed = Some(allowed);
+        Some(shown)
     })();
+    // Unhide sends no StateChanged, so no refresh brings the notifications
+    // back. Apply the allowance this restore just read.
+    if let Some(allowed) = fresh_allowed {
+        notifications::sync_allowed(&allowed);
+    }
     if confirmed != Some(true) {
         notify(
             text(
