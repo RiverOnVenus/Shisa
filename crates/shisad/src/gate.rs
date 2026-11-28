@@ -17,6 +17,11 @@ pub struct Gate {
     fan: RawFd,
 }
 
+/// Records one `drain` call may handle before it hands control back to the
+/// main loop. A sustained stream of exec attempts on marked inodes would
+/// otherwise keep the loop inside `drain` for as long as it lasts.
+const MAX_RECORDS_PER_DRAIN: usize = 1024;
+
 /// One pending exec. The caller is stopped inside execve until it is answered.
 pub struct Request {
     fan: RawFd,
@@ -198,8 +203,16 @@ impl Gate {
     /// request to `handle`. Never blocks. An error means the event stream can
     /// no longer be trusted and the daemon should exit, which makes the kernel
     /// allow everything that is pending.
+    ///
+    /// Returns after [`MAX_RECORDS_PER_DRAIN`] records even when the kernel
+    /// queue is still full. A process that keeps executing a marked inode can
+    /// keep that queue non-empty indefinitely, and this call must not keep the
+    /// main loop from answering held requests, sweeping their deadlines, and
+    /// pinging systemd's watchdog. The remaining records stay queued, so the
+    /// next poll reports the descriptor readable again.
     pub fn drain(&self, mut handle: impl FnMut(Request)) -> io::Result<()> {
         let mut buf = [0u8; 4096];
+        let mut records = 0usize;
         loop {
             let n = unsafe { libc::read(self.fan, buf.as_mut_ptr().cast(), buf.len()) };
             if n < 0 {
@@ -217,6 +230,7 @@ impl Gate {
             let mut off = 0;
             while off < n {
                 let (len, parsed) = parse_event(&buf[off..n])?;
+                records += 1;
                 match parsed {
                     Parsed::Exec { fd, pid } => handle(Request {
                         fan: self.fan,
@@ -233,6 +247,12 @@ impl Gate {
                     Parsed::Ignore => {}
                 }
                 off += len;
+            }
+            // The cap is applied between reads. Stopping in the middle of one
+            // would abandon the rest of the buffer, and an abandoned record's
+            // descriptor would never be answered or closed.
+            if records >= MAX_RECORDS_PER_DRAIN {
+                return Ok(());
             }
         }
     }
