@@ -25,9 +25,6 @@ use zbus::Connection as AsyncConnection;
 use zbus::blocking::{Connection, Proxy};
 use zbus::message::Header;
 
-/// The fixed plugin name older agents used. Unloaded once at startup so its
-/// stale handlers do not fight the per-generation scripts.
-const LEGACY_PLUGIN: &str = "shisa-window-gate";
 const SNAPSHOT_FILE: &str = "window-snapshots.json";
 /// The runtime directory is user-writable. A huge journal must not be read
 /// into the agent or embedded into the next script.
@@ -470,12 +467,6 @@ impl WindowService {
         true
     }
 
-    fn verify_lock(&self) -> zbus::fdo::Result<()> {
-        self.actions
-            .send(super::Action::VerifyLock)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
-    }
-
     /// The result of this call's fresh window check, for the panel and the
     /// CLI. A missing report is not an error here: the status says whether
     /// KWin was silent or has no scripting interface on this desktop.
@@ -553,7 +544,7 @@ impl Gate {
             plugin: String::new(),
             ready,
             alias_cache: None,
-            stale: vec![LEGACY_PLUGIN.to_string()],
+            stale: Vec::new(),
             instance: 0,
             foreground: String::new(),
         };

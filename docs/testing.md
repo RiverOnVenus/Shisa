@@ -71,6 +71,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-11-29 — Removed older-agent and old-plugin compatibility
+
+- The CLI and the settings shell no longer fall back to `VerifyLock` when `VerifyLockReport` is unavailable, and the agent no longer serves that method. `VerifyLockReport` is the only lock-check call.
+- The agent no longer unloads the fixed `shisa-window-gate` plugin that older releases loaded. A previous agent's per-generation plugin name is still read from the runtime file and unloaded once the new script is acknowledged.
+- `cargo test --workspace --locked --offline` passed 265 tests. Workspace and settings-shell Clippy and formatting were clean, and the settings shell tests passed 8.
+
 ### 2026-11-29 — Dropped the 0.1.10 record migration
 
 - Shisa has one user, so the `ShisaSaved` compatibility path was removed instead of maintained. The agent no longer reads or rewrites records left by 0.1.10, and a reset no longer migrates them before restoring. A leftover `ShisaSaved` key is left in place like any other unrelated key.

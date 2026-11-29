@@ -546,25 +546,8 @@ async fn check_lock_windows() -> LockReport {
     .await;
     match checked {
         Ok(reply) => reply,
-        Err(e) => {
-            // An older agent only has VerifyLock. It still shows its own
-            // notification, but this window has no report for the operation.
-            if method_unavailable(&e) {
-                let _ = verify_lock_legacy().await;
-            }
-            (LOCK_UNCONFIRMED, 0, 0, 0, Vec::new())
-        }
+        Err(_) => (LOCK_UNCONFIRMED, 0, 0, 0, Vec::new()),
     }
-}
-
-async fn verify_lock_legacy() -> zbus::Result<()> {
-    use shisa_core::dbus::{WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH};
-    let session = zbus::connection::Builder::session()?
-        .method_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .await?;
-    let proxy = zbus::Proxy::new(&session, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).await?;
-    proxy.call::<_, _, ()>("VerifyLock", &()).await
 }
 
 /// The connection used for commands that may authenticate, and for the lock

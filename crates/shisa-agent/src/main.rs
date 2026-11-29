@@ -39,7 +39,6 @@ use window::{NoReport, WindowReport};
 /// What a menu entry asks the worker thread to do.
 enum Action {
     LockAll,
-    VerifyLock,
     /// A caller needs the report for this check, not only the notification.
     VerifyLockReport(oneshot::Sender<LockReport>),
     Unlock(String),
@@ -1264,9 +1263,6 @@ fn action_loop(
                     notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
                 }
             },
-            Action::VerifyLock => {
-                notify_lock_result(handle, dnd_hinted, &check_lock(gate));
-            }
             Action::VerifyLockReport(reply) => {
                 let report = check_lock(gate);
                 // The caller gets its report before the notification, which
@@ -2000,10 +1996,10 @@ mod tests {
         );
         let tray = ActionSender::new(tx, queued.clone(), ACTION_QUEUE_CAPACITY);
         for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE) {
-            assert!(bus.send(Action::VerifyLock).is_ok());
+            assert!(bus.send(Action::Unlock(String::new())).is_ok());
         }
         assert_eq!(
-            bus.send(Action::VerifyLock),
+            bus.send(Action::Unlock(String::new())),
             Err("too many pending window actions")
         );
         assert!(tray.send(Action::LockAll).is_ok());
