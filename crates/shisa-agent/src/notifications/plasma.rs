@@ -134,13 +134,6 @@ impl Plasma {
         patch_entries(original, edits)
     }
 
-    /// Apply edits to the text without KConfig. Used to rebuild the pre-change
-    /// file recorded by an older release: those edits are never written to
-    /// Plasma, only stored as the original snapshot.
-    pub fn patch(&self, original: &Image, edits: &Edits) -> io::Result<Image> {
-        patch_entries(original, edits)
-    }
-
     pub fn replace(&self, image: &Image, _lock: &ConfigLock) -> io::Result<()> {
         check_size(&image.bytes)?;
         let path = self.dir.join(CONFIG_FILE);

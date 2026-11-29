@@ -34,7 +34,7 @@ impl Fixture {
     fn sync(&self, hidden: &[&str]) -> io::Result<bool> {
         let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
         self.recovery
-            .sync(Journal::open(&self.recovery.dir)?, &ids(hidden), true)
+            .sync(Journal::open(&self.recovery.dir)?, &ids(hidden))
     }
 
     fn journal(&self) -> Journal {
@@ -202,71 +202,6 @@ fn non_regular_or_linked_plasma_config_is_rejected() {
     assert!(fixture.sync(&["chat"]).is_err());
     assert_eq!(fs::read(&previous).unwrap(), BEFORE.as_bytes());
     assert!(fixture.journal().snapshot.is_none());
-}
-
-/// The group 0.1.10 left while `chat` was hidden.
-const LEGACY: &str = "[Applications][chat]\nShisaSaved=ShowPopups:yes,ShowInHistory:default,ShowBadges:default\nShowPopups=false\nShowInHistory=false\nShowBadges=false\nSeen=true\n";
-
-#[test]
-fn a_legacy_record_migrates_into_the_journal_and_a_rebuilt_backup() {
-    if !plasma::editor_available() {
-        return;
-    }
-    let fixture = Fixture::new();
-    fixture.write(LEGACY, 0o640);
-    assert!(fixture.sync(&["chat"]).unwrap());
-
-    let journal = fixture.journal();
-    let snapshot = journal.snapshot.clone().expect("rebuilt backup");
-    let text = String::from_utf8(snapshot.bytes.clone()).unwrap();
-    assert!(!text.contains("ShisaSaved"));
-    assert!(text.contains("ShowPopups=yes"));
-    assert!(!text.contains("ShowInHistory"));
-    assert!(!text.contains("ShowBadges"));
-    assert!(text.contains("Seen=true"));
-    assert_eq!(
-        journal.state.apps["chat"]["ShowPopups"].value(),
-        Some("yes")
-    );
-    assert_eq!(journal.state.apps["chat"]["ShowInHistory"].value(), None);
-    drop(journal);
-
-    // The app is still hidden, so its switches stay off and the old key is gone.
-    let live = fixture.current();
-    let groups = live.groups().unwrap();
-    assert!(!groups["chat"].contains_key("ShisaSaved"));
-    assert_eq!(groups["chat"]["ShowPopups"], "false");
-
-    // Unlocking restores the recorded values and keeps the rebuilt backup.
-    assert!(fixture.sync(&[]).unwrap());
-    let restored = fixture.current();
-    let groups = restored.groups().unwrap();
-    assert_eq!(groups["chat"]["ShowPopups"], "yes");
-    assert!(!groups["chat"].contains_key("ShowInHistory"));
-    assert!(!groups["chat"].contains_key("ShowBadges"));
-    assert_eq!(fixture.journal().snapshot, Some(snapshot.clone()));
-
-    fixture.recovery.reset(|| Ok(())).unwrap();
-    assert_eq!(fixture.current(), snapshot);
-}
-
-#[test]
-fn a_direct_reset_migrates_a_legacy_record_before_restoring() {
-    if !plasma::editor_available() {
-        return;
-    }
-    let fixture = Fixture::new();
-    fixture.write(LEGACY, 0o640);
-    fixture.recovery.reset(|| Ok(())).unwrap();
-    let restored = fixture.current();
-    let groups = restored.groups().unwrap();
-    assert_eq!(groups["chat"]["ShowPopups"], "yes");
-    assert!(!groups["chat"].contains_key("ShowInHistory"));
-    assert!(!groups["chat"].contains_key("ShowBadges"));
-    assert!(!groups["chat"].contains_key("ShisaSaved"));
-    let journal = fixture.journal();
-    assert!(journal.snapshot.is_none());
-    assert!(journal.state.apps.is_empty());
 }
 
 #[test]
