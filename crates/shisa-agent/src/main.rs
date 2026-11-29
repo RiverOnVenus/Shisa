@@ -15,7 +15,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED,
-    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH,
+    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH, method_missing,
 };
 use shisa_core::i18n::{self, Language, lock_report_text};
 use std::collections::{HashMap, HashSet};
@@ -1600,7 +1600,8 @@ fn unlock(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
                 return Ok(false);
             }
             Ok(false) => {}
-            Err(e) => debug!("unhide {app}: {e}"),
+            Err(e) if method_missing(&e) => debug!("unhide {app}: {e}"),
+            Err(e) => return Err(e),
         }
         manager.unlock(app)?;
         Ok(true)
@@ -1693,7 +1694,7 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
             info!(%app, "window sat unfocused, hiding it");
             let hidden = match manager.hide(&app) {
                 Ok(()) => true,
-                Err(e) => {
+                Err(e) if method_missing(&e) => {
                     // A new agent can meet an older shisad that has no Hide. A
                     // lock is the old behavior and still conceals the window,
                     // even though it also drops the ticket.
@@ -1705,6 +1706,10 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
                             false
                         }
                     }
+                }
+                Err(e) => {
+                    warn!("relock {app}: {e}");
+                    false
                 }
             };
             if hidden {
