@@ -173,6 +173,25 @@ sudo grep -q 'hide_notifications' "$W/etc/$ME.toml" \
   || say "  ok    the default is left out of the file"
 expect 0 "unprotect $APP" timeout 30 "$CLI" unprotect "$APP"
 
+say "== T7 a config the daemon cannot parse is reported by status =="
+# A restart is what leaves the daemon with no policy for an account whose file
+# does not parse. Before this check, `shisa status` printed the same "no
+# protected apps" hint it prints for an account that never configured one, so
+# the user went looking for a setting instead of at the file.
+stop_shisad
+sudo cat "$W/user.toml" > "$W/attempt.txt" 2>/dev/null
+printf 'unknown_key = 1\n' >> "$W/user.toml"
+start_shisad
+grep -q 'unknown_key' "$LOG" && say "  ok    the daemon logged the parse error" \
+  || { say "  FAIL  the daemon did not reject the file"; tail -5 "$LOG" | tee -a "$OUT"; FAILED=$((FAILED + 1)); }
+"$CLI" status > "$W/status.txt" 2>&1
+grep -q 'could not read a configuration file' "$W/status.txt" && say "  ok    status names the unreadable config" \
+  || { say "  FAIL  unexpected status: $(cat "$W/status.txt")"; FAILED=$((FAILED + 1)); }
+grep -q 'no protected apps for this user' "$W/status.txt" \
+  && { say "  FAIL  status still claims the account configured nothing"; FAILED=$((FAILED + 1)); } \
+  || say "  ok    status does not suggest adding protection"
+cp "$W/attempt.txt" "$W/user.toml"
+
 say "== done: $FAILED failed. logs follow =="
 printf -- '--- shisad ---\n' >> "$OUT"; cat "$LOG" >> "$OUT"
 printf -- '--- fake polkit ---\n' >> "$OUT"; cat "$W/fake.log" >> "$OUT"

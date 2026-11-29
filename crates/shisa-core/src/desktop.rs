@@ -49,8 +49,13 @@ const MAX_SCAN_BYTES: usize = 8 << 20;
 
 impl Env {
     pub fn current() -> Self {
+        // The XDG defaults hang off the home directory. A relative or empty
+        // HOME would make every lookup resolve against the process's working
+        // directory, so it counts as unset, like the other XDG variables
+        // below.
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
             .unwrap_or_default();
         // The XDG spec says an empty value means unset, and a relative data
         // directory is invalid and ignored.
@@ -174,7 +179,12 @@ impl Env {
         home: &Path,
         config_home: PathBuf,
     ) -> Self {
-        let mut dirs = vec![data_home];
+        // A relative value resolves against the process's working directory.
+        // It is dropped here the same way a relative XDG_DATA_DIRS entry is.
+        let mut dirs = Vec::new();
+        if data_home.is_absolute() {
+            dirs.push(data_home);
+        }
         for dir in data_dirs
             .split(':')
             .filter(|s| !s.is_empty())
@@ -186,10 +196,14 @@ impl Env {
                 dirs.push(dir);
             }
         }
-        let flatpak_roots = vec![
-            home.join(".local/share/flatpak"),
-            PathBuf::from("/var/lib/flatpak"),
-        ];
+        let flatpak_roots = if home.is_absolute() {
+            vec![
+                home.join(".local/share/flatpak"),
+                PathBuf::from("/var/lib/flatpak"),
+            ]
+        } else {
+            vec![PathBuf::from("/var/lib/flatpak")]
+        };
         // Flatpak puts the desktop files of installed apps into exports/share.
         // A session's XDG_DATA_DIRS usually lists these already; the duplicate
         // is dropped.
@@ -199,11 +213,18 @@ impl Env {
                 dirs.push(dir);
             }
         }
-        // Portable checks the user configuration before the system one.
-        let portable_roots = vec![
-            config_home.join("portable/info"),
-            PathBuf::from("/usr/lib/portable/info"),
-        ];
+        // Portable checks the user configuration before the system one, and
+        // the last root stays the system installation that the private `bin`
+        // layer is read from. A relative config directory contributes no
+        // user root.
+        let portable_roots = if config_home.is_absolute() {
+            vec![
+                config_home.join("portable/info"),
+                PathBuf::from("/usr/lib/portable/info"),
+            ]
+        } else {
+            vec![PathBuf::from("/usr/lib/portable/info")]
+        };
         Env {
             data_dirs: dirs,
             path: path

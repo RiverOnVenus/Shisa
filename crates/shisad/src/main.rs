@@ -236,12 +236,8 @@ fn reload(gate: &Gate, dir: &Path, state: &Mutex<State>, marks: &mut Marks, diag
     let old = state.lock().unwrap().policy().clone();
     // New marks are placed before the policy that refers to them is
     // installed. Events from them in between are allowed.
-    let (new, config_failed) = load::load(gate, dir, &old, marks);
-    if config_failed {
-        diag.note_config_failure();
-    } else {
-        diag.clear_config_failure();
-    }
+    let (new, failures) = load::load(gate, dir, &old, marks);
+    diag.note_load(&failures);
     note_marks(diag, &new);
     let keep = new.files();
     state.lock().unwrap().set_policy(new);
@@ -605,13 +601,8 @@ fn main() {
     let mut marks = HashMap::new();
     // The window's diagnostics card reads this, never the fanotify loop.
     let diag = Arc::new(diag::Diag::new(opts.config_dir.clone()));
-    let (policy, config_failed) =
-        load::load(&gate, &opts.config_dir, &Default::default(), &mut marks);
-    if config_failed {
-        diag.note_config_failure();
-    } else {
-        diag.clear_config_failure();
-    }
+    let (policy, failures) = load::load(&gate, &opts.config_dir, &Default::default(), &mut marks);
+    diag.note_load(&failures);
     note_marks(&diag, &policy);
     let state = Arc::new(Mutex::new(State::default()));
     state.lock().unwrap().set_policy(policy);

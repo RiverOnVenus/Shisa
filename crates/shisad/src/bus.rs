@@ -384,7 +384,14 @@ impl ManagerIface {
                 (diag::admin_ready(), name)
             })
             .await?;
-        let config = name.map(|n| self.diag.config_path(&n)).unwrap_or_default();
+        // Only this account's own failure is reported. Another account's
+        // file does not make this caller's configuration unreadable, and
+        // treating the daemon-wide timestamp as the caller's would tell a
+        // user with no config that theirs is broken.
+        let (config, config_failed) = match &name {
+            Some(n) => (self.diag.config_path(n), self.diag.config_failed_for(n)),
+            None => (String::new(), 0),
+        };
         Ok((
             self.diag.version().to_string(),
             self.diag.started(),
@@ -394,7 +401,7 @@ impl ManagerIface {
             marked,
             config,
             ready,
-            self.diag.config_failed(),
+            config_failed,
         ))
     }
 

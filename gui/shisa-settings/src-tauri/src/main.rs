@@ -19,12 +19,82 @@ use shisa_core::i18n::{self, Language};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use zbus::MatchRule;
 use zbus::fdo::NameOwnerChanged;
 use zbus::message::Type;
 
 type R<T> = Result<T, String>;
+
+/// How long one system-bus read may take. zbus builds a connection without a
+/// method timeout, so without this a hung shisad would leave a page waiting
+/// forever. The daemon answers these from memory, so the bound is generous.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one session-bus read may take. The activity and restore panels
+/// poll through this connection too.
+const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The connections the read commands reuse, one per bus.
+///
+/// Every read used to open its own connection, and the activity page polls up
+/// to twice a second. A read needs no stable name and no polkit decision, so
+/// it shares a connection with the other reads and nothing else. The
+/// authenticated commands keep the [`Bus`] connection, whose calls must be
+/// free to wait for the authentication prompt.
+#[derive(Clone, Default)]
+struct Links {
+    system: Slot,
+    session: Slot,
+}
+
+#[derive(Clone, Default)]
+struct Slot(Arc<futures_util::lock::Mutex<Option<zbus::Connection>>>);
+
+#[derive(Clone, Copy)]
+enum Side {
+    System,
+    Session,
+}
+
+impl Links {
+    async fn system(&self) -> R<zbus::Connection> {
+        self.system.connection(Side::System, READ_TIMEOUT).await
+    }
+
+    async fn session(&self) -> R<zbus::Connection> {
+        self.session
+            .connection(Side::Session, SESSION_READ_TIMEOUT)
+            .await
+    }
+}
+
+impl Slot {
+    async fn connection(&self, side: Side, timeout: Duration) -> R<zbus::Connection> {
+        if let Some(conn) = self.0.lock().await.as_ref()
+            && !conn.is_closed()
+        {
+            return Ok(conn.clone());
+        }
+        // Connect without holding the lock so a slow bus does not block the
+        // other reads, then prefer a connection another task stored meanwhile.
+        let builder = match side {
+            Side::System => zbus::connection::Builder::system(),
+            Side::Session => zbus::connection::Builder::session(),
+        }
+        .map_err(err)?
+        .method_timeout(timeout);
+        let conn = builder.build().await.map_err(err)?;
+        let mut slot = self.0.lock().await;
+        if let Some(existing) = slot.as_ref()
+            && !existing.is_closed()
+        {
+            return Ok(existing.clone());
+        }
+        *slot = Some(conn.clone());
+        Ok(conn)
+    }
+}
 
 /// Localize the daemon's or zbus's English error for the window. The daemon
 /// keeps one canonical wording on the bus, and this is where the settings
@@ -169,12 +239,16 @@ fn app_version() -> String {
 /// hiding live there, so the settings window can report them independently
 /// of shisad. A missing session bus is not an error here: it simply means
 /// the agent is unavailable.
+/// Whether `shisa-agent` owns its session bus name. The tray and window
+/// hiding live there, so the settings window can report them independently
+/// of shisad. An unreachable session bus is not an error here: it simply
+/// means the agent is unavailable, so the answer is `false` either way.
 #[tauri::command]
-async fn agent_status() -> bool {
-    let Ok(connection) = zbus::Connection::session().await else {
-        return false;
+async fn agent_status(links: State<'_, Links>) -> R<bool> {
+    let Ok(connection) = links.session().await else {
+        return Ok(false);
     };
-    connection
+    Ok(connection
         .call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
@@ -185,7 +259,7 @@ async fn agent_status() -> bool {
         .await
         .ok()
         .and_then(|reply| reply.body().deserialize::<bool>().ok())
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
 /// Open or focus the settings window from the restore panel. GTK and window
@@ -203,22 +277,22 @@ fn open_settings(app: tauri::AppHandle) -> R<()> {
 }
 
 #[tauri::command]
-async fn list_apps() -> R<Vec<AppRow>> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn list_apps(links: State<'_, Links>) -> R<Vec<AppRow>> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.list_apps().await.map_err(err)
 }
 
 #[tauri::command]
-async fn list_installed() -> R<Vec<(String, String, String)>> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn list_installed(links: State<'_, Links>) -> R<Vec<(String, String, String)>> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.list_installed().await.map_err(err)
 }
 
 #[tauri::command]
-async fn app_config(app_id: String) -> R<(u64, bool, bool, u64)> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn app_config(links: State<'_, Links>, app_id: String) -> R<(u64, bool, bool, u64)> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.app_config(&app_id).await.map_err(err)
 }
@@ -238,24 +312,24 @@ async fn hide_notifications(app_id: String) -> R<Option<bool>> {
 }
 
 #[tauri::command]
-async fn global_config() -> R<(u64, bool, u64)> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn global_config(links: State<'_, Links>) -> R<(u64, bool, u64)> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.global_config().await.map_err(err)
 }
 
 /// The caller's recent launch decisions, for the activity page.
 #[tauri::command]
-async fn recent_launches() -> R<(Vec<LaunchRow>, u64, u64, u64)> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn recent_launches(links: State<'_, Links>) -> R<(Vec<LaunchRow>, u64, u64, u64)> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.recent_launches().await.map_err(err)
 }
 
 /// The daemon's own numbers, for the general page's diagnostics card.
 #[tauri::command]
-async fn diagnostics() -> R<DiagRow> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn diagnostics(links: State<'_, Links>) -> R<DiagRow> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.diagnostics().await.map_err(err)
 }
@@ -270,8 +344,8 @@ async fn unlock(bus: State<'_, Bus>, app_id: String) -> R<()> {
 }
 
 #[tauri::command]
-async fn resolve_app(app_id: String) -> R<(Vec<String>, Vec<String>)> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn resolve_app(links: State<'_, Links>, app_id: String) -> R<(Vec<String>, Vec<String>)> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     manager.resolve_app(&app_id).await.map_err(err)
 }
@@ -893,15 +967,15 @@ trait WindowAgent {
 }
 
 #[tauri::command]
-async fn hidden_apps() -> R<std::collections::HashMap<String, u32>> {
-    let connection = zbus::Connection::session().await.map_err(err)?;
+async fn hidden_apps(links: State<'_, Links>) -> R<std::collections::HashMap<String, u32>> {
+    let connection = links.session().await?;
     let agent = WindowAgentProxy::new(&connection).await.map_err(err)?;
     agent.hidden_apps().await.map_err(err)
 }
 
 #[tauri::command]
-async fn restore_hidden(bus: State<'_, Bus>, app_id: String) -> R<()> {
-    let connection = zbus::Connection::session().await.map_err(err)?;
+async fn restore_hidden(bus: State<'_, Bus>, links: State<'_, Links>, app_id: String) -> R<()> {
+    let connection = links.session().await?;
     let agent = WindowAgentProxy::new(&connection).await.map_err(err)?;
     let apps = agent.hidden_apps().await.map_err(err)?;
     if apps.get(&app_id).copied().unwrap_or_default() == 0 {
@@ -1064,6 +1138,7 @@ fn main() {
             )
         })
         .manage(Icons::default())
+        .manage(Links::default())
         .manage(bus)
         .invoke_handler(tauri::generate_handler![
             list_apps,

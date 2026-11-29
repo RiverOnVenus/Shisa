@@ -148,7 +148,7 @@ fn a_root_owned_config_is_loaded() {
     let (dir, user) = config_dir("accepted");
     write_config(&dir, &user, 0o644);
     let (policy, failed) = load::load(&FakeMarker, &dir, &Policy::default(), &mut Marks::new());
-    assert!(!failed);
+    assert!(!failed.any());
     let uid = shisa_core::users::uid(&user).unwrap();
     let loaded = policy
         .users
@@ -167,7 +167,7 @@ fn a_group_writable_config_keeps_the_previous_policy() {
     write_config(&dir, &user, 0o664);
     let (old, uid) = previous_policy(&user);
     let (policy, failed) = load::load(&FakeMarker, &dir, &old, &mut Marks::new());
-    assert!(failed);
+    assert!(failed.any());
     let kept = policy
         .users
         .get(&uid)
@@ -186,7 +186,7 @@ fn a_group_writable_directory_keeps_the_previous_policy() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o775)).unwrap();
     let (old, uid) = previous_policy(&user);
     let (policy, failed) = load::load(&FakeMarker, &dir, &old, &mut Marks::new());
-    assert!(failed);
+    assert!(failed.any());
     let kept = policy
         .users
         .get(&uid)
@@ -205,12 +205,12 @@ fn a_repaired_config_is_loaded_again_without_a_signal() {
     fs::write(&path, "not toml").unwrap();
 
     let (policy, failed) = load::load(&RealMarker, &dir, &Policy::default(), &mut Marks::new());
-    assert!(failed);
+    assert!(failed.any());
     assert!(policy.users.is_empty());
     // The failed user never reached the policy, so no mark check can see the
     // gap. The failure flag has to keep the periodic reload going.
     assert!(load::marks_are_current(&policy));
-    assert!(load::needs_reload(&policy, failed));
+    assert!(load::needs_reload(&policy, failed.any()));
 
     let bin = dir.join("bin");
     fs::write(&bin, "x").unwrap();
@@ -220,11 +220,11 @@ fn a_repaired_config_is_loaded_again_without_a_signal() {
     )
     .unwrap();
     let (policy, failed) = load::load(&RealMarker, &dir, &policy, &mut Marks::new());
-    assert!(!failed);
+    assert!(!failed.any());
     let uid = shisa_core::users::uid(&user).unwrap();
     assert_eq!(policy.users[&uid].apps[0].id, "app");
     assert!(load::marks_are_current(&policy));
-    assert!(!load::needs_reload(&policy, failed));
+    assert!(!load::needs_reload(&policy, failed.any()));
     let _ = fs::remove_dir_all(&dir);
 }
 

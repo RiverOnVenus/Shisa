@@ -225,7 +225,18 @@ fn status(language: Language) -> i32 {
     };
     match manager.list_apps() {
         Ok(apps) => {
-            for line in status_lines(&apps, language) {
+            // A configuration file that failed to parse leaves the daemon with
+            // no policy for this account, which reads exactly like an account
+            // that never configured one. Ask the daemon before claiming that
+            // (docs/subsystems/configuration.md).
+            let config_failed = apps.is_empty()
+                && match manager.diagnostics() {
+                    Ok((_, _, _, _, _, _, _, _, failed)) => failed != 0,
+                    // An older daemon has no diagnostics method. The empty
+                    // list is all it can report.
+                    Err(_) => false,
+                };
+            for line in status_lines(&apps, config_failed, language) {
                 println!("{line}");
             }
             0
@@ -238,23 +249,47 @@ fn status(language: Language) -> i32 {
 }
 
 /// Lines `shisa status` prints. A path without a mark says so, because
-/// settings would otherwise show protection that does not hold.
-fn status_lines(apps: &[shisa_core::dbus::AppRow], language: Language) -> Vec<String> {
+/// settings would otherwise show protection that does not hold. `config_failed`
+/// separates an account that configured nothing from a configuration file the
+/// daemon could not read: the second one used to print the same "no protected
+/// apps" hint and left the user looking for a setting that was never lost.
+fn status_lines(
+    apps: &[shisa_core::dbus::AppRow],
+    config_failed: bool,
+    language: Language,
+) -> Vec<String> {
     if apps.is_empty() {
-        return vec![
-            text(
-                language,
-                "这个用户没有受保护的应用",
-                "no protected apps for this user",
-            )
-            .into(),
-            text(
-                language,
-                "用 shisa protect <app-id> 或设置窗口添加保护。",
-                "Use shisa protect <app-id> or Shisa Settings to add protection.",
-            )
-            .into(),
-        ];
+        return if config_failed {
+            vec![
+                text(
+                    language,
+                    "shisad 读不了配置文件，受保护的应用没有生效",
+                    "shisad could not read a configuration file, so no app is protected",
+                )
+                .into(),
+                text(
+                    language,
+                    "用 sudo journalctl -u shisad 查看具体原因，或在设置窗口的「诊断」里查看。",
+                    "Run sudo journalctl -u shisad for the reason, or see Diagnostics in Shisa Settings.",
+                )
+                .into(),
+            ]
+        } else {
+            vec![
+                text(
+                    language,
+                    "这个用户没有受保护的应用",
+                    "no protected apps for this user",
+                )
+                .into(),
+                text(
+                    language,
+                    "用 shisa protect <app-id> 或设置窗口添加保护。",
+                    "Use shisa protect <app-id> or Shisa Settings to add protection.",
+                )
+                .into(),
+            ]
+        };
     }
     let mut lines = Vec::new();
     for (id, unlocked, paths, effective) in apps {
@@ -678,7 +713,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            status_lines(&apps, Language::En),
+            status_lines(&apps, false, Language::En),
             vec![
                 "locked     app",
                 "       /usr/bin/app",
@@ -688,7 +723,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            status_lines(&apps, Language::ZhCn),
+            status_lines(&apps, false, Language::ZhCn),
             vec![
                 "需认证 app",
                 "       /usr/bin/app",
@@ -698,17 +733,38 @@ mod tests {
             ]
         );
         assert_eq!(
-            status_lines(&[], Language::En),
+            status_lines(&[], false, Language::En),
             vec![
                 "no protected apps for this user",
                 "Use shisa protect <app-id> or Shisa Settings to add protection.",
             ]
         );
         assert_eq!(
-            status_lines(&[], Language::ZhCn),
+            status_lines(&[], false, Language::ZhCn),
             vec![
                 "这个用户没有受保护的应用",
                 "用 shisa protect <app-id> 或设置窗口添加保护。",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_separates_an_unreadable_config_from_an_empty_one() {
+        // The daemon reports no app for both an account that configured
+        // nothing and one whose file failed to parse. The second must not
+        // suggest adding protection: the apps are already in that file.
+        assert_eq!(
+            status_lines(&[], true, Language::En),
+            vec![
+                "shisad could not read a configuration file, so no app is protected",
+                "Run sudo journalctl -u shisad for the reason, or see Diagnostics in Shisa Settings.",
+            ]
+        );
+        assert_eq!(
+            status_lines(&[], true, Language::ZhCn),
+            vec![
+                "shisad 读不了配置文件，受保护的应用没有生效",
+                "用 sudo journalctl -u shisad 查看具体原因，或在设置窗口的「诊断」里查看。",
             ]
         );
     }
