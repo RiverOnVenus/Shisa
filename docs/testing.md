@@ -45,7 +45,7 @@ These are the checks the matrix does not cover. A green cell is not a full verif
 - **Unidentifiable exec denial.** `shisad` denies an event whose file descriptor cannot be inspected. No test seam reaches that branch.
 - **`StateChanged` after a ticket-covered launch.** The policy decision is tested. The daemon's signal after that launch is not.
 - **Settings language selector.** The live click that writes `ui.toml` and the tray's two-second re-read were not exercised. The screenshots were regenerated for both languages, the English one with a temporary `XDG_CONFIG_HOME` that did not touch the saved choice.
-- **Live settings clicks.** The worktree's settings window was opened against the live shisad and agent and captured in Chinese and English, but Wayland input was not injected. Folds, the busy delay, toasts, the narrow layout, dark and light, and reduced motion were exercised in a browser harness against the same components. A click-through on the installed package is still the user's check.
+- **Live settings clicks.** The installed Wayland window's hover help was confirmed by the user on 2026-11-29. Click pinning, outside dismissal, and Escape remain the user's check. Folds, the busy delay, toasts, the narrow layout, dark and light, and reduced motion were exercised in a browser harness against the same components.
 - **Tray menu changes.** The new Restore windows item and the disabled lock labels are covered by `shisa-agent` tests. The live right-click menu was not opened.
 - **Tray ticket poll.** `a_ticket_poll_counts_hidden_and_total_tickets` covers the decision table, but no automated test runs the two-second loop against a live agent. The live tooltip's unconfirmed branch was not exercised.
 - **Package postinstall D-Bus reload.** The warning branch was exercised with a fake `systemctl`. A real upgrade where an active bus refuses a reload was not run.
@@ -70,6 +70,35 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 ## Verification log
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
+
+### 2026-11-29 — Conditional feature help
+
+- The installed build's inline warnings took too much space. The revised app page shows a help symbol only while Focus loss or Hide notifications is enabled. Authentication timeout keeps the same symbol permanently beside its title.
+- Hover previews the help, a click pins it, and an outside pointer press or Escape closes it. The shared state permits only one help popup at a time.
+- The frontend passed 10 Node and 38 vitest tests, and the Vite production build succeeded. The production bundle passed an offscreen WebKitGTK 2.54.3 check at 760x520 with mocked daemon responses. It covered conditional symbols, hover, pinning, mutual exclusion, outside dismissal, Escape, and popup bounds.
+- `makepkg --nodeps --nosign --log` built `shisa-0.1.10-1.1-x86_64.pkg.tar.zst` with sha256 `4e96bc28081628878c9860363675c51731524a8163fb23710c1d3b26c97577a1`. `check()` passed 10 Node, 38 vitest, 8 Tauri, and 40 KWin script tests.
+- `pacman -U --noconfirm` installed the package. `pacman -Qkk shisa` reported 55 files and 0 altered, both services were active, and `/usr/bin/shisa-settings` launched from the installed build. The user confirmed hover help in the Wayland window; click pinning and dismissal remain.
+- The README screenshots were regenerated at 1175x775 from the installed package. The Chinese image shows WeChat with the Chinese interface. The English image shows 64Gram with the English interface. The English run used a temporary `XDG_CONFIG_HOME`; the runtime last-app value was backed up and restored afterwards.
+
+### 2026-11-29 — Inline warnings and timeout rules
+
+- The installed title-hint build failed the user's Wayland check. Hover did not show help, and separately pinned disclosures could overlap. The revised app page shows its two conditional warnings inline. General keeps a single View rules button beside Authentication timeout.
+- The frontend passed 10 Node and 36 vitest tests, and the Vite production build succeeded. The production bundle also passed an offscreen WebKitGTK 2.54.3 check with mocked daemon responses and dispatched DOM events for hover, pinning, outside dismissal, and Escape.
+- `makepkg --nodeps --nosign --log` built `shisa-0.1.10-1.1-x86_64.pkg.tar.zst` with sha256 `a3369ef31e2a4866a166969e93b41fce7158d66e570850ca8a3a8d7ccdc26fb0`. `check()` passed 10 Node, 36 vitest, 8 Tauri, and 40 KWin script tests.
+- `pacman -U --noconfirm` installed the package. `pacman -Qkk shisa` reported 55 files and 0 altered, both services were active, and `/usr/bin/shisa-settings` launched from the installed build. The user's Wayland interaction check is still pending.
+
+### 2026-11-29 — Installed 0.1.10-1.1 title-hint build
+
+- `packaging/arch/prepare-build.sh --worktree` staged the current tree, and `makepkg --nodeps --nosign --log` built `shisa-0.1.10-1.1-x86_64.pkg.tar.zst` with sha256 `04afdca545290209c4cbd82b68714fe921d9b210d90ed7d8f5722b4c432659b8`.
+- `check()` passed the release workspace with 0 failures, 10 Node and 35 vitest frontend tests, 8 Tauri tests, and 40 KWin script tests.
+- `pacman -U --noconfirm` reinstalled over the previous `0.1.10-1.1`. `pacman -Qkk shisa` reported 55 files and 0 altered, `shisad` and `shisa-agent` restarted active, and `shisa status` listed three protected apps.
+- `/usr/bin/shisa-settings` launched from the installed package. Hover and click interaction in the live Wayland window was left for the user to check.
+
+### 2026-11-29 — Compact settings preview
+
+- The frontend passed 10 Node tests and 35 vitest tests, and the Vite production build succeeded. The settings tests cover the combined app fold, the visible incomplete-coverage warning, the notification caveat, settings search opening the diagnostics fold, search opening a matching hint, and clicking a hint open.
+- Chromium rendered the built frontend with a mock Tauri backend. Review covered the Chinese app and General pages, expanded app settings, and the narrow English dark layout. The changed layout has not been checked in an installed package or a live Wayland window.
+- A Chromium CDP check on the "Hide when focus is lost" title reported `:hover` and `display: block` for the popped explanation. Clicking opened the disclosure, and clicking again closed it while the pointer stayed over the title.
 
 ### 2026-11-29 — Review follow-up on PR #51
 
