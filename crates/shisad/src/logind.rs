@@ -9,7 +9,7 @@
 //! signal is ever missed. It narrows the window in which a complete lock and
 //! unlock can pass between two sweeps, but it cannot observe such a cycle.
 
-use crate::bus::{Msg, Shared};
+use crate::bus::{self, Msg, SettingsClients, Shared};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -42,14 +42,24 @@ struct SessionLock {
 /// only when every session in here is locked.
 type Sessions = HashMap<String, SessionLock>;
 
-pub fn spawn(state: Shared, notify: Sender<Msg>, commit: Arc<Mutex<()>>) -> io::Result<()> {
+pub fn spawn(
+    state: Shared,
+    notify: Sender<Msg>,
+    commit: Arc<Mutex<()>>,
+    settings: Arc<Mutex<SettingsClients>>,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("logind".into())
-        .spawn(move || poll(state, notify, commit))?;
+        .spawn(move || poll(state, notify, commit, settings))?;
     Ok(())
 }
 
-fn poll(state: Shared, notify: Sender<Msg>, commit: Arc<Mutex<()>>) {
+fn poll(
+    state: Shared,
+    notify: Sender<Msg>,
+    commit: Arc<Mutex<()>>,
+    settings: Arc<Mutex<SettingsClients>>,
+) {
     let conn = match Connection::system() {
         Ok(conn) => conn,
         Err(e) => {
@@ -80,7 +90,7 @@ fn poll(state: Shared, notify: Sender<Msg>, commit: Arc<Mutex<()>>) {
     }
     let mut seen = Sessions::new();
     loop {
-        if let Err(e) = sweep(&conn, &state, &notify, &mut seen, &commit) {
+        if let Err(e) = sweep(&conn, &state, &notify, &mut seen, &commit, &settings) {
             debug!("logind: {e}");
         }
         match wake_rx.recv_timeout(POLL) {
@@ -114,6 +124,7 @@ fn sweep(
     notify: &Sender<Msg>,
     seen: &mut Sessions,
     commit: &Mutex<()>,
+    settings: &Mutex<SettingsClients>,
 ) -> zbus::Result<()> {
     let manager = Proxy::new(
         conn,
@@ -139,7 +150,7 @@ fn sweep(
             Err(e) => debug!(uid, "logind: session {path}: {e}"),
         }
     }
-    apply_lock_changes(state, notify, seen, &current, commit);
+    apply_lock_changes(state, notify, seen, &current, commit, settings);
     *seen = current;
     Ok(())
 }
@@ -218,34 +229,13 @@ fn apply_lock_changes(
     previous: &Sessions,
     current: &Sessions,
     commit: &Mutex<()>,
+    settings: &Mutex<SettingsClients>,
 ) {
     let mut uids: HashSet<u32> = previous.values().map(|session| session.uid).collect();
     uids.extend(current.values().map(|session| session.uid));
     for uid in uids {
         match lock_change(previous, current, uid) {
-            LockChange::Locked => {
-                // The same mutex a settings change holds while it checks
-                // the locked set and commits. A change that started before
-                // the screen lock is refused at commit, and one that
-                // starts after it is either refused as locked or ordered
-                // after the clear.
-                let cleared = {
-                    let _commit = commit.lock().unwrap();
-                    state.lock().unwrap().screen_locked(uid)
-                };
-                for app in cleared {
-                    debug!(uid, %app, "tickets cleared, every graphical session is locked");
-                    let _ = notify.send(Msg::StateChanged {
-                        uid,
-                        app,
-                        unlocked: false,
-                    });
-                }
-                // The settings window keeps a polkit decision against its
-                // own process. Tell it to exit before the desktop is handed
-                // over (docs/subsystems/authentication.md).
-                let _ = notify.send(Msg::SettingsLocked { uid });
-            }
+            LockChange::Locked => bus::screen_locked(state, settings, commit, notify, uid),
             LockChange::Unlocked => {
                 // KWin drops the window changes the script made while the
                 // screen was locked, so the gate has to run again now that a

@@ -623,15 +623,17 @@ fn main() {
     // settings change. Both sides take it before touching the state or the
     // config file, so a change either lands before the lock or not at all.
     let commit = Arc::new(Mutex::new(()));
+    let settings = Arc::default();
     let bus_tx = bus::spawn(
         state.clone(),
         events.clone(),
         activity.clone(),
         diag.clone(),
         commit.clone(),
+        Arc::clone(&settings),
     )
     .unwrap_or_else(|e| die("system bus", e));
-    if let Err(e) = logind::spawn(state.clone(), bus_tx.clone(), commit.clone()) {
+    if let Err(e) = logind::spawn(state.clone(), bus_tx.clone(), commit.clone(), settings) {
         warn!("logind thread: {e}");
     }
 
