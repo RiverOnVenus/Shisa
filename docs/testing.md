@@ -71,6 +71,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-11-29 — Review follow-up on PR #51
+
+- The Portable cleanup worker's `Stop` call now has a five second method timeout, so a controller that stays connected without answering cannot hold the only worker. The call is unchanged otherwise.
+- Configuration failures are reported per account. `load` returns the failing names and whether the config directory itself failed, `Diag` keeps them, and `Diagnostics` answers for the caller. `a_config_failure_names_the_account_it_belongs_to` and `a_directory_failure_is_reported_to_every_account` cover the split.
+- `cargo fmt`, workspace Clippy with `-D warnings`, and `cargo test --workspace --locked` were clean. `tests/settings.sh` passed with 0 failed, including the unparsable-config case.
+
 ### 2026-11-29 — Audit batch rebased onto 0.1.9
 
 - The eight audit commits were rebased onto `ea8499c` (PR #50) with no conflicts, and the tree was rebuilt from the result.
