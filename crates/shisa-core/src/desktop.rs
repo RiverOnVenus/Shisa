@@ -252,11 +252,10 @@ fn system_path(path: &Path) -> bool {
 }
 
 /// Whether root may read this opened object for `owner_uid`. `resolved` is
-/// the path behind the descriptor. A system directory is root's, so a file
-/// reached there may be read for any account. Anything else must belong to
-/// the account, or root would read another account's file on its behalf.
+/// the path behind the descriptor. The exception for system directories
+/// applies to root-owned files. Anything else must belong to the account.
 fn may_read_as_owner(owner_uid: u32, meta_uid: u32, resolved: Option<&Path>) -> bool {
-    resolved.is_some_and(system_path) || meta_uid == owner_uid
+    meta_uid == owner_uid || (meta_uid == 0 && resolved.is_some_and(system_path))
 }
 
 /// The environment of the user's systemd manager, which carries the session's
@@ -605,7 +604,7 @@ fn is_application(text: &str) -> bool {
 /// caller that resolves several apps in a row keeps it around.
 pub struct Index {
     files: Vec<(String, PathBuf)>,
-    shared: HashSet<PathBuf>,
+    shared: HashSet<Inode>,
     portable: PortableEntries,
 }
 
@@ -878,14 +877,14 @@ pub fn resolve_in(index: &Index, app_id: &str, env: &Env) -> Result<Resolved, Er
                 continue;
             }
         };
-        if shared.contains(&file) {
+        let id = file_id(&file)?;
+        if shared.contains(&id) {
             let note = Note::SharedRuntime(file);
             if !notes.contains(&note) {
                 notes.push(note);
             }
             continue;
         }
-        let id = file_id(&file)?;
         if seen.insert(id) {
             paths.push(file);
         }
@@ -1244,8 +1243,13 @@ pub fn unsuitable(path: &Path) -> Option<Unsuitable> {
         return Some(kind);
     }
     let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let name = real.file_name()?.to_str()?;
-    program_class(name)
+    program_class(real.file_name()?.to_str()?)
+}
+
+/// Check the known inodes using the descriptor's identity, and the program
+/// name using its resolved path. The path may have been replaced since open.
+pub fn unsuitable_opened(path: &Path, dev: u64, ino: u64) -> Option<Unsuitable> {
+    program_kind((dev, ino)).or_else(|| program_class(path.file_name()?.to_str()?))
 }
 
 /// `Exec=env VAR=value program ...` starts the program, not env. Drop the
@@ -1509,8 +1513,8 @@ fn file_id(path: &Path) -> io::Result<(u64, u64)> {
 /// the protected path (docs/subsystems/launch-gate.md), so every entry of one id counts as that
 /// one application. Electron apps pass different `app.asar` files and a
 /// launcher gets different `env` assignments, so those differ.
-fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<PathBuf>, PortableEntries) {
-    let mut targets: HashMap<PathBuf, HashMap<&str, HashSet<String>>> = HashMap::new();
+fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, PortableEntries) {
+    let mut targets: HashMap<Inode, HashMap<&str, HashSet<String>>> = HashMap::new();
     let mut portable = PortableEntries::default();
     let mut seen = HashSet::new();
     let mut bytes = 0usize;
@@ -1539,9 +1543,11 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<PathBuf>,
             if let Some(conf) = portable_conf(&all) {
                 portable.ensure(&conf, env);
             }
-            if let Command::File(file) = resolve_command(&all, env, &portable) {
+            if let Command::File(file) = resolve_command(&all, env, &portable)
+                && let Ok(inode) = file_id(&file)
+            {
                 targets
-                    .entry(file)
+                    .entry(inode)
                     .or_default()
                     .entry(id.as_str())
                     .or_default()
@@ -1558,7 +1564,7 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<PathBuf>,
             };
             apps.len() > 1 && sets.any(|set| set != first)
         })
-        .map(|(file, _)| file)
+        .map(|(inode, _)| inode)
         .collect();
     (shared, portable)
 }
@@ -1912,6 +1918,11 @@ mod tests {
             0,
             Some(Path::new("/usr/share/applications/x.desktop"))
         ));
+        assert!(!may_read_as_owner(
+            1000,
+            1001,
+            Some(Path::new("/opt/shared/x.desktop"))
+        ));
         // Outside the system roots the opened object has to belong to the
         // account. A system directory holding a link elsewhere is judged by
         // where the descriptor actually leads.
@@ -1980,6 +1991,15 @@ mod tests {
         }
         assert_eq!(unsuitable(&link), Some(Unsuitable::SystemProgram));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_opened_system_inode_is_checked_independently_of_its_path() {
+        let metadata = fs::metadata("/usr/bin/bash").unwrap();
+        assert_eq!(
+            unsuitable_opened(Path::new("/unused/editor"), metadata.dev(), metadata.ino()),
+            Some(Unsuitable::SystemProgram)
+        );
     }
 
     #[test]
@@ -2096,6 +2116,32 @@ mod tests {
             &format!("[Desktop Entry]\nName=X\nExec={}\n", own.display()),
         );
         assert_eq!(resolve("app.three", &fx.env).unwrap().paths.len(), 1);
+    }
+
+    #[test]
+    fn hard_links_to_a_shared_runtime_are_not_marked() {
+        let fx = fixture("shared-hard-links");
+        let runtime = binary(&fx, "runtime");
+        let alias = runtime.with_file_name("runtime-alias");
+        fs::hard_link(&runtime, &alias).unwrap();
+        for (id, path) in [("app.one", &runtime), ("app.two", &alias)] {
+            app(
+                &fx,
+                id,
+                &format!(
+                    "[Desktop Entry]\nName=X\nExec={} /opt/{id}/app.asar\n",
+                    path.display()
+                ),
+            );
+        }
+        for (id, path) in [("app.one", runtime), ("app.two", alias)] {
+            let resolved = resolve(id, &fx.env).unwrap();
+            assert!(resolved.paths.is_empty());
+            assert_eq!(
+                resolved.notes,
+                vec![Note::SharedRuntime(fs::canonicalize(path).unwrap())]
+            );
+        }
     }
 
     #[test]
