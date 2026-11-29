@@ -27,6 +27,53 @@ use zbus::message::Type;
 
 type R<T> = Result<T, String>;
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all(serialize = "camelCase"))]
+struct NotificationStatus {
+    snapshot_available: bool,
+    restore_phase: String,
+    apps: Vec<String>,
+    config_error: Option<String>,
+}
+
+async fn notification_command(args: Vec<String>) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let output = std::process::Command::new("/usr/bin/shisa-agent")
+            .arg("notifications")
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+        }
+        String::from_utf8(output.stdout).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn notification_status() -> R<NotificationStatus> {
+    let output = notification_command(vec!["status".into(), "--format=toml".into()]).await?;
+    toml::from_str(&output).map_err(|error| error.message().into())
+}
+
+#[tauri::command]
+async fn undo_file_changes(bus: State<'_, Bus>) -> R<()> {
+    let status = notification_status().await?;
+    if status.restore_phase == "conflict" {
+        return Err("Notification settings changed after an interrupted restore".into());
+    }
+    if let Some(error) = status.config_error {
+        return Err(error);
+    }
+    let conn = bus.connection().await?;
+    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    manager.disable_notification_hiding().await.map_err(err)?;
+    notification_command(vec!["reset".into(), "--apply".into()]).await?;
+    Ok(())
+}
+
 /// How long one system-bus read may take. zbus builds a connection without a
 /// method timeout, so without this a hung shisad would leave a page waiting
 /// forever. The daemon answers these from memory, so the bound is generous.
@@ -1157,6 +1204,8 @@ fn main() {
             set_relock,
             hide_notifications,
             set_hide_notifications,
+            notification_status,
+            undo_file_changes,
             set_paths,
             set_clear_on_lock,
             set_prompt_timeout,

@@ -65,6 +65,7 @@ pub enum Change {
     Relock(u64),
     /// Whether one app's notifications follow its hidden windows.
     HideNotifications(bool),
+    DisableNotificationHiding,
 }
 
 #[derive(Debug, Clone, Default)]

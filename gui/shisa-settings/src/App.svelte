@@ -6,6 +6,7 @@
   import { cubicOut } from "svelte/easing";
   import { onMount, tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
+  import FileChanges from "./FileChanges.svelte";
   import {
     ago,
     detail,
@@ -128,6 +129,7 @@
   // The language card renders before the daemon answers, so the search reads
   // it separately from the cards below it.
   let languageCard = $state(null);
+  let notificationCard = $state(null);
   // The element the general page's cards live in, for the search filter.
   let settingsRoot = $state(null);
   let hintActive = $state(null);
@@ -254,6 +256,7 @@
     // English query matches a capitalised label.
     const cards = [
       languageCard,
+      notificationCard,
       ...(settingsRoot?.querySelectorAll(".set") ?? []),
     ].filter(Boolean);
     if (!cards.length) return;
@@ -1367,6 +1370,7 @@
             </div>
           </div>
         </section>
+        <FileChanges {t} {help} bind:card={notificationCard} />
         {#if globalReady}
           <div bind:this={settingsRoot} in:fade={{ duration: motionMs(160) }}>
           <section class="set">

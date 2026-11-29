@@ -54,7 +54,7 @@ The settings window keeps four text sizes as `--text-*` tokens at 11, 12, 13, an
 
 The app page keeps the protection switch, grace period, focus-loss delay and notification switch in the main list. A small help symbol appears beside Focus loss only while focus-loss hiding is on, and beside Hide notifications only while that option is on. The notification switch itself appears when `HideNotifications` answers. One collapsed row contains the advanced controls, launch paths and coverage notes. Each configured path appears once with its edit control and marking state. Inactive or missing coverage remains visible in the app header.
 
-General explains the screen-lock switch's effect on open windows inline. The authentication timeout uses the same help symbol for lockout behavior and the recovery command. Hover shows a temporary preview. Clicking or using the keyboard opens it until the user clicks away, presses Escape, or leaves the page. Only one help popup can be visible at a time. Settings search opens the timeout rules when their text matches and still opens matching diagnostic details. Both dictionaries use the same key set.
+General explains the screen-lock switch's effect on open windows inline. The authentication timeout uses the same help symbol for lockout behavior and the recovery command. Hover shows a temporary preview. Clicking or using the keyboard opens it until the user clicks away, presses Escape, or leaves the page. Only one help popup can be visible at a time. Settings search opens the timeout rules when their text matches and still opens matching diagnostic details. Both dictionaries use the same key set. **Undo Shisa’s file changes** keeps its explanation in the shared help symbol, which names the feature it turns off and the files it restores. The action requires one confirmation, restores the original file state and replaces later edits. This operation requires shisad for policy authorization and works with the session agent stopped.
 
 The restore panel's empty state ranks opening settings above locking with a bordered chip and a plain button, keeps its heading on the 14px title token, and keeps the lock label the same length as the open label so the bordered button stays the wider element. Both windows' title bars draw every control as the same bare 26px button, and the close keeps only the 8px separation that marks it as the window control.
 
@@ -80,6 +80,7 @@ RegisterSettings() -> ()             # register the settings window for the lock
 WindowStates() -> as                # apps with window allowance
 RelockSeconds() -> a(st)             # focus-loss delays, omitting disabled apps
 HideNotifications() -> as            # apps whose notifications follow their hidden windows
+DisableNotificationHiding() -> ()    # clear every hide_notifications option for the caller
 signal StateChanged(app_id: s, unlocked: b)
 signal LaunchRefused(app_id: s)
 signal SessionUnlocked()
@@ -129,6 +130,17 @@ shisa resolve <app-id>
 The CLI and settings share the daemon's policy operations. The tray and CLI share the lock contract. The tray can show the measured window result, while the CLI reports daemon success and prints the window result the session agent reports when available. For terminal authentication, `shisa unlock` can start `pkttyagent`. The `resolve` command is read-only and reports derived paths and coverage notes. `--help` and `-h` print the command list and the app-id format to stdout and exit 0. An unknown command prints the same list to stderr and exits 2. `status` names each protected app as authorized or locked, marks paths that are not in effect, and points to `shisa protect` or the settings window when the user has no protected apps. When the caller's own configuration could not be read or parsed and the account has no apps, it says the file could not be read and points at the daemon's log and the settings diagnostics instead. The two cases look the same over the bus, and the hint to add protection would send the user to fix a setting that is already in the file. The daemon reports this per account, so another account's unreadable file does not change what this caller is told. A load that could not read the config directory at all is reported to every caller, because none of them has a policy. `protect` reads the app back with `ListApps` after the daemon saves the change and names configured paths that are not marked. It exits 1 when no path is in effect and 0 with a warning when only some are. Output follows the interface language above. The public text says authorization, while tickets remain the internal term for the same time-limited permission.
 
 All commands that take an app ID reject empty or invalid UTF-8 arguments with usage status 2. Only `shisa lock` with no argument selects all apps. Failed policy writes report the daemon error.
+
+### File undo
+
+```sh
+shisa-agent notifications status [--format=toml]
+shisa-agent notifications reset --apply
+```
+
+`status` reports saved application IDs and whether the original notification file backup exists. `reset --apply` requires notification hiding to be off, restores the original file or removes it if it did not exist, and retires the backup.
+
+The settings shell's `undo_file_changes` command coordinates feature-specific undo. Notifications call `DisableNotificationHiding` through the existing settings authorization, then `reset --apply` as the desktop user. Future features that edit files the user already owns should join this entry point with their own capture and full undo. See [Window management](window-management.md#undoing-file-changes).
 
 ## Verification
 

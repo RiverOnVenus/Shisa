@@ -19,3 +19,8 @@ futures-channel.workspace = true
 # and async-io matches the runtime zbus already uses here.
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 zbus.workspace = true
+libc.workspace = true
+serde.workspace = true
+toml.workspace = true
+sha2 = "0.10"
+tempfile = "3"

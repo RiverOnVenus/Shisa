@@ -207,6 +207,12 @@ fn apply_change(
             }
         }
         load::write_user(dir, &name, &config).map_err(|e| e.to_string())?;
+        if matches!(change, Change::DisableNotificationHiding) {
+            // The caller can discard its only backup after this reply.
+            std::fs::File::open(dir)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| error.to_string())?;
+        }
     }
     reload(gate, dir, state, marks, diag);
     Ok(())

@@ -268,6 +268,11 @@ pub fn apply(
             entry(config, app)?.relock_after_unfocus_seconds = *seconds;
         }
         Change::HideNotifications(on) => entry(config, app)?.hide_notifications = *on,
+        Change::DisableNotificationHiding => {
+            for entry in &mut config.apps {
+                entry.hide_notifications = false;
+            }
+        }
     }
     Ok(())
 }
@@ -843,6 +848,28 @@ mod tests {
             .is_err()
         );
         assert_eq!(config.apps[0].paths.len(), 2);
+    }
+
+    #[test]
+    fn disabling_notification_hiding_for_all_apps_preserves_their_policy() {
+        let mut config = sample();
+        config.apps[0].hide_notifications = true;
+        let mut other = config.apps[0].clone();
+        other.id = "other".into();
+        other.relock_after_unfocus_seconds = 5;
+        config.apps.push(other);
+        let mut expected = config.clone();
+        for entry in &mut expected.apps {
+            entry.hide_notifications = false;
+        }
+        apply(
+            &mut config,
+            "",
+            &Change::DisableNotificationHiding,
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(config.to_toml().unwrap(), expected.to_toml().unwrap());
     }
 
     #[test]
