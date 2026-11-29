@@ -234,6 +234,25 @@ fn interface_and_settings_changes() {
             .is_ok()
     );
 
+    let (result_tx, result_rx) = mpsc::channel();
+    let caller = conn.clone();
+    let reset_call = std::thread::spawn(move || {
+        let manager = ManagerProxyBlocking::new(&caller).unwrap();
+        result_tx
+            .send(manager.disable_notification_hiding())
+            .unwrap();
+    });
+    let (id, change_uid, app, change) = wait_change(&events);
+    assert_eq!(change_uid, uid());
+    assert!(app.is_empty());
+    assert_eq!(change, Change::DisableNotificationHiding);
+    tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
+    result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    reset_call.join().unwrap();
+
     // A refused change comes back to the caller as an error.
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();

@@ -17,6 +17,8 @@ const { calls, languageWrites, state } = vi.hoisted(() => ({
     listReads: [],
     configReads: [],
     hideNotifications: false,
+    notificationStatus: null,
+    notificationRestoreError: null,
     schemeRead: null,
     listeners: [],
     diagnostics: [
@@ -69,6 +71,12 @@ vi.mock("@tauri-apps/api/core", () => ({
         return state.hideNotifications;
       case "set_hide_notifications":
         state.hideNotifications = args.on;
+        return null;
+      case "notification_status":
+        return state.notificationStatus ?? { snapshotAvailable: false, apps: [], restorePhase: "none" };
+      case "undo_file_changes":
+        if (state.notificationRestoreError) throw state.notificationRestoreError;
+        state.hideNotifications = false;
         return null;
       case "resolve_app":
         return args.appId === "org.kde.dolphin"
@@ -132,6 +140,8 @@ beforeEach(() => {
   state.listReads = [];
   state.configReads = [];
   state.hideNotifications = false;
+  state.notificationStatus = null;
+  state.notificationRestoreError = null;
   state.schemeRead = null;
   state.listeners = [];
   state.diagnostics = [
@@ -393,6 +403,68 @@ test("the diagnostics card is folded and the search opens the fold it matches", 
   search.value = "";
   search.dispatchEvent(new Event("input", { bubbles: true }));
   await vi.waitFor(() => expect(fold.open).toBe(false));
+});
+
+test("undo has one complete-restore confirmation and no partial mode", async () => {
+  state.hideNotifications = true;
+  state.notificationStatus = { snapshotAvailable: true, apps: ["chat"], restorePhase: "none" };
+  await render();
+  state.agentOnline = false;
+  document.querySelector(".side-foot button.row").click();
+  const button = (text) => [...document.querySelectorAll("button")].find(
+    (element) => element.textContent.trim() === text,
+  );
+  await vi.waitFor(() => expect(button("Restore pre-Shisa state")?.disabled).toBe(false));
+  button("Restore pre-Shisa state").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Restore the pre-Shisa state?"));
+  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(false);
+  button("Cancel").click();
+  await vi.waitFor(() => expect(button("Restore")).toBeUndefined());
+  button("Restore pre-Shisa state").click();
+  await vi.waitFor(() => expect(button("Restore")?.disabled).toBe(false));
+  state.notificationRestoreError = "notification settings changed";
+  button("Restore").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Try again later."));
+  expect(button("Restore")).toBeUndefined();
+  state.notificationRestoreError = null;
+  button("Restore pre-Shisa state").click();
+  await vi.waitFor(() => expect(button("Restore")?.disabled).toBe(false));
+  button("Restore").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Restored to the state before Shisa."));
+  expect(state.hideNotifications).toBe(false);
+  expect(calls.filter(([command]) => command === "undo_file_changes")).toEqual([
+    ["undo_file_changes", undefined],
+    ["undo_file_changes", undefined],
+  ]);
+});
+
+test("the undo action is disabled when there is no original backup", async () => {
+  state.notificationStatus = { snapshotAvailable: false, apps: [], restorePhase: "none" };
+  await render("zh-CN");
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("当前没有需要恢复的文件改动"));
+  const button = [...document.querySelectorAll("button")].find(
+    (element) => element.textContent.trim() === "恢复到使用 Shisa 前",
+  );
+  expect(button.disabled).toBe(true);
+});
+
+test("file undo help names notification hiding and the changed file", async () => {
+  state.notificationStatus = { snapshotAvailable: true, apps: ["chat"], restorePhase: "none" };
+  await render("zh-CN");
+  document.querySelector(".side-foot button.row").click();
+  let trigger = null;
+  await vi.waitFor(() => {
+    trigger = document.querySelector('[aria-controls="help-file-changes"]');
+    expect(trigger).not.toBeNull();
+  });
+  trigger.click();
+  const help = document.querySelector("#help-file-changes");
+  await vi.waitFor(() => expect(help.hidden).toBe(false));
+  expect(help.textContent).toContain("隐藏通知");
+  expect(help.textContent).toContain("$XDG_CONFIG_HOME/plasmanotifyrc");
+  trigger.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+  await vi.waitFor(() => expect(help.hidden).toBe(true));
 });
 
 test("a marking failure shows without opening the diagnostics fold", async () => {

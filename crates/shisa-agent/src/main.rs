@@ -15,7 +15,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED,
-    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH, method_unavailable,
+    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH,
 };
 use shisa_core::i18n::{self, Language, lock_report_text};
 use std::collections::{HashMap, HashSet};
@@ -39,7 +39,6 @@ use window::{NoReport, WindowReport};
 /// What a menu entry asks the worker thread to do.
 enum Action {
     LockAll,
-    VerifyLock,
     /// A caller needs the report for this check, not only the notification.
     VerifyLockReport(oneshot::Sender<LockReport>),
     Unlock(String),
@@ -634,6 +633,27 @@ fn main() -> std::process::ExitCode {
         .without_time()
         .init();
 
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|command| command == "notifications")
+    {
+        let result = args
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .and_then(|args| notifications::command(&args));
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("notifications: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+
     let (actions_tx, actions_rx) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
     let queued = Arc::new(Mutex::new(0));
     let bus_actions = ActionSender::new(
@@ -1185,14 +1205,6 @@ fn refresh(
         }
         Err(e) => warn!("relock seconds: {e}"),
     }
-    // The notification option also changes with the settings. A daemon
-    // without the method has it off for every app. Any other failure keeps
-    // the last good list, like the relock delays above.
-    match manager.hide_notifications() {
-        Ok(apps) => notifications::set_enabled(apps),
-        Err(e) if method_unavailable(&e) => notifications::set_enabled(Vec::new()),
-        Err(e) => warn!("hide notifications: {e}"),
-    }
     // Hide or show the windows of the protected apps to match the window
     // state shisad just reported. Locks and activations land here. The
     // window state is separate from the tickets, so an expiring ticket does
@@ -1223,7 +1235,7 @@ fn refresh(
     // outside the gate lock, because each write starts kwriteconfig6. The
     // read number keeps a restore that read earlier from undoing it.
     let (read, allowed) = allowed;
-    notifications::sync(read, &protected, &allowed);
+    notifications::sync(read, &protected, &allowed, manager);
 }
 
 fn action_loop(
@@ -1251,9 +1263,6 @@ fn action_loop(
                     notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
                 }
             },
-            Action::VerifyLock => {
-                notify_lock_result(handle, dnd_hinted, &check_lock(gate));
-            }
             Action::VerifyLockReport(reply) => {
                 let report = check_lock(gate);
                 // The caller gets its report before the notification, which
@@ -1625,31 +1634,29 @@ fn restore_if_ticketed(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
 }
 
 fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
-    let mut fresh_allowed = None;
     let confirmed = (|| -> Option<bool> {
-        let mut gate = gate.lock().unwrap();
-        let gate = gate.as_mut()?;
         let conn = Connection::system().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        let protected = manager
-            .list_apps()
-            .ok()?
-            .into_iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>();
-        let allowed = manager.window_states().ok()?;
-        let read = notifications::next_read();
-        let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
-        fresh_allowed = Some((read, protected, allowed));
+        let (read, protected, allowed, shown) = {
+            let mut gate = gate.lock().unwrap();
+            let gate = gate.as_mut()?;
+            let protected = manager
+                .list_apps()
+                .ok()?
+                .into_iter()
+                .map(|row| row.0)
+                .collect::<Vec<_>>();
+            let allowed = manager.window_states().ok()?;
+            let read = notifications::next_read();
+            let shown =
+                allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
+            (read, protected, allowed, shown)
+        };
+        // Unhide sends no StateChanged. Apply its window state outside the
+        // gate lock with the policy read under the notification journal lock.
+        notifications::sync(read, &protected, &allowed, &manager);
         Some(shown)
     })();
-    // Unhide sends no StateChanged, so no refresh brings the notifications
-    // back. Apply the state this restore just read. It carries the protected
-    // apps too: a newer read replaces the older one whole, so a refresh that
-    // found a new app and lost the race cannot leave it out.
-    if let Some((read, protected, allowed)) = fresh_allowed {
-        notifications::sync(read, &protected, &allowed);
-    }
     if confirmed != Some(true) {
         notify(
             text(
@@ -1989,10 +1996,10 @@ mod tests {
         );
         let tray = ActionSender::new(tx, queued.clone(), ACTION_QUEUE_CAPACITY);
         for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE) {
-            assert!(bus.send(Action::VerifyLock).is_ok());
+            assert!(bus.send(Action::Unlock(String::new())).is_ok());
         }
         assert_eq!(
-            bus.send(Action::VerifyLock),
+            bus.send(Action::Unlock(String::new())),
             Err("too many pending window actions")
         );
         assert!(tray.send(Action::LockAll).is_ok());

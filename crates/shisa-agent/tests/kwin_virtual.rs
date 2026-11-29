@@ -6,8 +6,9 @@
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, OBJECT_PATH, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -16,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use zbus::blocking::{Connection, Proxy};
+use zbus::blocking::{Connection, MessageIterator, Proxy};
 
 const SOCKET: &str = "wayland-shisa-test";
 const WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,6 +223,7 @@ impl Harness {
             env::set_var("WAYLAND_DISPLAY", SOCKET);
             env::set_var("HOME", root.join("home"));
             env::set_var("XDG_CONFIG_HOME", root.join("config"));
+            env::set_var("XDG_STATE_HOME", root.join("state"));
             env::set_var("XDG_SESSION_TYPE", "wayland");
             env::set_var("XDG_CURRENT_DESKTOP", "KDE");
             env::remove_var("DISPLAY");
@@ -415,7 +417,7 @@ impl Harness {
         }
         let log = File::create(&self.agent_log).map_err(|e| e.to_string())?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
-        let child = Command::new(env!("CARGO_BIN_EXE_shisa-agent"))
+        let child = Command::new(agent_binary())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))
             .spawn()
@@ -568,6 +570,7 @@ impl Harness {
             return Ok(());
         }
         let path = self.root.join("config").join("plasmanotifyrc");
+        let manifest = self.root.join("state/shisa/notifications/manifest.toml");
         let what = if hidden {
             "the notifications to be hidden"
         } else {
@@ -587,11 +590,11 @@ impl Harness {
             ]
             .iter()
             .all(|line| group.lines().any(|l| l.trim() == *line))
-                && group.contains("ShisaSaved=");
+                && manifest.is_file();
             if hidden {
                 concealed
             } else {
-                !group.contains("ShisaSaved=") && !group.contains("=false")
+                !group.contains("=false")
             }
         })
     }
@@ -600,6 +603,97 @@ impl Harness {
         let text = fs::read_to_string(path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().rev().take(20).collect();
         lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+    }
+
+    fn verify_offline_notification_recovery(&mut self) -> Result<(), String> {
+        if !Path::new("/usr/bin/kwriteconfig6").exists() {
+            return Ok(());
+        }
+        self.lock()?;
+        self.wait_notifications(true)?;
+        self.stop_agent();
+        let path = self.root.join("config/plasmanotifyrc");
+        if notification_command(&["reset", "--apply"]).is_ok() {
+            return Err("reset succeeded with notification hiding still enabled".into());
+        }
+
+        let status = notification_command(&["status", "--format=toml"])?;
+        if status
+            .get("snapshot_available")
+            .and_then(toml::Value::as_bool)
+            != Some(true)
+        {
+            return Err("the first backup is missing".into());
+        }
+        let originally_absent = status["snapshot_originally_absent"]
+            .as_bool()
+            .ok_or("missing snapshot absence")?;
+        let manifest: toml::Table =
+            fs::read_to_string(self.root.join("state/shisa/notifications/manifest.toml"))
+                .map_err(|e| e.to_string())?
+                .parse::<toml::Table>()
+                .map_err(|e| e.to_string())?;
+        let slot = manifest["slot"].as_integer().ok_or("missing backup slot")?;
+        let snapshot = fs::read(
+            self.root
+                .join(format!("state/shisa/notifications/snapshot-{slot}")),
+        )
+        .map_err(|e| e.to_string())?;
+        fs::write(&path, b"[DoNotDisturb]\nWhenScreensMirrored=false\n")
+            .map_err(|e| e.to_string())?;
+
+        let rule = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .path("/plasmanotifyrc")
+            .map_err(|e| e.to_string())?
+            .interface("org.kde.kconfig.notify")
+            .map_err(|e| e.to_string())?
+            .member("ConfigChanged")
+            .map_err(|e| e.to_string())?
+            .build();
+        let listener = Connection::session().map_err(|e| e.to_string())?;
+        let mut signals =
+            MessageIterator::for_match_rule(rule, &listener, None).map_err(|e| e.to_string())?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let receive_signal = thread::spawn(move || {
+            if let Some(Ok(signal)) = signals.next() {
+                let body = signal
+                    .body()
+                    .deserialize::<BTreeMap<String, Vec<Vec<u8>>>>();
+                let _ = send.send(body);
+            }
+        });
+        self.manager.lock().unwrap().hide_notifications.clear();
+        let changes = notification_command(&["reset", "--apply"]).and_then(|_| {
+            receive
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|e| format!("the KConfig change signal did not arrive: {e}"))?
+                .map_err(|e| e.to_string())
+        });
+        let _ = listener.close();
+        receive_signal
+            .join()
+            .map_err(|_| "the KConfig change listener panicked")?;
+        let changes = changes?;
+        if changes.get("DoNotDisturb") != Some(&vec![b"WhenScreensMirrored".to_vec()]) {
+            return Err(format!(
+                "the KConfig change signal had the wrong payload: {changes:?}"
+            ));
+        }
+        if (originally_absent && path.exists())
+            || (!originally_absent && fs::read(&path).map_err(|e| e.to_string())? != snapshot)
+        {
+            return Err("the full restore did not recover the snapshot's bytes".into());
+        }
+
+        let status = notification_command(&["status", "--format=toml"])?;
+        if status["snapshot_available"].as_bool() != Some(false) {
+            return Err("the reset kept the old original file".into());
+        }
+
+        self.wait_notifications(false)?;
+        self.allow("test.parent")?;
+        self.start_agent()
     }
 
     fn run(&mut self) -> Result<(), String> {
@@ -634,6 +728,11 @@ impl Harness {
         self.wait_journal_empty()?;
         self.wait_unrelated(&original.unrelated)?;
         self.wait_notifications(false)?;
+        self.verify_offline_notification_recovery()?;
+        self.wait_pair("the windows after offline notification recovery", |p, d| {
+            *p == original.parent && *d == original.dialog
+        })?;
+        self.wait_journal_empty()?;
 
         // A failed journal write still conceals, and the in-memory originals
         // restore when the app is allowed again.
@@ -739,6 +838,28 @@ impl Harness {
         self.wait_journal_empty()?;
         self.wait_unrelated(&original.unrelated)?;
         Ok(())
+    }
+}
+
+fn agent_binary() -> OsString {
+    env::var_os("SHISA_TEST_AGENT_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_shisa-agent").into())
+}
+
+fn notification_command(args: &[&str]) -> Result<toml::Table, String> {
+    let output = Command::new(agent_binary())
+        .arg("notifications")
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    if args.contains(&"--format=toml") {
+        String::from_utf8_lossy(&output.stdout)
+            .parse::<toml::Table>()
+            .map_err(|e| e.to_string())
+    } else {
+        Ok(toml::Table::new())
     }
 }
 

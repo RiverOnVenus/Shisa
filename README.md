@@ -46,6 +46,8 @@ Bind `shisa lock` to a KDE keyboard shortcut for the same manual lock from the k
 
 When **Hide when focus is lost** or **Hide notifications with windows** is on, a small question mark appears beside its title. Hover it to preview the explanation, click to pin it, and click elsewhere or press Escape to close it.
 
+**General → Undo Shisa’s file changes** turns off notification hiding for all apps and restores the Plasma notification file to its state before Shisa first changed it. Later edits to that file are replaced. The operation requires shisad and works with the session agent stopped.
+
 The Shisa tray icon is a keyhole inside a ring, and the ring carries the state:
 
 |                                   Icon                                    | Color | Meaning                                                               |

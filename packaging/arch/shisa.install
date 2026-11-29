@@ -79,8 +79,7 @@ EOT
 
 pre_remove() {
     cat <<'EOT'
-Unlock any app that hides its notifications before stopping shisa-agent.
-The agent then puts its Plasma notification settings back.
+Before removing Shisa, choose "Undo Shisa's file changes" in General.
 
 You can stop the services before removing:
 

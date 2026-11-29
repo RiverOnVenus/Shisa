@@ -669,6 +669,20 @@ impl ManagerIface {
         Ok(self.state.lock().unwrap().hide_notifications(uid))
     }
 
+    async fn disable_notification_hiding(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<()> {
+        let uid = caller_uid(conn, &hdr).await?;
+        let sender = hdr
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
+            .to_string();
+        self.change(uid, "", Change::DisableNotificationHiding, sender)
+            .await
+    }
+
     /// Global grace period, whether the screen lock drops tickets, and the
     /// wait limit for the settings window.
     async fn global_config(

@@ -131,6 +131,8 @@ pub trait Manager {
     /// Apps whose notifications are hidden while their windows are hidden.
     /// An older shisad lacks the method, see [`method_unavailable`].
     fn hide_notifications(&self) -> zbus::Result<Vec<String>>;
+    /// Disable notification hiding for all of the caller's apps in one policy change.
+    fn disable_notification_hiding(&self) -> zbus::Result<()>;
     /// Change one option. An empty app id addresses the global settings.
     fn set_option(
         &self,

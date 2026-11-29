@@ -13,7 +13,7 @@ Launch gating checks execution of protected inodes through menus, terminals, fil
 1. Use the desktop polkit agent for authentication. The password passes from the agent to polkit's helper and stays outside shisad.
 2. Make the launch decision at the kernel exec permission event. Every entry point that executes the same protected inode uses that decision.
 3. Keep policy and tickets in a root-owned daemon. Changing the policy or stopping the daemon requires elevated privileges.
-4. Leave desktop entries, application binaries, processes, and the user's home directory untouched. The one exception is Plasma's `plasmanotifyrc`: for apps with `hide_notifications` on, the agent turns off three per-app notification switches while the app is hidden and restores the saved values afterwards, because Plasma offers no other per-app way to hide notifications (see [Window management](subsystems/window-management.md#hiding-notifications)).
+4. Leave desktop entries, application binaries, processes, and application data untouched. When a feature must edit a user-owned file, keep the first original and a field-level record in the user's private state before writing. Expose the feature through **Undo Shisa’s file changes**, which turns the feature off and restores the original file or its absence (see [Window management](subsystems/window-management.md#undoing-file-changes)).
 5. Resume authorized launches with the original arguments, environment, terminal, and cgroup.
 6. Explain refusals and provide a way to authenticate. Show the actual coverage for each app.
 

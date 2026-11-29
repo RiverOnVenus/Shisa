@@ -542,13 +542,6 @@ fn lock(app: String, language: Language) -> i32 {
                     match verify_lock_report() {
                         Ok(report) => println!("{}", lock_report_text(&report, language)),
                         Err(e) => {
-                            // Only an older or missing agent gets the legacy
-                            // call. A timeout means the agent is busy or
-                            // stuck, and a second check would add another
-                            // notification and delay.
-                            if method_unavailable(&e) {
-                                let _ = verify_lock_legacy();
-                            }
                             eprintln!(
                                 "{}: {e}",
                                 text(language, "窗口状态未确认", "window state not confirmed")
@@ -581,15 +574,6 @@ fn verify_lock_report() -> zbus::Result<LockReport> {
         .build()?;
     let proxy = zbus::blocking::Proxy::new(&conn, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE)?;
     proxy.call("VerifyLockReport", &())
-}
-
-fn verify_lock_legacy() -> zbus::Result<()> {
-    use shisa_core::dbus::{WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH};
-    let conn = zbus::blocking::connection::Builder::session()?
-        .method_timeout(Duration::from_secs(5))
-        .build()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE)?;
-    proxy.call("VerifyLock", &())
 }
 
 fn unlock_command(app: String, language: Language) -> i32 {
