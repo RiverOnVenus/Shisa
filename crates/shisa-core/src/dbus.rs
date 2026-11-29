@@ -47,8 +47,9 @@ pub type LaunchRow = (u64, i64, String, i32, String, i64, i64);
 /// every configured path (unix milliseconds, 0 when the latest load was
 /// complete), the caller's protected app count and marked path count, the
 /// caller's config file, whether the app-lock account has a password yet, and
-/// the last configuration read or parse failure (unix milliseconds, 0 when
-/// the latest load read every file).
+/// the caller's last configuration read or parse failure (unix milliseconds,
+/// 0 when the caller's file loaded, when it has none, or when only another
+/// account's file failed).
 pub type DiagRow = (String, i64, i64, i64, u64, u64, String, bool, i64);
 
 /// A lock's window report from the session agent: status, script

@@ -6,7 +6,9 @@
 //! loop.
 
 use crate::clock::now_ms;
+use crate::load::Failures;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The account that holds the app-lock password. It is created by
@@ -26,6 +28,9 @@ pub struct Diag {
     reloaded: AtomicI64,
     failed: AtomicI64,
     config_failed: AtomicI64,
+    /// Which account's file the timestamp belongs to, so the bus answers for
+    /// the caller rather than for whichever file failed last.
+    load_failures: Mutex<Failures>,
 }
 
 impl Diag {
@@ -37,6 +42,7 @@ impl Diag {
             reloaded: AtomicI64::new(0),
             failed: AtomicI64::new(0),
             config_failed: AtomicI64::new(0),
+            load_failures: Mutex::new(Failures::default()),
         }
     }
 
@@ -73,19 +79,37 @@ impl Diag {
         self.failed.load(Ordering::Relaxed)
     }
 
-    /// The latest load could not read or parse a configuration file, or
-    /// resolve an account name. The previous policy stays in force.
-    pub fn note_config_failure(&self) {
-        self.config_failed.store(now_ms(), Ordering::Relaxed);
+    /// Record what the latest load could not read or parse. The previous
+    /// policy stays in force. The names are kept with the time, because an
+    /// account whose own file is fine has nothing to fix.
+    pub fn note_load(&self, failures: &Failures) {
+        *self.load_failures.lock().unwrap() = Failures {
+            directory: failures.directory,
+            users: failures.users.clone(),
+        };
+        if failures.any() {
+            self.config_failed.store(now_ms(), Ordering::Relaxed);
+        } else {
+            self.config_failed.store(0, Ordering::Relaxed);
+        }
     }
 
-    /// The latest load read every configuration file.
-    pub fn clear_config_failure(&self) {
-        self.config_failed.store(0, Ordering::Relaxed);
-    }
-
+    /// When the latest load left something unread, or 0. This is the
+    /// daemon-wide answer the retry schedule uses. A caller asking about its
+    /// own file uses [`Diag::config_failed_for`].
     pub fn config_failed(&self) -> i64 {
         self.config_failed.load(Ordering::Relaxed)
+    }
+
+    /// When this account's configuration last failed to load, or 0 when it
+    /// did not. A directory failure leaves every account without a policy, so
+    /// it is reported to all of them.
+    pub fn config_failed_for(&self, name: &str) -> i64 {
+        if self.load_failures.lock().unwrap().for_user(name) {
+            self.config_failed.load(Ordering::Relaxed)
+        } else {
+            0
+        }
     }
 
     /// One user's policy file, whether or not it exists yet.
@@ -156,12 +180,28 @@ mod tests {
     }
 
     #[test]
-    fn a_config_failure_has_its_own_timestamp() {
+    fn a_config_failure_names_the_account_it_belongs_to() {
         let diag = Diag::new(PathBuf::from("/etc/shisa/users"));
-        diag.note_config_failure();
-        assert!(diag.config_failed() > 0);
-        diag.clear_config_failure();
-        assert_eq!(diag.config_failed(), 0);
+        diag.note_load(&Failures {
+            directory: false,
+            users: vec!["alice".into()],
+        });
+        assert!(diag.config_failed_for("alice") > 0);
+        // Another account's file must not make this caller look broken.
+        assert_eq!(diag.config_failed_for("bob"), 0);
+        diag.note_load(&Failures::default());
+        assert_eq!(diag.config_failed_for("alice"), 0);
+    }
+
+    #[test]
+    fn a_directory_failure_is_reported_to_every_account() {
+        let diag = Diag::new(PathBuf::from("/etc/shisa/users"));
+        diag.note_load(&Failures {
+            directory: true,
+            users: Vec::new(),
+        });
+        assert!(diag.config_failed_for("alice") > 0);
+        assert!(diag.config_failed_for("bob") > 0);
     }
 
     #[test]

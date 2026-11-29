@@ -272,12 +272,41 @@ pub fn apply(
     Ok(())
 }
 
+/// What one load could not read. The daemon keeps retrying while any of it is
+/// set, and reports the part that belongs to the caller, because an account
+/// whose own file is fine must not be told its configuration failed.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Failures {
+    /// The config directory itself could not be read, so no file was.
+    pub directory: bool,
+    /// Accounts whose file could not be read or parsed, by name.
+    pub users: Vec<String>,
+}
+
+impl Failures {
+    pub fn any(&self) -> bool {
+        self.directory || !self.users.is_empty()
+    }
+
+    /// Whether this account's configuration was among the failures. A
+    /// directory failure leaves every account without a policy, so it counts
+    /// for all of them.
+    pub fn for_user(&self, name: &str) -> bool {
+        self.directory || self.users.iter().any(|failed| failed == name)
+    }
+}
+
 /// Read every `<username>.toml` in `dir`, mark the protected paths and return
 /// the resulting policy. A user whose file cannot be read or parsed keeps the
 /// entry from `old`, so a typo during a reload does not switch protection off.
-/// The flag is true when any file or account lookup failed, so the daemon can
-/// report it.
-pub fn load(marker: &dyn Marker, dir: &Path, old: &Policy, marks: &mut Marks) -> (Policy, bool) {
+/// [`Failures`] names what could not be read, so the daemon can retry and
+/// report it per account.
+pub fn load(
+    marker: &dyn Marker,
+    dir: &Path,
+    old: &Policy,
+    marks: &mut Marks,
+) -> (Policy, Failures) {
     load_with(marker, dir, old, marks, check_owner)
 }
 
@@ -310,14 +339,20 @@ fn load_with(
     old: &Policy,
     marks: &mut Marks,
     owner: fn(&Path, &fs::Metadata) -> io::Result<()>,
-) -> (Policy, bool) {
+) -> (Policy, Failures) {
     let mut policy = Policy::default();
-    let mut failed = false;
+    let mut failures = Failures::default();
     let entries = match read_config_dir(dir, owner) {
         Ok(entries) => entries,
         Err(e) => {
             error!("config directory {}: {e}", dir.display());
-            return (old.clone(), true);
+            return (
+                old.clone(),
+                Failures {
+                    directory: true,
+                    users: Vec::new(),
+                },
+            );
         }
     };
     let mut files: Vec<PathBuf> = Vec::new();
@@ -329,7 +364,13 @@ fn load_with(
                 // protection it lists would go away. Treat it like an
                 // unreadable directory and wait for the next reload.
                 error!("config directory {}: {e}", dir.display());
-                return (old.clone(), true);
+                return (
+                    old.clone(),
+                    Failures {
+                        directory: true,
+                        users: Vec::new(),
+                    },
+                );
             }
         }
     }
@@ -353,7 +394,7 @@ fn load_with(
                 }
                 None => warn!("{}: no such user, ignored", path.display()),
             }
-            failed = true;
+            failures.users.push(name.to_string());
             continue;
         };
         let parsed = read_config_with(&path, owner)
@@ -367,7 +408,7 @@ fn load_with(
                     warn!("keeping the previous policy of {name}");
                     policy.users.insert(uid, previous.clone());
                 }
-                failed = true;
+                failures.users.push(name.to_string());
                 continue;
             }
         };
@@ -426,7 +467,7 @@ fn load_with(
             },
         );
     }
-    (policy, failed)
+    (policy, failures)
 }
 
 /// Every configured path that was marked still leads to its inode. A replaced
@@ -1009,13 +1050,13 @@ mod tests {
         let mut marks = Marks::new();
         let (first, first_failed) =
             load_with(&marker, &dir, &Policy::default(), &mut marks, permissive);
-        assert!(!first_failed);
+        assert!(!first_failed.any());
         let before = &first.users[&uid];
         assert_eq!(before.apps[0].files, vec![FileId { dev: 1, ino: 10 }]);
 
         fs::write(dir.join(format!("{name}.toml")), "this is not toml").unwrap();
         let (second, second_failed) = load_with(&marker, &dir, &first, &mut marks, permissive);
-        assert!(second_failed);
+        assert!(second_failed.any());
         assert!(
             second.users.contains_key(&uid),
             "a broken config dropped the previous policy"
@@ -1058,7 +1099,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         let (second, second_failed) =
             load_with(&marker, &dir, &first, &mut Marks::new(), permissive);
-        assert!(second_failed);
+        assert!(second_failed.any());
         assert!(
             second.users.contains_key(&uid),
             "an unreadable config dropped the previous policy"
@@ -1089,7 +1130,7 @@ mod tests {
         let gone = dir.join("gone");
         let (second, second_failed) =
             load_with(&marker, &gone, &first, &mut Marks::new(), permissive);
-        assert!(second_failed);
+        assert!(second_failed.any());
         assert!(
             second.users.contains_key(&uid),
             "an unreadable directory dropped the previous policy"
@@ -1123,7 +1164,7 @@ mod tests {
         );
         // The real check runs here, and a temp directory belongs to the user.
         let (second, second_failed) = load(&marker, &dir, &first, &mut Marks::new());
-        assert!(second_failed);
+        assert!(second_failed.any());
         assert!(
             second.users.contains_key(&uid),
             "a config directory owned by the user dropped the previous policy"
@@ -1177,7 +1218,7 @@ mod tests {
         };
         let marker = FakeMarker::new(false);
         let (policy, failed) = load_with(&marker, &dir, &old, &mut Marks::new(), permissive);
-        assert!(failed);
+        assert!(failed.any());
         assert!(
             policy.users.contains_key(&uid),
             "an unresolvable account dropped the previous policy"
@@ -1210,7 +1251,7 @@ mod tests {
         // configuration, so the previous entry is not kept.
         let (second, second_failed) =
             load_with(&marker, &dir, &first, &mut Marks::new(), permissive);
-        assert!(!second_failed);
+        assert!(!second_failed.any());
         assert!(!second.users.contains_key(&uid));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1229,7 +1270,7 @@ mod tests {
             permissive,
         );
         // The configuration itself read, so only the mark failure is reported.
-        assert!(!failed);
+        assert!(!failed.any());
         let app = &policy.users[&uid].apps[0];
         // Settings must still show the path, while `effective` says nothing
         // is watched.
