@@ -34,6 +34,8 @@ The settings window calls `RegisterSettings` on its shared system-bus connection
 
 The settings window also watches the owner of the daemon's bus name. A daemon restart creates an empty settings registry, and the bus keeps this window's signal subscription alive across the owner change, so the window exits when the owner changes. That ends the process-keyed decision instead of leaving a window whose later changes a lock cannot refuse.
 
+A screen lock invalidates registered settings clients under the same commit mutex as the generation change. A delayed signal cannot extend the invalidated client's authorization. The signal destinations are captured at lock time. An established settings watcher also exits if its lock signal stream closes.
+
 The installed rule `49-shisa-admin.rules` selects `unix-user:shisa-lock` for those actions only. The administrator sets or changes its separate password with `sudo passwd shisa-lock`. The account starts locked and has no login shell or home directory.
 
 Use `unix-process` with the pending exec caller's PID and start time for launches. Use `system-bus-name` with the caller's unique bus name for settings changes and `Unlock`. Avoid `unix-session` due to [polkit issue #699](https://github.com/polkit-org/polkit/issues/699). For processes in `user@.service`, polkit can find the user's graphical session by UID.
@@ -59,4 +61,4 @@ When there is no graphical authentication agent, `shisa unlock <app-id>` can sta
 
 See [Tests and verification](../testing.md) for integration tests and live prompt checks.
 
-The KDE agent prompts for a launch and for a settings change, `pkttyagent` covers a terminal `shisa unlock`, and `pam_faillock` counts a failed or timed-out check against `shisa-lock` without affecting the login account. A retained settings authorization lasts the grace period for the same window and ends when that window closes, when a global lock arrives, and when every graphical session locks. Still open: a live manual lock while an authentication request is already waiting.
+The KDE agent prompts for a launch and for a settings change, `pkttyagent` covers a terminal `shisa unlock`, and `pam_faillock` counts a failed or timed-out check against `shisa-lock` without affecting the login account. A retained settings authorization lasts the grace period for the same window and ends when that window closes, when a global lock arrives, and when every graphical session locks. An isolated KWin session with the fake logind service confirmed that a screen-lock hint closes the settings window. Still open: a live manual lock while an authentication request is already waiting, and a real polkit or PAM prompt for this build.
