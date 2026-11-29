@@ -259,6 +259,9 @@
       // second click cannot race the first restore.
       await load(false);
       opening = "";
+      if (!agentMissing && !error && rows.some((row) => row.id === id)) {
+        error = t("restore.error.restore");
+      }
       // Keep the panel open for the remaining apps. When the last window is
       // back, show the empty state for a beat first: vanishing on the click
       // would leave the user without a visible result.

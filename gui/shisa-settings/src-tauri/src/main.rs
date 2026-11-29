@@ -13,7 +13,7 @@ use base64::Engine;
 use futures_util::StreamExt;
 use shisa_core::dbus::{
     AppRow, BUS_NAME, DiagRow, LOCK_UNCONFIRMED, LaunchRow, LockReport, ManagerProxy, lock_status,
-    method_unavailable,
+    method_missing, method_unavailable,
 };
 use shisa_core::i18n::{self, Language};
 use std::collections::HashMap;
@@ -348,12 +348,12 @@ async fn app_config(links: State<'_, Links>, app_id: String) -> R<(u64, bool, bo
 /// the daemon predates the option, so the page leaves the switch out instead
 /// of offering a change the daemon would refuse.
 #[tauri::command]
-async fn hide_notifications(app_id: String) -> R<Option<bool>> {
-    let conn = zbus::Connection::system().await.map_err(err)?;
+async fn hide_notifications(links: State<'_, Links>, app_id: String) -> R<Option<bool>> {
+    let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     match manager.hide_notifications().await {
         Ok(apps) => Ok(Some(apps.contains(&app_id))),
-        Err(error) if method_unavailable(&error) => Ok(None),
+        Err(error) if method_missing(&error) => Ok(None),
         Err(error) => Err(err(error)),
     }
 }
@@ -715,11 +715,9 @@ async fn watch_lock(app: &tauri::AppHandle, bus: &Bus) -> Result<bool, String> {
             }
         }
     });
-    if locked.next().await.is_some() {
-        app.exit(0);
-        return Ok(true);
-    }
-    Ok(false)
+    let _ = locked.next().await;
+    app.exit(0);
+    Ok(true)
 }
 
 /// Resolved icon files, as data URLs, keyed by theme name and pixel size. The
@@ -1026,9 +1024,15 @@ async fn restore_hidden(bus: State<'_, Bus>, links: State<'_, Links>, app_id: St
         .await
         .map_err(err)?
         .contains(&app_id)
-        && !manager.unhide(&app_id).await.unwrap_or(false)
     {
-        manager.unlock(&app_id).await.map_err(err)?;
+        let restored = match manager.unhide(&app_id).await {
+            Ok(restored) => restored,
+            Err(error) if method_missing(&error) => false,
+            Err(error) => return Err(err(error)),
+        };
+        if !restored {
+            manager.unlock(&app_id).await.map_err(err)?;
+        }
     }
     agent.restore_window(&app_id).await.map_err(err)
 }
