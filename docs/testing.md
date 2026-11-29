@@ -71,6 +71,14 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-11-29 — Audit batch rebased onto 0.1.9
+
+- The eight audit commits were rebased onto `ea8499c` (PR #50) with no conflicts, and the tree was rebuilt from the result.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` were clean. `cargo test --workspace --locked` passed every suite with 0 failed, `node --test crates/shisa-agent/tests/*.test.mjs` passed 40, the settings frontend passed 10 Node and 33 vitest tests, and the settings shell passed 8.
+- The three sudo scripts passed with 0 failed each against the rebased build: `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`.
+- `tests/settings.sh` gained a case for the config-failure wording. It restarts the daemon with an unknown key in the file, asserts that the daemon logged the parse error, that `shisa status` names the unreadable config, and that the "no protected apps" hint is gone. The wording is pinned in both languages by `status_separates_an_unreadable_config_from_an_empty_one`.
+- The worktree package `shisa-0.1.9-1.1` built and its `check()` passed the same suites. Live tray clicks and the settings window's own interactions were not exercised here.
+
 ### 2026-11-29 — Notification hiding on the installed package
 
 - The local test package `shisa 0.1.9-1.1` from the branch was installed. The user reported that the four live checks passed: with Hide notifications turned on for WeChat in the settings window and WeChat locked, a new message showed no popup, no history entry, and no badge, and that unlocking brought the message back to the history. With the switch off, a lock left the notifications alone.
