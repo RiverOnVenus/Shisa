@@ -20,6 +20,11 @@ use state::{Apps, Journal, Original, PendingRestore};
 
 const KEYS: [&str; 3] = ["ShowPopups", "ShowInHistory", "ShowBadges"];
 const HIDDEN: &str = "false";
+/// The per-app record release 0.1.10 kept in `plasmanotifyrc` before the
+/// private journal existed. A later release migrates it, then removes it.
+const LEGACY_KEY: &str = "ShisaSaved";
+/// A legacy record entry for a key that had no value of its own.
+const DEFAULT_VALUE: &str = "default";
 
 static CONCEALER: LazyLock<Mutex<Concealer>> = LazyLock::new(Mutex::default);
 static READS: AtomicU64 = AtomicU64::new(1);
@@ -49,9 +54,11 @@ pub fn covers() -> bool {
 
 #[derive(Default)]
 struct Concealer {
-    handled: HashSet<String>,
     read: u64,
     covers: bool,
+    /// One pass per process looks for `ShisaSaved` records. After the first
+    /// successful pass there is nothing left to migrate.
+    legacy_checked: bool,
 }
 
 impl Concealer {
@@ -93,9 +100,9 @@ impl Concealer {
             .filter(|app| enabled.contains(*app) && !allowed.contains(app))
             .cloned()
             .collect();
-        self.handled.retain(|app| hidden.contains(app));
-        let applied = recovery.sync(journal, &hidden, &self.handled)?;
-        self.handled = hidden;
+        let check_legacy = !self.legacy_checked;
+        let applied = recovery.sync(journal, &hidden, check_legacy)?;
+        self.legacy_checked = true;
         self.covers =
             applied && !protected.is_empty() && protected.iter().all(|app| enabled.contains(app));
         Ok(())
@@ -119,12 +126,12 @@ impl Recovery {
         &self,
         mut journal: Journal,
         hidden: &HashSet<String>,
-        handled: &HashSet<String>,
+        check_legacy: bool,
     ) -> io::Result<bool> {
-        if hidden.is_empty()
+        let idle = hidden.is_empty()
             && journal.state.apps.is_empty()
-            && journal.state.pending_restore.is_none()
-        {
+            && journal.state.pending_restore.is_none();
+        if idle && !check_legacy {
             return Ok(true);
         }
         let lock = self.plasma.lock()?;
@@ -133,6 +140,13 @@ impl Recovery {
             self.finish_interrupted(&mut journal, &current)?;
         }
         let mut groups = current.groups()?;
+
+        if check_legacy
+            && let Some(migrated) = self.migrate_legacy(&mut journal, &lock, &current, &groups)?
+        {
+            current = migrated;
+            groups = current.groups()?;
+        }
 
         if let Some(revealed) = self.reveal(&mut journal, &lock, &current, &groups, |app| {
             !hidden.contains(app)
@@ -144,9 +158,6 @@ impl Recovery {
         let needs_original = journal.snapshot.is_none() && journal.state.apps.is_empty();
         let mut edits = Edits::new();
         for app in hidden {
-            if handled.contains(app) || journal.state.apps.contains_key(app) {
-                continue;
-            }
             if !plain_group_name(app) {
                 warn!(
                     app,
@@ -155,6 +166,30 @@ impl Recovery {
                 continue;
             }
             let group = groups.get(app);
+            if let Some(originals) = journal.state.apps.get(app) {
+                // The journal holds originals, but that only means a pass
+                // recorded them. If the file still shows a recorded original,
+                // the journal write landed without the replacing commit: the
+                // agent exited between the two or the replace failed. Finish
+                // that concealment instead of treating the app as hidden for
+                // the rest of the interval. Any other value is a user edit and
+                // is left alone.
+                for (key, original) in originals {
+                    let value = group
+                        .and_then(|group| group.get(key.as_str()))
+                        .map(String::as_str);
+                    if value == Some(HIDDEN) || group.is_some_and(|group| has_variant(group, key)) {
+                        continue;
+                    }
+                    if value == original.value() {
+                        edits
+                            .entry(app.clone())
+                            .or_default()
+                            .insert(key.clone(), Some(HIDDEN.into()));
+                    }
+                }
+                continue;
+            }
             let mut originals = BTreeMap::new();
             for key in KEYS {
                 if group.is_some_and(|group| has_variant(group, key)) {
@@ -199,6 +234,76 @@ impl Recovery {
                     })
                 })
             }))
+    }
+
+    /// Move the per-app records of release 0.1.10 into the journal and delete
+    /// them from Plasma's file. Without this an upgrade while an app is hidden
+    /// leaves its switches off forever: the new journal starts empty, the
+    /// recorded values are gone, and Undo has no backup. The old format had no
+    /// whole-file copy, so the backup is rebuilt by reversing the concealment
+    /// the records describe. That is the file before Shisa's first change,
+    /// except for keys the user edited later, which stay as they are.
+    fn migrate_legacy(
+        &self,
+        journal: &mut Journal,
+        lock: &ConfigLock,
+        current: &Image,
+        groups: &Groups,
+    ) -> io::Result<Option<Image>> {
+        let mut live = Edits::new();
+        let mut original = Edits::new();
+        let mut recorded = false;
+        for (app, group) in groups {
+            let Some(saved) = group.get(LEGACY_KEY) else {
+                continue;
+            };
+            if !plain_group_name(app) {
+                continue;
+            }
+            let originals = match parse_legacy(saved) {
+                Some(originals) => originals,
+                None => {
+                    warn!(
+                        app,
+                        "unreadable ShisaSaved notification record, restoring Plasma's defaults"
+                    );
+                    KEYS.iter()
+                        .map(|key| ((*key).to_owned(), Original::Absent))
+                        .collect()
+                }
+            };
+            if !journal.state.apps.contains_key(app) {
+                journal.state.apps.insert(app.clone(), originals.clone());
+                recorded = true;
+            }
+            live.entry(app.clone())
+                .or_default()
+                .insert(LEGACY_KEY.to_owned(), None);
+            original
+                .entry(app.clone())
+                .or_default()
+                .insert(LEGACY_KEY.to_owned(), None);
+            for (key, value) in &originals {
+                if !has_variant(group, key) && group.get(key).is_some_and(|value| value == HIDDEN) {
+                    original
+                        .entry(app.clone())
+                        .or_default()
+                        .insert(key.clone(), value.value().map(str::to_owned));
+                }
+            }
+        }
+        if live.is_empty() {
+            return Ok(None);
+        }
+        if journal.snapshot.is_none() {
+            let snapshot = self.plasma.patch(current, &original)?;
+            journal.new_cycle(&snapshot)?;
+        } else if recorded {
+            journal.save()?;
+        }
+        let next = self.plasma.stage(current, &live, &self.dir)?;
+        self.commit(lock, current, &next)?;
+        Ok(Some(next))
     }
 
     fn reveal(
@@ -282,7 +387,16 @@ impl Recovery {
         let mut journal = Journal::open(&self.dir)?;
         confirm_disabled()?;
         let lock = self.plasma.lock()?;
-        let current = self.plasma.read()?;
+        let mut current = self.plasma.read()?;
+        // The GUI enables Undo only once the agent has migrated, but a direct
+        // reset against a fresh upgrade must not report success while the
+        // 0.1.10 records are still in the file.
+        if journal.snapshot.is_none() && journal.state.apps.is_empty() {
+            let groups = current.groups()?;
+            if let Some(migrated) = self.migrate_legacy(&mut journal, &lock, &current, &groups)? {
+                current = migrated;
+            }
+        }
         let phase = restore_phase(&journal, &current);
         if phase == "conflict" {
             return Err(invalid(
@@ -389,6 +503,31 @@ fn field_plan(
 
 fn recordable(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Parse a `ShisaSaved` value written by 0.1.10, for example
+/// `ShowPopups:default,ShowInHistory:true,ShowBadges:default`. `None` when it
+/// is not one Shisa wrote, which the old release treated as Plasma's defaults.
+fn parse_legacy(text: &str) -> Option<BTreeMap<String, Original>> {
+    let mut originals = BTreeMap::new();
+    for item in text.split(',') {
+        let (key, value) = item.split_once(':')?;
+        let key = KEYS.into_iter().find(|known| *known == key)?;
+        if !recordable(value) {
+            return None;
+        }
+        originals.insert(
+            key.to_owned(),
+            if value == DEFAULT_VALUE {
+                Original::Absent
+            } else {
+                Original::Value {
+                    value: value.to_owned(),
+                }
+            },
+        );
+    }
+    (originals.len() == KEYS.len()).then_some(originals)
 }
 
 fn has_variant(group: &BTreeMap<String, String>, key: &str) -> bool {
