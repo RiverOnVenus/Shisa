@@ -522,9 +522,11 @@ impl State {
             return Decision::allow(Why::OtherUser);
         }
         if let Some(exe) = procs.exe(pid)
-            && let Some((id, _)) = apps
-                .iter()
-                .find(|(id, _)| self.files_of(uid, id).contains(&exe))
+            && let Some((id, _)) = apps.iter().find(|(id, _)| {
+                self.policy
+                    .app(uid, id)
+                    .is_some_and(|app| app.files.contains(&exe))
+            })
         {
             return Decision::allow_app(uid, id, Why::SelfExec);
         }
@@ -579,13 +581,6 @@ impl State {
         };
         decision.lost_tickets = lost;
         decision
-    }
-
-    fn files_of(&self, uid: u32, id: &str) -> Vec<FileId> {
-        self.policy
-            .app(uid, id)
-            .map(|a| a.files.clone())
-            .unwrap_or_default()
     }
 
     /// The app whose autostart unit launched this process, if any. See docs/subsystems/launch-gate.md.
