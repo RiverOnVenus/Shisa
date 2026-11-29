@@ -64,7 +64,7 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 - `-t 0` keeps the popup until it is dismissed, which leaves time to look at the screen.
 - One call covers the three switches at once, because popups, the history, and badges all read the same group. Check the popup on screen and the entry in the notification applet.
 - Plasma trusts the hint, so the check also fails loudly in the useful direction: a notification sent with the id of an app that has the option off pops up, which shows the popup channel is working and the hidden one is not just a silent desktop.
-- `shisa-agent notifications status` shows whether the agent has saved fields and a full backup. Watching the app's group with `sed -n '/^\[Applications\]\[<id>\]$/,/^$/p' ~/.config/plasmanotifyrc` records the three switch transitions of a lock or restore.
+- `shisa-agent notifications status` shows whether the agent has saved fields and the original file backup. Watching the app's group with `sed -n '/^\[Applications\]\[<id>\]$/,/^$/p' ~/.config/plasmanotifyrc` records the three switch transitions of a lock or restore.
 - A missing, unknown, or wrong id leaves the switches untouched, so such a notification always shows. Use it as a control when a hidden notification also fails to appear.
 
 ## Verification log
