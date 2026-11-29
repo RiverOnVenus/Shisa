@@ -1007,6 +1007,12 @@ fn signal_loop(
 /// renamed entry or a repaired configuration is picked up without a restart.
 const PORTABLE_LOOKUP_TTL: Duration = Duration::from_secs(60);
 
+/// How long a Portable controller has to answer `Stop`. One worker serves
+/// every refused launch, so a controller that keeps its connection open but
+/// never answers would hold the queue: later sandboxes would stay alive and a
+/// retry would connect to the empty one instead of executing the target.
+const PORTABLE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// App ids waiting for a Portable cleanup, with the sender that queues them.
 type PortableQueue = (mpsc::Sender<String>, Arc<Mutex<HashSet<String>>>);
 
@@ -1116,7 +1122,12 @@ fn stop_portable(app_id: &str) {
 }
 
 fn stop_portable_sandbox(sandbox: &str) {
-    let Ok(conn) = Connection::session() else {
+    // The timeout is set on the connection because the blocking proxy call
+    // below takes it from there. Without one, a stalled controller would hold
+    // the only worker for as long as it stays connected.
+    let Ok(conn) = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(PORTABLE_STOP_TIMEOUT).build())
+    else {
         debug!("portable stop for {sandbox}: no session bus");
         return;
     };
