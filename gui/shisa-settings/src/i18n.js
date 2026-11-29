@@ -18,7 +18,7 @@ const zh = {
   "common.add": "添加",
   "common.remove": "移除",
   "common.close": "关闭",
-  "common.notes": "说明",
+  "common.helpFor": "关于{label}的说明",
 
   "filters.all": "全部",
   "filters.protected": "受保护",
@@ -73,31 +73,25 @@ const zh = {
   "version.sub":
     "shisad {daemon}，设置程序 {app}。升级后请运行 sudo systemctl restart shisad.service，并运行 systemctl --user restart shisa-agent.service。",
 
-  "general.grace.name": "默认宽限期",
-  "general.grace.sub": "认证通过后这段时间内再打开不再询问。",
+  "general.grace.name": "默认免密时长",
   "general.clear.name": "锁屏时收回认证",
-  "general.clear.sub": "开启后锁屏收回受保护窗口，解锁后重新认证。",
-  "general.clear.note": "关闭时，锁屏不改变正在使用的窗口，只影响下一次启动。",
-  "general.timeout.name": "认证等待上限",
-  "general.timeout.sub":
-    "超时即拒绝启动。连续 3 次认证失败会暂停应用锁约 10 分钟。",
+  "general.clear.note": "开启后，锁屏也会隐藏受保护窗口。",
+  "general.timeout.name": "认证超时",
   "general.timeout.note":
-    "取消和超时都算一次认证失败，暂停只影响应用锁，不影响登录。需要立即解除时运行",
+    "超时会拒绝启动。Arch 默认连续 3 次认证失败（可含取消与超时）会暂停应用锁约 10 分钟，不影响登录。使用 pam_faillock 时可运行",
   "general.timeout.after": "。",
   "general.timeout.unit": "秒 · 5 到 85",
   "general.custom": "自定义",
   "general.language.name": "语言",
 
-  "diag.view": "查看最近启动和拒绝原因",
+  "diag.view": "查看最近启动",
   "diag.title": "诊断",
-  "diag.details": "详细信息",
   "diag.uptime": "已运行 {duration}，最近一次重新加载{reloaded}。",
   "diag.reloaded.at": "在 {ago}",
   "diag.reloaded.never": "还没发生",
   "diag.apps.name": "受保护的应用",
   "diag.apps.sub": "{apps} 个应用，{marked} 条路径已加上监视标记。",
   "diag.last.failed": "有路径没标记上，{ago}",
-  "diag.last.ok": "全部路径已标记。",
   "diag.configFailed.sub":
     "上一次配置没有读出或解析（{ago}），仍在用旧的保护策略。",
   "diag.config": "配置文件",
@@ -123,21 +117,23 @@ const zh = {
   "app.lockNow": "收回认证",
   "app.unlockNow": "现在认证",
   "app.failure": "最近一次启动失败",
-  "app.protect.name": "启动前要求认证",
+  "app.protect.name": "启动时要求认证",
   "app.protect.nopath": "没有可拦截的启动入口，无法开启保护。",
   "app.inactive.count": "{count} 条保护路径未生效，启动拦截不完整。",
-  "app.grace.name": "宽限期",
+  "app.grace.name": "免密时长",
   "app.relock.name": "失焦后隐藏",
-  "app.relock.sub": "宽限期内恢复不再询问。",
-  "app.relock.warn":
-    "失焦隐藏保留启动凭证，宽限期内从恢复面板或应用自己的托盘图标都能免密还原。借出桌面前请先「锁定受保护应用」。",
-  "app.notifications.name": "隐藏通知",
-  "app.notifications.sub": "窗口隐藏期间，弹窗和通知历史里也看不到它，恢复后通知还在。",
-  "app.notifications.warn": "开着勿扰时收到的通知仍会进入通知历史。",
-  "app.advanced": "高级设置",
+  "app.relock.help": "窗口失焦后隐藏，应用认证仍然保留。",
+  "app.relock.warn": "免密时长内可直接恢复。借出前请先锁定受保护应用。",
+  "app.relock.note": "可从恢复面板或应用自己的托盘图标恢复窗口。",
+  "app.relock.authOnly": "免密时长为「每次认证」时，恢复窗口需要重新认证。",
+  "app.notifications.name": "窗口隐藏时也隐藏通知",
+  "app.notifications.help": "窗口隐藏期间，通知弹窗、通知历史和任务栏徽标也隐藏。",
+  "app.notifications.note": "窗口恢复后，隐藏的通知会重新出现在通知历史里。",
+  "app.notifications.warn": "勿扰模式下，新通知仍会进入通知历史。",
+  "app.advanced": "高级设置与保护范围",
   "app.customRelock": "自定义失焦时长",
   "app.autostart.name": "自启动",
-  "app.autostart.sub": "登录后 30 秒内的自启动直接放行。",
+  "app.autostart.sub": "放行后，登录 30 秒内的自启动免认证。",
   "app.autostart.warn":
     "单元名同账号可以伪造，只在你信任自己登录后的前 30 秒时使用。",
   "app.autostart.prompt": "要求认证",
@@ -150,12 +146,8 @@ const zh = {
   "app.path.placeholder": "/usr/bin/程序 或 /opt/游戏/启动器",
   "app.coverage.name": "保护范围",
   "app.paths.name": "启动入口",
-  "app.paths.potential": "开启保护后会拦截这些路径，并在锁屏或失焦时收起窗口。",
   "app.paths.noneEffective": "当前没有路径在生效。",
-  "app.windows.name": "已打开的窗口",
-  "app.windows.sub": "锁屏后隐藏，重开时重新认证。",
-  "app.windows.note": "窗口层以用户身份运行，同账号的程序可以绕过隐藏和恢复。",
-  "app.path.inactivePrefix": "未生效：",
+  "app.windows.note": "锁定受保护应用时会隐藏窗口并收回认证。同账号的程序可以绕过窗口隐藏。",
   "app.coverage.empty": "没有从 desktop 文件解析到可保护的入口。",
   "app.none": "选择左侧的应用",
   "app.addPath.absolute": "保护路径要写绝对路径，例如 /usr/bin/程序。",
@@ -185,7 +177,7 @@ const zh = {
   "restore.error.lock": "无法上锁，请重试。",
   "restore.error.settings": "无法打开设置。",
 
-  "grace.every": "每次",
+  "grace.every": "每次认证",
   "grace.5m": "5 分钟",
   "grace.30m": "30 分钟",
   "grace.1h": "1 小时",
@@ -229,7 +221,7 @@ const en = {
   "common.add": "Add",
   "common.remove": "Remove",
   "common.close": "Close",
-  "common.notes": "Notes",
+  "common.helpFor": "More information about {label}",
 
   "filters.all": "All",
   "filters.protected": "Protected",
@@ -288,26 +280,18 @@ const en = {
     "shisad {daemon}, settings {app}. After an upgrade, run sudo systemctl restart shisad.service and systemctl --user restart shisa-agent.service.",
 
   "general.grace.name": "Default grace period",
-  "general.grace.sub":
-    "After a successful authentication, launches in this period do not ask again.",
   "general.clear.name": "Revoke authorization on screen lock",
-  "general.clear.sub":
-    "Takes back protected windows when the screen locks. Unlocking asks again.",
-  "general.clear.note":
-    "When off, a screen lock leaves windows in use alone and only affects the next launch.",
+  "general.clear.note": "Screen lock also hides protected windows when enabled.",
   "general.timeout.name": "Authentication timeout",
-  "general.timeout.sub":
-    "Timing out refuses the launch. Three failures in a row pause the app lock for about 10 minutes.",
   "general.timeout.note":
-    "Cancelling and timing out both count as a failure. The pause affects only the app lock, not login. To clear it immediately, run",
+    "A timeout refuses the launch. On Arch, the default is a 10-minute app-lock pause after three failures, which can include cancellations and timeouts. Login is unaffected. With pam_faillock, clear the pause by running",
   "general.timeout.after": ".",
   "general.timeout.unit": "seconds · 5 to 85",
   "general.custom": "Custom",
   "general.language.name": "Language",
 
-  "diag.view": "View recent launches and refusals",
+  "diag.view": "View recent launches",
   "diag.title": "Diagnostics",
-  "diag.details": "Details",
   "diag.uptime": "Running for {duration}, last reload {reloaded}.",
   "diag.reloaded.at": "{ago}",
   "diag.reloaded.never": "has not happened",
@@ -315,7 +299,6 @@ const en = {
   "diag.apps.sub":
     "{apps} {appWord}, {marked} {pathWord} marked for monitoring.",
   "diag.last.failed": "Some paths could not be marked, {ago}",
-  "diag.last.ok": "All paths are marked.",
   "diag.configFailed.sub":
     "The last configuration could not be read or parsed, {ago}. The previous policy is still in effect.",
   "diag.config": "Configuration file",
@@ -351,15 +334,21 @@ const en = {
     "{count} protected path does not take effect, so launch gating is incomplete.|{count} protected paths do not take effect, so launch gating is incomplete.",
   "app.grace.name": "Grace period",
   "app.relock.name": "Hide when focus is lost",
-  "app.relock.sub": "Restoring in the grace period does not ask again.",
+  "app.relock.help": "Hides the window when it loses focus and keeps the app authorization.",
   "app.relock.warn":
-    "A focus-loss hide keeps the launch ticket, so the restore panel and the app's own tray icon can restore the window without a password until the grace period ends. Use Lock protected apps before lending the desktop.",
-  "app.notifications.name": "Hide notifications",
-  "app.notifications.sub":
-    "While the windows are hidden, its popups and history entries are hidden too. They come back with the windows.",
+    "Restore without a password during the grace period. Lock protected apps before lending your desktop.",
+  "app.relock.note":
+    "Restore from the restore panel or the app’s own tray icon.",
+  "app.relock.authOnly":
+    "With an Every time grace period, restoring the window asks for authentication.",
+  "app.notifications.name": "Hide notifications with windows",
+  "app.notifications.help":
+    "While the windows are hidden, notifications, history entries and taskbar badges are hidden too.",
+  "app.notifications.note":
+    "Hidden notifications reappear in the history when the windows are restored.",
   "app.notifications.warn":
     "Notifications that arrive during Do Not Disturb still appear in the history.",
-  "app.advanced": "Advanced settings",
+  "app.advanced": "Advanced settings and coverage",
   "app.customRelock": "Custom focus-loss delay",
   "app.autostart.name": "Autostart",
   "app.autostart.sub":
@@ -376,14 +365,9 @@ const en = {
   "app.path.placeholder": "/usr/bin/program or /opt/game/launcher",
   "app.coverage.name": "Protection coverage",
   "app.paths.name": "Launch paths",
-  "app.paths.potential":
-    "Turning on protection gates these paths and hides their windows on lock or focus loss.",
   "app.paths.noneEffective": "No path is in effect right now.",
-  "app.windows.name": "Open windows",
-  "app.windows.sub": "Hidden after a lock, and asks again when reopened.",
   "app.windows.note":
-    "The window layer runs as the user, so programs under the same account can bypass hiding and restoring.",
-  "app.path.inactivePrefix": "Inactive: ",
+    "Lock protected apps hides windows and revokes authorization. Programs under the same account can bypass window hiding.",
   "app.coverage.empty":
     "No protectable entry was resolved from the desktop file.",
   "app.none": "Select an app on the left",

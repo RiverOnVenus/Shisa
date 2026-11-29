@@ -130,6 +130,9 @@
   let languageCard = $state(null);
   // The element the general page's cards live in, for the search filter.
   let settingsRoot = $state(null);
+  let hintActive = $state(null);
+  let hintPinned = $state(false);
+  let hintFromSearch = false;
 
   // The activity page: the daemon's recent launch decisions and the totals
   // it keeps since it started.
@@ -228,11 +231,6 @@
       (path) => !(current?.effective ?? []).includes(path),
     ),
   );
-  // A protected app shows what is actually marked; an unprotected app shows
-  // what turning protection on would cover.
-  const coveredPaths = $derived(
-    !current ? [] : config.protected ? (current.effective ?? []) : resolved,
-  );
   // A successful resolve with no paths means the daemon would refuse the
   // protection request. Do not offer an action that is known to fail.
   const protectBlocked = $derived(
@@ -275,6 +273,18 @@
           fold.open = searching && fold.textContent.toLowerCase().includes(needle);
         }
       }
+      const helpText = document.getElementById("help-timeout")?.textContent.toLowerCase();
+      if (searching && helpText?.includes(needle)) {
+        if (!hintActive) {
+          hintActive = "timeout";
+          hintPinned = true;
+          hintFromSearch = true;
+        }
+      } else if (hintFromSearch) {
+        hintActive = null;
+        hintPinned = false;
+        hintFromSearch = false;
+      }
     }
     wasSearching = searching;
     const none = document.querySelector(".set-none");
@@ -296,8 +306,27 @@
   }
 
   async function resetScroll() {
+    hintActive = null;
+    hintPinned = false;
+    hintFromSearch = false;
     await tick();
     if (viewEl) viewEl.scrollTop = 0;
+  }
+
+  function closeHint() {
+    hintActive = null;
+    hintPinned = false;
+    hintFromSearch = false;
+  }
+
+  function toggleHint(id) {
+    if (hintActive === id && hintPinned) {
+      closeHint();
+    } else {
+      hintActive = id;
+      hintPinned = true;
+      hintFromSearch = false;
+    }
   }
 
   const LAST_APP = "shisa.settings.lastApp";
@@ -512,7 +541,7 @@
       graceApp = !isPreset(cfg[0]);
       relockApp = !isRelockPreset(cfg[3]);
       // A protected app whose desktop file is gone keeps its switch so it can
-      // still be unprotected; the coverage card carries the failed lookup.
+      // still be unprotected; the coverage fold carries the failed lookup.
       if (res.ok) {
         resolved = res.value[0];
         notes = res.value[1];
@@ -1046,6 +1075,64 @@
   </div>
 {/snippet}
 
+{#snippet help(id, label, lines)}
+  <span
+    class="field-help"
+    role="group"
+    aria-label={t("common.helpFor", { label })}
+    onpointerenter={(event) => {
+      if (event.pointerType === "mouse" && !hintPinned) {
+        hintActive = id;
+        hintFromSearch = false;
+      }
+    }}
+    onpointerleave={() => {
+      if (!hintPinned && hintActive === id) hintActive = null;
+    }}
+  >
+    <button
+      type="button"
+      class="help-toggle"
+      aria-label={t("common.helpFor", { label })}
+      aria-controls={`help-${id}`}
+      aria-expanded={hintActive === id}
+      onclick={() => toggleHint(id)}
+    >
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.4" />
+        <path d="M6.35 6.15a1.75 1.75 0 1 1 2.7 1.48c-.65.45-1.05.8-1.05 1.62" />
+        <path d="M8 11.65v.1" />
+      </svg>
+    </button>
+    <span class="hint-pop" id={`help-${id}`} role="tooltip" hidden={hintActive !== id}>
+      {#each lines as line}
+        <div class="hint-line">
+          {#if typeof line === "string"}
+            {line}
+          {:else}
+            {line.before ?? ""}<code>{line.code}</code>{line.after ?? ""}
+          {/if}
+        </div>
+      {/each}
+    </span>
+  </span>
+{/snippet}
+
+<svelte:window
+  onpointerdowncapture={(event) => {
+    if (
+      hintActive &&
+      (!(event.target instanceof Element) || !event.target.closest(".field-help"))
+    ) {
+      closeHint();
+    }
+  }}
+  onkeydown={(event) => {
+    if (event.key === "Escape") closeHint();
+  }}
+  onblur={() => closeHint()}
+/>
+
 {#each edges as [id, direction]}
   <button
     class="edge edge-{id}"
@@ -1287,14 +1374,13 @@
               <div class="prefrow">
                 <div class="who">
                   <div class="name">{t("general.grace.name")}</div>
-                  <div class="sub">{t("general.grace.sub")}</div>
                 </div>
                 {@render secondsPicker(global.grace, graceGlobal, (on) => (graceGlobal = on), setGlobalGrace, gracePresets(t), 31536000, 30)}
               </div>
               <div class="prefrow">
                 <div class="who">
                   <div class="name">{t("general.clear.name")}</div>
-                  <div class="sub">{t("general.clear.sub")}</div>
+                  <div class="sub">{t("general.clear.note")}</div>
                 </div>
                 <button
                   class="lib-switch"
@@ -1307,13 +1393,22 @@
               </div>
               <div class="prefrow">
                 <div class="who">
-                  <div class="name">{t("general.timeout.name")}</div>
-                  <div class="sub">{t("general.timeout.sub")}</div>
+                  <div class="name-line">
+                    <span class="name" id="timeout-label">{t("general.timeout.name")}</span>
+                    {@render help("timeout", t("general.timeout.name"), [
+                      t("general.timeout.note"),
+                      {
+                        code: `sudo faillock --user ${adminUser} --reset`,
+                        after: t("general.timeout.after"),
+                      },
+                    ])}
+                  </div>
                 </div>
                 <div class="val">
                   <input
                     class="num"
                     type="number"
+                    aria-labelledby="timeout-label"
                     min="5"
                     max="85"
                     value={global.promptTimeout}
@@ -1322,68 +1417,34 @@
                   <span class="unit">{t("general.timeout.unit")}</span>
                 </div>
               </div>
-              <!-- Mechanics stay folded: the visible line carries the consequence,
-                   while the command and the lockout rules are lookup material. -->
+            </div>
+          </section>
+          <section class="set">
+            <div class="list">
               <details class="advanced" use:fold>
                 <summary class="prefrow adv-toggle">
-                  <span class="name">{t("common.notes")}</span>
+                  <span class="who">
+                    <span class="name">{t("diag.title")}</span>
+                    <!-- The sidebar health line does not report policy load or marking failures. -->
+                    {#if diag?.configFailed > 0}
+                      <span class="sub bad">
+                        {t("diag.configFailed.sub", {
+                          ago: ago(diag.configFailed, Date.now(), t),
+                        })}
+                      </span>
+                    {/if}
+                    {#if diag?.failed > 0}
+                      <span class="sub bad">{t("diag.last.failed", { ago: ago(diag.failed, Date.now(), t) })}</span>
+                    {/if}
+                  </span>
                   <svg class="chev" viewBox="0 0 16 16" aria-hidden="true">
                     <path d="m4 6 4 4 4-4" />
                   </svg>
                 </summary>
                 <div class="prefrow">
-                  <div class="who">
-                    <div class="sub">{t("general.clear.note")}</div>
-                  </div>
+                  <button class="text action" onclick={selectActivity}>{t("diag.view")}</button>
                 </div>
-                <div class="prefrow">
-                  <div class="who">
-                    <div class="sub">
-                      {t("general.timeout.note")}
-                      <code>sudo faillock --user {adminUser} --reset</code>{t("general.timeout.after")}
-                    </div>
-                  </div>
-                </div>
-              </details>
-            </div>
-          </section>
-          <section class="set">
-            <div class="list">
-              <div class="prefrow">
-                <div class="who">
-                  <div class="name">{t("diag.title")}</div>
-                  {#if diag}
-                    <!-- Failures stay outside the fold: the health line only
-                         says whether both services answer, so a configuration
-                         that failed to load would otherwise be invisible. -->
-                    <div class="sub" class:bad={diag.failed > 0 || diag.configFailed > 0}>
-                      {#if diag.configFailed > 0}
-                        <div>
-                          {t("diag.configFailed.sub", {
-                            ago: ago(diag.configFailed, Date.now(), t),
-                          })}
-                        </div>
-                      {/if}
-                      {#if diag.failed > 0}
-                        <div>{t("diag.last.failed", { ago: ago(diag.failed, Date.now(), t) })}</div>
-                      {:else if diag.configFailed === 0}
-                        {t("diag.last.ok")}
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-                <button class="text action" onclick={selectActivity}>{t("diag.view")}</button>
-              </div>
-              {#if diag}
-                <!-- The routine numbers stay folded so the card does not repeat
-                     what the header and the health line already say. -->
-                <details class="advanced" use:fold>
-                  <summary class="prefrow adv-toggle">
-                    <span class="name">{t("diag.details")}</span>
-                    <svg class="chev" viewBox="0 0 16 16" aria-hidden="true">
-                      <path d="m4 6 4 4 4-4" />
-                    </svg>
-                  </summary>
+                {#if diag}
                   <div class="prefrow">
                     <div class="who">
                       <div class="name">shisad {diag.version}</div>
@@ -1416,14 +1477,14 @@
                       </div>
                     </div>
                   {/if}
-                </details>
-              {:else}
-                <div class="prefrow">
-                  <div class="who">
-                    <div class="sub">{t("diag.unavailable")}</div>
+                {:else}
+                  <div class="prefrow">
+                    <div class="who">
+                      <div class="sub">{t("diag.unavailable")}</div>
+                    </div>
                   </div>
-                </div>
-              {/if}
+                {/if}
+              </details>
             </div>
           </section>
           </div>
@@ -1523,10 +1584,12 @@
               <div class="who">
                 <div class="name">{current.name}</div>
                 <div class="sub">{current.id}</div>
-                {#if config.ready && current.protected && inactivePaths.length > 0}
-                  <div class="sub warn">
-                    {t("app.inactive.count", { count: inactivePaths.length })}
-                  </div>
+                {#if config.ready && current.protected}
+                  {#if (current.effective ?? []).length === 0}
+                    <div class="sub bad">{t("app.paths.noneEffective")}</div>
+                  {:else if inactivePaths.length > 0}
+                    <div class="sub warn">{t("app.inactive.count", { count: inactivePaths.length })}</div>
+                  {/if}
                 {/if}
               </div>
               {#if config.ready && current.protected}
@@ -1582,8 +1645,16 @@
                 </div>
                 <div class="prefrow" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
                   <div class="who">
-                    <div class="name">{t("app.relock.name")}</div>
-                    <div class="sub">{t("app.relock.sub")}</div>
+                    <div class="name-line">
+                      <div class="name">{t("app.relock.name")}</div>
+                      {#if config.relock > 0}
+                        {@render help("relock", t("app.relock.name"),
+                          config.grace > 0
+                            ? [t("app.relock.help"), t("app.relock.warn"), t("app.relock.note")]
+                            : [t("app.relock.help"), t("app.relock.authOnly")]
+                        )}
+                      {/if}
+                    </div>
                   </div>
                   <div class="segs">
                     {#each relockPresets(t) as [secs, label]}
@@ -1597,21 +1668,19 @@
                     {#if relockApp}<span class="unit">{config.relock} {t("common.seconds")}</span>{/if}
                   </div>
                 </div>
-                {#if config.relock > 0 && config.grace > 0}
-                  <div class="prefrow" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
-                    <div class="who">
-                      <div class="sub warn">{t("app.relock.warn")}</div>
-                    </div>
-                  </div>
-                {/if}
                 {#if config.hideNotifications !== null}
-                  <div class="prefrow" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
+                  <div class="prefrow notification-pref" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
                     <div class="who">
-                      <div class="name">{t("app.notifications.name")}</div>
-                      <div class="sub">{t("app.notifications.sub")}</div>
-                      {#if config.hideNotifications}
-                        <div class="sub warn">{t("app.notifications.warn")}</div>
-                      {/if}
+                      <div class="name-line">
+                        <div class="name">{t("app.notifications.name")}</div>
+                        {#if config.hideNotifications}
+                          {@render help("notifications", t("app.notifications.name"), [
+                            t("app.notifications.help"),
+                            t("app.notifications.note"),
+                            t("app.notifications.warn"),
+                          ])}
+                        {/if}
+                      </div>
                     </div>
                     <button
                       class="lib-switch"
@@ -1623,58 +1692,84 @@
                     ><i></i></button>
                   </div>
                 {/if}
-                <details class="advanced" use:fold transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
+              {/if}
+              <details class="advanced" use:fold>
                 <summary class="prefrow adv-toggle">
-                  <span class="name">{t("app.advanced")}</span>
+                  <span class="name">{t(config.protected ? "app.advanced" : "app.coverage.name")}</span>
                   <svg class="chev" viewBox="0 0 16 16" aria-hidden="true">
                     <path d="m4 6 4 4 4-4" />
                   </svg>
                 </summary>
-                <div class="prefrow"><label>{t("app.customRelock")}
-                  <input class="num" type="number" min="0" max="86400" value={config.relock}
-                    onchange={(e) => setNumber(e.currentTarget, config.relock, setRelock)} /> {t("common.seconds")}
-                </label></div>
-                <div class="prefrow">
-                  <div class="who">
-                    <div class="name">{t("app.autostart.name")}</div>
-                    <div class="sub">{t("app.autostart.sub")}</div>
-                    <div class="sub warn">{t("app.autostart.warn")}</div>
-                  </div>
-                  <div class="segs two">
-                    <button class="opt" class:on={!config.autostart} aria-pressed={!config.autostart} onclick={() => setAutostart(false)}>{t("app.autostart.prompt")}</button>
-                    <button class="opt" class:on={config.autostart} aria-pressed={config.autostart} onclick={() => setAutostart(true)}>{t("app.autostart.allow")}</button>
-                  </div>
-                </div>
-                {#each current.paths ?? [] as path}
+                {#if config.protected}
+                  <div class="prefrow"><label>{t("app.customRelock")}
+                    <input class="num" type="number" min="0" max="86400" value={config.relock}
+                      onchange={(e) => setNumber(e.currentTarget, config.relock, setRelock)} /> {t("common.seconds")}
+                  </label></div>
                   <div class="prefrow">
                     <div class="who">
-                      <div class="name mono">{path}</div>
-                      {#if !(current.effective ?? []).includes(path)}
-                        <div class="sub bad">{t("app.path.inactive")}</div>
-                      {/if}
+                      <div class="name">{t("app.autostart.name")}</div>
+                      <div class="sub">{t("app.autostart.sub")}</div>
+                      <div class="sub warn">{t("app.autostart.warn")}</div>
                     </div>
-                    <button
-                      class="text danger"
-                      disabled={(current.paths ?? []).length <= 1}
-                      onclick={() => removePath(path)}
-                    >{t("common.remove")}</button>
+                    <div class="segs two">
+                      <button class="opt" class:on={!config.autostart} aria-pressed={!config.autostart} onclick={() => setAutostart(false)}>{t("app.autostart.prompt")}</button>
+                      <button class="opt" class:on={config.autostart} aria-pressed={config.autostart} onclick={() => setAutostart(true)}>{t("app.autostart.allow")}</button>
+                    </div>
                   </div>
-                {/each}
+                {/if}
                 <div class="prefrow">
                   <div class="who">
-                    {#if (current.paths ?? []).length === 1}
-                      <div class="sub">{t("app.path.keep")}</div>
-                    {:else if (current.paths ?? []).length === 0}
-                      <div class="sub">{t("app.path.none")}</div>
+                    <div class="name">{t("app.paths.name")}</div>
+                    {#if !config.protected}
+                      {#each resolved as path}
+                        <div class="sub mono">{path}</div>
+                      {:else}
+                        {#if resolveOk}
+                          <div class="sub">{t("app.coverage.empty")}</div>
+                        {/if}
+                      {/each}
                     {/if}
-                    <div class="add">
-                      <input class="words" placeholder={t("app.path.placeholder")} bind:value={newPath} />
-                      <button class="text action" onclick={addPath} disabled={!newPath.trim()}>{t("common.add")}</button>
-                    </div>
+                    {#each notes as note}
+                      <div class="sub bad">{note}</div>
+                    {/each}
                   </div>
                 </div>
-                </details>
-              {/if}
+                {#if config.protected}
+                  {#each current.paths ?? [] as path}
+                    <div class="prefrow">
+                      <div class="who">
+                        <div class="name mono">{path}</div>
+                        {#if !(current.effective ?? []).includes(path)}
+                          <div class="sub bad">{t("app.path.inactive")}</div>
+                        {/if}
+                      </div>
+                      <button
+                        class="text danger"
+                        disabled={(current.paths ?? []).length <= 1}
+                        onclick={() => removePath(path)}
+                      >{t("common.remove")}</button>
+                    </div>
+                  {/each}
+                  <div class="prefrow">
+                    <div class="who">
+                      {#if (current.paths ?? []).length === 1}
+                        <div class="sub">{t("app.path.keep")}</div>
+                      {:else if (current.paths ?? []).length === 0}
+                        <div class="sub">{t("app.path.none")}</div>
+                      {/if}
+                      <div class="add">
+                        <input class="words" placeholder={t("app.path.placeholder")} bind:value={newPath} />
+                        <button class="text action" onclick={addPath} disabled={!newPath.trim()}>{t("common.add")}</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="prefrow">
+                    <div class="who">
+                      <div class="sub">{t("app.windows.note")}</div>
+                    </div>
+                  </div>
+                {/if}
+              </details>
             </div>
           </section>
         {:else}
@@ -1694,58 +1789,6 @@
           </div>
         {/if}
 
-        {#if config.ready}
-          <section class="set" in:fade={{ duration: motionMs(160) }}>
-            <div class="label">{t("app.coverage.name")}</div>
-            <div class="list">
-              <div class="prefrow">
-                <div class="who">
-                  <div class="name">{t("app.paths.name")}</div>
-                  {#if coveredPaths.length === 0}
-                    <div class="sub" class:bad={config.protected}>
-                      {config.protected ? t("app.paths.noneEffective") : t("app.coverage.empty")}
-                    </div>
-                  {/if}
-                  {#each coveredPaths as path}
-                    <div class="sub mono">{path}</div>
-                  {/each}
-                  {#if !config.protected && coveredPaths.length > 0}
-                    <div class="sub">{t("app.paths.potential")}</div>
-                  {/if}
-                  {#each inactivePaths as path}
-                    <div class="sub bad">{t("app.path.inactivePrefix")}{path}</div>
-                  {/each}
-                  {#each notes as note}
-                    <div class="sub bad">{note}</div>
-                  {/each}
-                </div>
-              </div>
-              {#if config.protected}
-                <div class="prefrow">
-                  <div class="who">
-                    <div class="name">{t("app.windows.name")}</div>
-                    <div class="sub">{t("app.windows.sub")}</div>
-                  </div>
-                </div>
-              {/if}
-              <!-- The trust boundary of the window layer is a setup-time caveat,
-                   so it stays out of the day-to-day rows. -->
-              <details class="advanced" use:fold>
-                <summary class="prefrow adv-toggle">
-                  <span class="name">{t("common.notes")}</span>
-                  <svg class="chev" viewBox="0 0 16 16" aria-hidden="true">
-                    <path d="m4 6 4 4 4-4" />
-                  </svg>
-                </summary>
-                <div class="prefrow">
-                  <div class="who">
-                    <div class="sub">{t("app.windows.note")}</div>
-                  </div>
-                </div>
-              </details>
-            </div>
-          </section>
-        {/if}
       {:else if appsReady}
         <div class="empty">{t("app.none")}</div>
       {/if}

@@ -382,7 +382,7 @@ test("the diagnostics card is folded and the search opens the fold it matches", 
     section.textContent.includes("Diagnostics"),
   );
   const fold = card.querySelector("details");
-  expect(fold).not.toBeNull();
+  expect(fold.querySelector("summary").textContent.trim()).toBe("Diagnostics");
   expect(fold.open).toBe(false);
 
   const search = document.querySelector(".top-q");
@@ -419,7 +419,9 @@ test("a marking failure shows without opening the diagnostics fold", async () =>
   const card = [...document.querySelectorAll(".set")].find((section) =>
     section.textContent.includes("Diagnostics"),
   );
-  expect(card.querySelector("details").open).toBe(false);
+  const fold = card.querySelector("details");
+  expect(fold.open).toBe(false);
+  expect(fold.querySelector("summary").textContent).toContain("Some paths could not be marked");
 });
 
 test("choosing a language saves it and retitles the window", async () => {
@@ -529,9 +531,13 @@ test("an app with no launch entry cannot be protected", async () => {
 test("the notification switch turns the option on for the selected app", async () => {
   await render();
   const toggle = () =>
-    document.querySelector('button[role="switch"][aria-label="Hide notifications"]');
+    document.querySelector('button[role="switch"][aria-label="Hide notifications with windows"]');
+  const helpButton = () =>
+    document.querySelector('button[aria-controls="help-notifications"]');
+  const help = () => document.getElementById("help-notifications");
   await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("false"));
   expect(document.body.textContent).not.toContain("during Do Not Disturb");
+  expect(helpButton()).toBeNull();
   toggle().click();
   await vi.waitFor(() =>
     expect(calls).toContainEqual([
@@ -541,7 +547,11 @@ test("the notification switch turns the option on for the selected app", async (
   );
   // The page reads the option back from the daemon after the change.
   await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("true"));
+  await vi.waitFor(() => expect(helpButton()).not.toBeNull());
+  expect(help().hidden).toBe(true);
   expect(document.body.textContent).toContain("during Do Not Disturb");
+  helpButton().click();
+  await vi.waitFor(() => expect(help().hidden).toBe(false));
 });
 
 test("an older daemon without the option shows no notification switch", async () => {
@@ -551,6 +561,118 @@ test("an older daemon without the option shows no notification switch", async ()
     expect(document.body.textContent).toContain("Hide when focus is lost"),
   );
   expect(document.body.textContent).not.toContain("Hide notifications");
+});
+
+test("app help symbols appear only for enabled features", async () => {
+  await render();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Hide when focus is lost"),
+  );
+  expect(document.querySelector('button[aria-controls="help-relock"]')).toBeNull();
+  expect(document.querySelector('button[aria-controls="help-notifications"]')).toBeNull();
+});
+
+test("the app fold shows each path once and keeps incomplete coverage visible", async () => {
+  state.listReads.push([
+    ["org.kde.kate", true, ["/usr/bin/kate", "/missing/kate"], ["/usr/bin/kate"]],
+  ]);
+  state.configReads.push([300, false, true, 60]);
+  await render();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Advanced settings and coverage"));
+  const fold = document.querySelector("details.advanced");
+  expect(fold.open).toBe(false);
+  expect(document.querySelector(".app-head").textContent).toContain("launch gating is incomplete");
+  const relock = [...document.querySelectorAll(".prefrow")]
+    .find((row) => row.textContent.includes("Hide when focus is lost"));
+  const relockHelp = relock.querySelector('button[aria-controls="help-relock"]');
+  const relockPopup = document.getElementById("help-relock");
+  expect(relockHelp).not.toBeNull();
+  expect(relockPopup.hidden).toBe(true);
+  expect(relockPopup.textContent).toContain("Restore without a password");
+  relockHelp.click();
+  await vi.waitFor(() => expect(relockPopup.hidden).toBe(false));
+  expect(document.body.textContent.match(/\/usr\/bin\/kate/g)).toHaveLength(1);
+  fold.querySelector("summary").click();
+  expect(fold.open).toBe(true);
+  expect(fold.querySelector(".sub.bad").textContent).toContain("Inactive");
+  expect(fold.querySelector('input[placeholder^="/usr/bin/"]')).not.toBeNull();
+});
+
+test("settings search opens the timeout rules when their contents match", async () => {
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Default grace period"),
+  );
+  const help = document.getElementById("help-timeout");
+  expect(help.hidden).toBe(true);
+  const search = document.querySelector(".top-q");
+  search.value = "pam_faillock";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(help.hidden).toBe(false));
+  search.value = "";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  await vi.waitFor(() => expect(help.hidden).toBe(true));
+});
+
+test("timeout rules open on hover or click and dismiss outside or with Escape", async () => {
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() => expect(document.getElementById("help-timeout")).not.toBeNull());
+  const help = document.getElementById("help-timeout");
+  const trigger = document.querySelector('[aria-controls="help-timeout"]');
+  const wrapper = trigger.parentElement;
+  const hover = () =>
+    wrapper.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
+  const leave = () => wrapper.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+  const outside = document.getElementById("timeout-label");
+
+  hover();
+  await vi.waitFor(() => expect(help.hidden).toBe(false));
+  leave();
+  await vi.waitFor(() => expect(help.hidden).toBe(true));
+
+  hover();
+  trigger.click();
+  leave();
+  await vi.waitFor(() => expect(trigger.getAttribute("aria-expanded")).toBe("true"));
+  expect(document.querySelectorAll(".hint-pop:not([hidden])")).toHaveLength(1);
+  outside.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  await vi.waitFor(() => expect(help.hidden).toBe(true));
+
+  trigger.click();
+  await vi.waitFor(() => expect(help.hidden).toBe(false));
+  trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await vi.waitFor(() => expect(help.hidden).toBe(true));
+});
+
+test("app help symbols show one popup and close on an outside click", async () => {
+  state.hideNotifications = true;
+  state.configReads.push([300, false, true, 60]);
+  await render();
+  const relock = await vi.waitFor(() => {
+    const node = document.querySelector('button[aria-controls="help-relock"]');
+    expect(node).not.toBeNull();
+    return node;
+  });
+  const notifications = document.querySelector('button[aria-controls="help-notifications"]');
+  const relockPopup = document.getElementById("help-relock");
+  const notificationPopup = document.getElementById("help-notifications");
+  expect(relockPopup.hidden).toBe(true);
+  expect(notificationPopup.hidden).toBe(true);
+  relock.click();
+  await vi.waitFor(() => expect(relockPopup.hidden).toBe(false));
+  expect(notificationPopup.hidden).toBe(true);
+  notifications.click();
+  await vi.waitFor(() => expect(notificationPopup.hidden).toBe(false));
+  expect(relockPopup.hidden).toBe(true);
+  document.querySelector(".app-head").dispatchEvent(
+    new PointerEvent("pointerdown", { bubbles: true }),
+  );
+  await vi.waitFor(() => {
+    expect(relockPopup.hidden).toBe(true);
+    expect(notificationPopup.hidden).toBe(true);
+  });
 });
 
 test("arrow keys move through the app list's single tab stop", async () => {
