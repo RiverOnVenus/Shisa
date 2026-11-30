@@ -110,7 +110,13 @@ impl Plasma {
                 let output = command
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .output()?;
+                    .output()
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("could not run {KWRITECONFIG}: {error}"),
+                        )
+                    })?;
                 if !output.status.success() {
                     return Err(io::Error::other(format!(
                         "{KWRITECONFIG} refused to change {app}/{key} ({})",
@@ -137,22 +143,21 @@ impl Plasma {
     pub fn replace(&self, image: &Image, _lock: &ConfigLock) -> io::Result<()> {
         check_size(&image.bytes)?;
         let path = self.dir.join(CONFIG_FILE);
-        if let Some(mode) = image.mode {
-            let mut temporary = tempfile::NamedTempFile::new_in(&self.dir)?;
-            temporary.write_all(&image.bytes)?;
-            temporary
-                .as_file()
-                .set_permissions(Permissions::from_mode(mode))?;
-            if temporary.as_file().metadata()?.permissions().mode() & 0o7777 != mode {
-                return Err(invalid(
-                    "could not preserve the permissions of plasmanotifyrc",
-                ));
-            }
-            temporary.as_file().sync_all()?;
-            temporary.persist(&path).map_err(|error| error.error)?;
-        } else {
-            remove_if_present(&path)?;
+        let mode = image
+            .mode
+            .ok_or_else(|| invalid("missing permissions for the staged plasmanotifyrc"))?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.dir)?;
+        temporary.write_all(&image.bytes)?;
+        temporary
+            .as_file()
+            .set_permissions(Permissions::from_mode(mode))?;
+        if temporary.as_file().metadata()?.permissions().mode() & 0o7777 != mode {
+            return Err(invalid(
+                "could not preserve the permissions of plasmanotifyrc",
+            ));
         }
+        temporary.as_file().sync_all()?;
+        temporary.persist(&path).map_err(|error| error.error)?;
         self.sync()
     }
 
@@ -172,23 +177,14 @@ fn patch_entries(original: &Image, edits: &Edits) -> io::Result<Image> {
     let mut pending = edits.clone();
     let mut result = String::new();
     let mut app = None;
-    let mut section = (0, 0);
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            finish_section(
-                &mut result,
-                &mut pending,
-                app,
-                &original_groups,
-                edits,
-                section,
-            );
+            finish_section(&mut result, &mut pending, app, &original_groups);
             app = trimmed
                 .strip_prefix("[Applications][")
                 .and_then(|header| header.strip_suffix(']'))
                 .filter(|app| plain_group_name(app));
-            section = (result.len(), result.len() + line.len());
         }
         if !trimmed.starts_with('#')
             && let Some(app) = app
@@ -214,14 +210,7 @@ fn patch_entries(original: &Image, edits: &Edits) -> io::Result<Image> {
             result.push_str(line);
         }
     }
-    finish_section(
-        &mut result,
-        &mut pending,
-        app,
-        &original_groups,
-        edits,
-        section,
-    );
+    finish_section(&mut result, &mut pending, app, &original_groups);
     for (app, keys) in pending {
         if keys.is_empty() {
             continue;
@@ -249,14 +238,7 @@ fn patch_entries(original: &Image, edits: &Edits) -> io::Result<Image> {
     })
 }
 
-fn finish_section(
-    result: &mut String,
-    pending: &mut Edits,
-    app: Option<&str>,
-    groups: &Groups,
-    edits: &Edits,
-    (header, contents): (usize, usize),
-) {
+fn finish_section(result: &mut String, pending: &mut Edits, app: Option<&str>, groups: &Groups) {
     let Some(keys) = app.and_then(|app| pending.get_mut(app)) else {
         return;
     };
@@ -273,13 +255,6 @@ fn finish_section(
         }
         false
     });
-    if result[contents..].trim().is_empty()
-        && app
-            .and_then(|app| edits.get(app))
-            .is_some_and(|keys| keys.values().all(Option::is_none))
-    {
-        result.truncate(header);
-    }
 }
 
 fn parse_groups(text: &str) -> Groups {

@@ -73,7 +73,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         state.hideNotifications = args.on;
         return null;
       case "notification_status":
-        return state.notificationStatus ?? { snapshotAvailable: false, apps: [], restorePhase: "none" };
+        return state.notificationStatus ?? { undoPending: state.hideNotifications, restorePhase: "none" };
       case "undo_file_changes":
         if (state.notificationRestoreError) throw state.notificationRestoreError;
         state.hideNotifications = false;
@@ -405,32 +405,34 @@ test("the diagnostics card is folded and the search opens the fold it matches", 
   await vi.waitFor(() => expect(fold.open).toBe(false));
 });
 
-test("undo has one complete-restore confirmation and no partial mode", async () => {
+test("undo confirms once and can be retried after a failure", async () => {
   state.hideNotifications = true;
-  state.notificationStatus = { snapshotAvailable: true, apps: ["chat"], restorePhase: "none" };
+  state.notificationStatus = { undoPending: true, restorePhase: "none" };
   await render();
   state.agentOnline = false;
   document.querySelector(".side-foot button.row").click();
   const button = (text) => [...document.querySelectorAll("button")].find(
     (element) => element.textContent.trim() === text,
   );
-  await vi.waitFor(() => expect(button("Restore pre-Shisa state")?.disabled).toBe(false));
-  button("Restore pre-Shisa state").click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Restore the pre-Shisa state?"));
+  const undoChanges = "Undo notification changes";
+  await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
+  button(undoChanges).click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain(`${undoChanges}?`));
+  expect(document.body.textContent).toContain("Other settings and new app preferences are kept.");
   expect(calls.some(([command]) => command === "undo_file_changes")).toBe(false);
   button("Cancel").click();
-  await vi.waitFor(() => expect(button("Restore")).toBeUndefined());
-  button("Restore pre-Shisa state").click();
-  await vi.waitFor(() => expect(button("Restore")?.disabled).toBe(false));
+  await vi.waitFor(() => expect(button("Undo")).toBeUndefined());
+  button(undoChanges).click();
+  await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
   state.notificationRestoreError = "notification settings changed";
-  button("Restore").click();
+  button("Undo").click();
   await vi.waitFor(() => expect(document.body.textContent).toContain("Try again later."));
-  expect(button("Restore")).toBeUndefined();
+  expect(button("Undo")).toBeUndefined();
   state.notificationRestoreError = null;
-  button("Restore pre-Shisa state").click();
-  await vi.waitFor(() => expect(button("Restore")?.disabled).toBe(false));
-  button("Restore").click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Restored to the state before Shisa."));
+  button(undoChanges).click();
+  await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
+  button("Undo").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Notification hiding is off. Outstanding changes have been handled."));
   expect(state.hideNotifications).toBe(false);
   expect(calls.filter(([command]) => command === "undo_file_changes")).toEqual([
     ["undo_file_changes", undefined],
@@ -438,19 +440,35 @@ test("undo has one complete-restore confirmation and no partial mode", async () 
   ]);
 });
 
-test("the undo action is disabled when there is no original backup", async () => {
-  state.notificationStatus = { snapshotAvailable: false, apps: [], restorePhase: "none" };
+test("the undo action is disabled when hiding is off and there are no changes", async () => {
+  state.notificationStatus = { undoPending: false, restorePhase: "none" };
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("当前没有需要恢复的文件改动"));
+  await vi.waitFor(() => expect(document.body.textContent).toContain("没有待撤销的设置"));
   const button = [...document.querySelectorAll("button")].find(
-    (element) => element.textContent.trim() === "恢复到使用 Shisa 前",
+    (element) => element.textContent.trim() === "撤销 Shisa 写入的通知设置",
   );
   expect(button.disabled).toBe(true);
 });
 
+test("undo can turn off notification hiding before it has written any fields", async () => {
+  state.hideNotifications = true;
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  const button = (text) => [...document.querySelectorAll("button")].find(
+    (element) => element.textContent.trim() === text,
+  );
+  const undoChanges = "Undo notification changes";
+  await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
+  button(undoChanges).click();
+  await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
+  button("Undo").click();
+  await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(true));
+  expect(state.hideNotifications).toBe(false);
+});
+
 test("file undo help names notification hiding and the changed file", async () => {
-  state.notificationStatus = { snapshotAvailable: true, apps: ["chat"], restorePhase: "none" };
+  state.notificationStatus = { undoPending: true, restorePhase: "none" };
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
   let trigger = null;

@@ -1,9 +1,11 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+use super::state::PendingRestore;
 use super::*;
 
 const BEFORE: &str = "# keep original formatting\r\n[Applications][chat]\r\n ShowPopups = yes\r\nShowBadges=false\r\nSeen=true\r\n";
+const LATER_APP: &str = "\n# New application\n[Applications][zzz]\nSeen=true\n";
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -56,7 +58,7 @@ fn field_restore_respects_edits_and_keeps_the_first_snapshot_across_cycles() {
     let before = fixture.current();
     assert!(fixture.sync(&["chat"]).unwrap());
     let journal = fixture.journal();
-    assert_eq!(journal.snapshot.as_ref(), Some(&before));
+    assert_eq!(journal.read_snapshot().unwrap(), Some(before.clone()));
     let originals = &journal.state.apps["chat"];
     assert_eq!(originals["ShowPopups"].value(), Some("yes"));
     assert_eq!(originals["ShowInHistory"].value(), None);
@@ -71,7 +73,10 @@ fn field_restore_respects_edits_and_keeps_the_first_snapshot_across_cycles() {
         0o640,
     );
     assert!(!fixture.sync(&["chat", "mail"]).unwrap());
-    assert_eq!(fixture.journal().snapshot.as_ref(), Some(&before));
+    assert_eq!(
+        fixture.journal().read_snapshot().unwrap(),
+        Some(before.clone())
+    );
     assert_eq!(
         fixture.current().groups().unwrap()["chat"]["ShowPopups"],
         "true"
@@ -90,47 +95,115 @@ fn field_restore_respects_edits_and_keeps_the_first_snapshot_across_cycles() {
             .any(|part| part == b"[Notifications]")
     );
     fixture.sync(&["mail"]).unwrap();
-    assert_eq!(fixture.journal().snapshot.as_ref(), Some(&before));
+    assert_eq!(fixture.journal().read_snapshot().unwrap(), Some(before));
 }
 
 #[test]
-fn reset_restores_the_first_file_or_absence_and_allows_a_fresh_backup() {
+fn undo_preserves_a_new_application_and_later_field_edits() {
     if !plasma::editor_available() {
         return;
     }
-    for original_exists in [true, false] {
-        let fixture = Fixture::new();
-        if original_exists {
-            fixture.write(BEFORE, 0o640);
-        }
-        let original = fixture.current();
-        fixture.sync(&["chat"]).unwrap();
-        fixture.sync(&[]).unwrap();
-        fixture.sync(&["mail"]).unwrap();
-        fixture.write(
-            "[Notifications]\nCriticalPopupsInDoNotDisturbMode=true\n",
-            0o600,
-        );
-        fixture.recovery.reset(|| Ok(())).unwrap();
-        assert_eq!(fixture.current(), original);
-        assert!(fixture.journal().snapshot.is_none());
-        assert!(fixture.journal().state.apps.is_empty());
-        assert!(fs::read_dir(&fixture.recovery.dir).unwrap().all(|entry| {
-            !entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("snapshot")
-        }));
+    let fixture = Fixture::new();
+    fixture.write(&BEFORE.replace(" = yes", " = true"), 0o640);
+    fixture.sync(&["chat", "mail"]).unwrap();
 
-        fixture.write(
-            "[Notifications]\nCriticalPopupsInDoNotDisturbMode=false\n",
-            0o600,
-        );
-        let new_original = fixture.current();
-        fixture.sync(&["mail"]).unwrap();
-        assert_eq!(fixture.journal().snapshot, Some(new_original));
+    let hidden = String::from_utf8(fixture.current().bytes).unwrap();
+    let edited = hidden
+        .split("[Applications][mail]")
+        .next()
+        .unwrap()
+        .replace("ShowPopups = false", "ShowPopups = true");
+    fixture.write(&format!("{edited}{LATER_APP}"), 0o600);
+    assert!(!fixture.sync(&["chat", "mail"]).unwrap());
+    let groups = fixture.current().groups().unwrap();
+    assert_eq!(groups["chat"]["ShowPopups"], "true");
+    assert!(!groups.contains_key("mail"));
+
+    fixture.recovery.reset(|| Ok(())).unwrap();
+    let result = fixture.current();
+    assert_eq!(result.mode, Some(0o600));
+    assert_eq!(
+        result.bytes,
+        format!("{}{LATER_APP}", BEFORE.replace(" = yes", " = true")).as_bytes()
+    );
+}
+
+#[test]
+fn undo_keeps_a_file_created_during_hiding_when_it_was_originally_absent() {
+    if !plasma::editor_available() {
+        return;
     }
+    for later in ["", LATER_APP] {
+        let fixture = Fixture::new();
+        fixture.sync(&["chat"]).unwrap();
+        assert!(
+            fixture
+                .recovery
+                .status()
+                .unwrap()
+                .snapshot_originally_absent
+        );
+        let hidden = String::from_utf8(fixture.current().bytes).unwrap();
+        fixture.write(&format!("{hidden}{later}"), 0o600);
+        fixture.recovery.reset(|| Ok(())).unwrap();
+        assert_eq!(
+            fs::read_to_string(&fixture.config).unwrap(),
+            format!("[Applications][chat]\n{later}")
+        );
+    }
+}
+
+#[test]
+fn undo_retires_the_backup_after_a_refresh_recovered_the_fields() {
+    if !plasma::editor_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.write(BEFORE, 0o640);
+    fixture.sync(&["chat"]).unwrap();
+    fixture.sync(&[]).unwrap();
+    fixture.write(&format!("{BEFORE}{LATER_APP}"), 0o600);
+    let after_refresh = fixture.current();
+    let inode = fs::metadata(&fixture.config).unwrap().ino();
+    assert!(fixture.journal().state.apps.is_empty());
+    assert!(fixture.recovery.status().unwrap().undo_pending);
+
+    fixture.recovery.reset(|| Ok(())).unwrap();
+    assert_eq!(fixture.current(), after_refresh);
+    assert_eq!(fs::metadata(&fixture.config).unwrap().ino(), inode);
+    assert!(!fixture.recovery.status().unwrap().undo_pending);
+    assert!(fs::read_dir(&fixture.recovery.dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("snapshot")
+    }));
+
+    fixture.sync(&["mail"]).unwrap();
+    assert_eq!(
+        fixture.journal().read_snapshot().unwrap(),
+        Some(after_refresh)
+    );
+}
+
+#[test]
+fn undo_retires_entries_without_rewriting_an_already_restored_file() {
+    if !plasma::editor_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.write(BEFORE, 0o640);
+    fixture.sync(&["chat"]).unwrap();
+    fixture.write(&format!("{BEFORE}{LATER_APP}"), 0o640);
+    let restored = fixture.current();
+    let inode = fs::metadata(&fixture.config).unwrap().ino();
+    assert!(!fixture.journal().state.apps.is_empty());
+
+    fixture.recovery.reset(|| Ok(())).unwrap();
+    assert_eq!(fixture.current(), restored);
+    assert_eq!(fs::metadata(&fixture.config).unwrap().ino(), inode);
+    assert!(fixture.journal().state.apps.is_empty());
 }
 
 #[test]
@@ -150,7 +223,7 @@ fn reset_requires_notification_hiding_to_be_off_and_keeps_the_file_when_refused(
             .is_err()
     );
     assert_eq!(fixture.current(), hidden);
-    assert_eq!(fixture.journal().snapshot.as_ref(), Some(&original));
+    assert_eq!(fixture.journal().read_snapshot().unwrap(), Some(original));
 }
 
 #[test]
@@ -174,7 +247,41 @@ fn refresh_retires_an_interrupted_reset_whose_file_was_already_restored() {
     assert_eq!(fixture.current(), original);
     let journal = fixture.journal();
     assert!(journal.state.pending_restore.is_none());
-    assert!(journal.snapshot.is_none());
+    assert!(journal.read_snapshot().unwrap().is_none());
+}
+
+#[test]
+fn undo_replaces_legacy_full_restore_intent_with_field_recovery() {
+    if !plasma::editor_available() {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.write(BEFORE, 0o640);
+    let original = fixture.current();
+    fixture.sync(&["chat"]).unwrap();
+    let hidden = String::from_utf8(fixture.current().bytes).unwrap();
+    fixture.write(&format!("{hidden}{LATER_APP}"), 0o640);
+    let before = fixture.current();
+    let mut journal = fixture.journal();
+    journal.state.pending_restore = Some(PendingRestore {
+        before: before.fingerprint(),
+        changes: plasma::changed_groups(&before, &original),
+    });
+    journal.save().unwrap();
+    drop(journal);
+
+    fixture.write(&format!("{hidden}{LATER_APP}# later edit\n"), 0o640);
+    assert_eq!(fixture.recovery.status().unwrap().restore_phase, "conflict");
+    assert!(fixture.recovery.reset(|| Ok(())).is_err());
+    assert!(fixture.current().bytes.ends_with(b"# later edit\n"));
+    fixture.write(&format!("{hidden}{LATER_APP}"), 0o640);
+    assert_eq!(fixture.recovery.status().unwrap().restore_phase, "ready");
+    fixture.recovery.reset(|| Ok(())).unwrap();
+    assert_eq!(
+        fixture.current().bytes,
+        format!("{BEFORE}{LATER_APP}").as_bytes()
+    );
+    assert!(fixture.journal().state.pending_restore.is_none());
 }
 
 #[test]
@@ -182,7 +289,7 @@ fn corrupt_private_records_stop_file_changes() {
     if !plasma::editor_available() {
         return;
     }
-    for file in ["manifest.toml", "state-0.toml", "snapshot-0"] {
+    for file in ["manifest.toml", "state-0.toml"] {
         let fixture = Fixture::new();
         fixture.write(BEFORE, 0o640);
         fixture.sync(&["chat"]).unwrap();
@@ -199,6 +306,29 @@ fn corrupt_private_records_stop_file_changes() {
         assert!(fixture.sync(&["mail"]).is_err(), "{file}");
         assert!(fixture.recovery.reset(|| Ok(())).is_err(), "{file}");
         assert_eq!(fixture.current(), hidden, "{file}");
+    }
+}
+
+#[test]
+fn undo_can_use_an_intact_journal_without_the_snapshot() {
+    if !plasma::editor_available() {
+        return;
+    }
+    for missing in [true, false] {
+        let fixture = Fixture::new();
+        fixture.write(BEFORE, 0o640);
+        fixture.sync(&["chat"]).unwrap();
+        let snapshot = fixture.recovery.dir.join("snapshot-0");
+        if missing {
+            fs::remove_file(&snapshot).unwrap();
+        } else {
+            fs::write(&snapshot, b"corrupt!").unwrap();
+        }
+        let status = fixture.recovery.status().unwrap();
+        assert!(!status.snapshot_available);
+        assert!(status.undo_pending);
+        fixture.recovery.reset(|| Ok(())).unwrap();
+        assert_eq!(fixture.current().bytes, BEFORE.as_bytes());
     }
 }
 
@@ -225,7 +355,7 @@ fn non_regular_or_linked_plasma_config_is_rejected() {
     std::os::unix::fs::symlink(&previous, &fixture.config).unwrap();
     assert!(fixture.sync(&["chat"]).is_err());
     assert_eq!(fs::read(&previous).unwrap(), BEFORE.as_bytes());
-    assert!(fixture.journal().snapshot.is_none());
+    assert!(fixture.journal().read_snapshot().unwrap().is_none());
 }
 
 #[test]
@@ -250,6 +380,10 @@ fn an_interrupted_concealment_is_finished_on_the_next_pass() {
             ("ShowInHistory".to_owned(), Original::Absent),
         ]),
     );
+    journal.state.pending_hide = Some(PendingHide {
+        before: fixture.current().fingerprint(),
+        apps: ["chat".into()].into(),
+    });
     journal.new_cycle(&fixture.current()).unwrap();
     drop(journal);
 
@@ -266,23 +400,19 @@ fn a_user_edit_after_an_interrupted_concealment_is_left_alone() {
         return;
     }
     let fixture = Fixture::new();
-    fixture.write(BEFORE, 0o640);
+    fixture.write(&BEFORE.replace(" = yes", " = true"), 0o640);
+    let original = fixture.current();
+    fixture.sync(&["chat"]).unwrap();
+    let hidden = String::from_utf8(fixture.current().bytes).unwrap();
     let mut journal = fixture.journal();
-    journal.state.apps.insert(
-        "chat".to_owned(),
-        BTreeMap::from([(
-            "ShowPopups".to_owned(),
-            Original::Value {
-                value: "yes".to_owned(),
-            },
-        )]),
-    );
-    journal.new_cycle(&fixture.current()).unwrap();
+    journal.state.pending_hide = Some(PendingHide {
+        before: original.fingerprint(),
+        apps: ["chat".into()].into(),
+    });
+    journal.save().unwrap();
     drop(journal);
     fixture.write(
-        &String::from_utf8(fixture.current().bytes)
-            .unwrap()
-            .replace("ShowPopups = yes", "ShowPopups = true"),
+        &hidden.replace("ShowPopups = false", "ShowPopups = true"),
         0o640,
     );
 

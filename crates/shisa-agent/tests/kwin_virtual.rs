@@ -11,7 +11,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -625,22 +625,12 @@ impl Harness {
         {
             return Err("the first backup is missing".into());
         }
-        let originally_absent = status["snapshot_originally_absent"]
-            .as_bool()
-            .ok_or("missing snapshot absence")?;
-        let manifest: toml::Table =
-            fs::read_to_string(self.root.join("state/shisa/notifications/manifest.toml"))
-                .map_err(|e| e.to_string())?
-                .parse::<toml::Table>()
-                .map_err(|e| e.to_string())?;
-        let slot = manifest["slot"].as_integer().ok_or("missing backup slot")?;
-        let snapshot = fs::read(
-            self.root
-                .join(format!("state/shisa/notifications/snapshot-{slot}")),
-        )
-        .map_err(|e| e.to_string())?;
-        fs::write(&path, b"[DoNotDisturb]\nWhenScreensMirrored=false\n")
-            .map_err(|e| e.to_string())?;
+        // Simulate the field commit landing before the agent could notify
+        // Plasma or remove the journal entries.
+        let restored = b"[Applications][test.parent]\n[Applications][zzz]\nSeen=true\n\
+                            [DoNotDisturb]\nWhenScreensMirrored=false\n";
+        fs::write(&path, restored).map_err(|e| e.to_string())?;
+        let inode = fs::metadata(&path).map_err(|e| e.to_string())?.ino();
 
         let rule = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
@@ -675,20 +665,30 @@ impl Harness {
             .join()
             .map_err(|_| "the KConfig change listener panicked")?;
         let changes = changes?;
-        if changes.get("DoNotDisturb") != Some(&vec![b"WhenScreensMirrored".to_vec()]) {
+        let expected = BTreeMap::from([(
+            "Applications\x1dtest.parent".to_owned(),
+            vec![
+                b"ShowBadges".to_vec(),
+                b"ShowInHistory".to_vec(),
+                b"ShowPopups".to_vec(),
+            ],
+        )]);
+        if changes != expected {
             return Err(format!(
                 "the KConfig change signal had the wrong payload: {changes:?}"
             ));
         }
-        if (originally_absent && path.exists())
-            || (!originally_absent && fs::read(&path).map_err(|e| e.to_string())? != snapshot)
+        if fs::read(&path).map_err(|e| e.to_string())? != restored
+            || fs::metadata(&path).map_err(|e| e.to_string())?.ino() != inode
         {
-            return Err("the full restore did not recover the snapshot's bytes".into());
+            return Err("the retry rewrote the already restored file".into());
         }
 
         let status = notification_command(&["status", "--format=toml"])?;
-        if status["snapshot_available"].as_bool() != Some(false) {
-            return Err("the reset kept the old original file".into());
+        if status["snapshot_available"].as_bool() != Some(false)
+            || status["undo_pending"].as_bool() != Some(false)
+        {
+            return Err("the undo kept the completed cycle active".into());
         }
 
         self.wait_notifications(false)?;

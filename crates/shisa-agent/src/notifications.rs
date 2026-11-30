@@ -16,7 +16,7 @@ use shisa_core::dbus::{ManagerProxyBlocking, method_missing};
 use tracing::{debug, warn};
 
 use plasma::{ConfigLock, Edits, Groups, Image, Plasma};
-use state::{Apps, Journal, Original, PendingRestore};
+use state::{Apps, Journal, Original, PendingHide};
 
 const KEYS: [&str; 3] = ["ShowPopups", "ShowInHistory", "ShowBadges"];
 const HIDDEN: &str = "false";
@@ -115,6 +115,7 @@ impl Recovery {
     fn sync(&self, mut journal: Journal, hidden: &HashSet<String>) -> io::Result<bool> {
         let idle = hidden.is_empty()
             && journal.state.apps.is_empty()
+            && journal.state.pending_hide.is_none()
             && journal.state.pending_restore.is_none();
         if idle {
             return Ok(true);
@@ -125,6 +126,7 @@ impl Recovery {
             self.finish_interrupted(&mut journal, &current)?;
         }
         let mut groups = current.groups()?;
+        self.finish_pending_hide(&mut journal, &current)?;
 
         if let Some(revealed) = self.reveal(&mut journal, &lock, &current, &groups, |app| {
             !hidden.contains(app)
@@ -133,7 +135,8 @@ impl Recovery {
             groups = current.groups()?;
         }
 
-        let needs_original = journal.snapshot.is_none() && journal.state.apps.is_empty();
+        let needs_original =
+            journal.snapshot_fingerprint().is_none() && journal.state.apps.is_empty();
         let mut edits = Edits::new();
         for app in hidden {
             if !plain_group_name(app) {
@@ -144,28 +147,7 @@ impl Recovery {
                 continue;
             }
             let group = groups.get(app);
-            if let Some(originals) = journal.state.apps.get(app) {
-                // The journal holds originals, but that only means a pass
-                // recorded them. If the file still shows a recorded original,
-                // the journal write landed without the replacing commit: the
-                // agent exited between the two or the replace failed. Finish
-                // that concealment instead of treating the app as hidden for
-                // the rest of the interval. Any other value is a user edit and
-                // is left alone.
-                for (key, original) in originals {
-                    let value = group
-                        .and_then(|group| group.get(key.as_str()))
-                        .map(String::as_str);
-                    if value == Some(HIDDEN) || group.is_some_and(|group| has_variant(group, key)) {
-                        continue;
-                    }
-                    if value == original.value() {
-                        edits
-                            .entry(app.clone())
-                            .or_default()
-                            .insert(key.clone(), Some(HIDDEN.into()));
-                    }
-                }
+            if journal.state.apps.contains_key(app) {
                 continue;
             }
             let mut originals = BTreeMap::new();
@@ -195,12 +177,19 @@ impl Recovery {
 
         if !edits.is_empty() {
             let next = self.plasma.stage(&current, &edits, &self.dir)?;
+            journal.state.pending_hide = Some(PendingHide {
+                before: current.fingerprint(),
+                apps: edits.keys().cloned().collect(),
+            });
             if needs_original {
                 journal.new_cycle(&current)?;
             } else {
                 journal.save()?;
             }
             self.commit(&lock, &current, &next)?;
+            plasma::notify(&plasma::changed_groups(&current, &next));
+            journal.state.pending_hide = None;
+            journal.save()?;
             groups = next.groups()?;
         }
         Ok(plasma::editor_available()
@@ -212,6 +201,23 @@ impl Recovery {
                     })
                 })
             }))
+    }
+
+    fn finish_pending_hide(&self, journal: &mut Journal, current: &Image) -> io::Result<()> {
+        let Some(pending) = journal.state.pending_hide.take() else {
+            return Ok(());
+        };
+        // Restart concealment only from its exact pre-write image. A field
+        // matching its original alone could be a later user edit.
+        if current.fingerprint() == pending.before {
+            for app in pending.apps {
+                journal.state.apps.remove(&app);
+            }
+        } else {
+            self.plasma.sync()?;
+            notify_saved_keys(&journal.state.apps, &pending.apps);
+        }
+        journal.save()
     }
 
     fn reveal(
@@ -234,6 +240,9 @@ impl Recovery {
             self.commit(lock, current, &next)?;
             Some(next)
         };
+        // A retry after the replacement may have no edits left. The journal
+        // still identifies the keys Plasma needs to reload in that case.
+        notify_saved_keys(&journal.state.apps, &apps);
         for app in apps {
             journal.state.apps.remove(&app);
         }
@@ -243,9 +252,7 @@ impl Recovery {
 
     fn commit(&self, lock: &ConfigLock, current: &Image, next: &Image) -> io::Result<()> {
         self.check_current(current)?;
-        self.plasma.replace(next, lock)?;
-        plasma::notify(&plasma::changed_groups(current, next));
-        Ok(())
+        self.plasma.replace(next, lock)
     }
 
     fn check_current(&self, expected: &Image) -> io::Result<()> {
@@ -279,11 +286,10 @@ impl Recovery {
         let journal = Journal::open(&self.dir)?;
         let current = self.plasma.read()?;
         Ok(Status {
-            snapshot_available: journal.snapshot.is_some(),
-            snapshot_originally_absent: journal
-                .snapshot
-                .as_ref()
-                .is_some_and(|image| image.mode.is_none()),
+            snapshot_available: journal.read_snapshot().is_ok_and(|image| image.is_some()),
+            snapshot_originally_absent: journal.snapshot_originally_absent(),
+            undo_pending: journal.snapshot_fingerprint().is_some()
+                || !journal.state.apps.is_empty(),
             restore_phase: restore_phase(&journal, &current),
             apps: journal.state.apps.into_keys().collect(),
             config_error: current.groups().err().map(|error| error.to_string()),
@@ -295,46 +301,24 @@ impl Recovery {
         confirm_disabled()?;
         let lock = self.plasma.lock()?;
         let current = self.plasma.read()?;
-        let phase = restore_phase(&journal, &current);
-        if phase == "conflict" {
-            return Err(invalid(
-                "plasmanotifyrc changed after an interrupted reset; current settings were kept",
-            ));
-        }
-        if phase == "applied" {
-            return self.finish_full(&mut journal);
-        }
-        let Some(snapshot) = journal.snapshot.clone() else {
-            if journal.state.apps.is_empty() && journal.state.pending_restore.is_none() {
-                return journal.clear();
+        let groups = current.groups()?;
+        match restore_phase(&journal, &current) {
+            "conflict" => {
+                return Err(invalid(
+                    "plasmanotifyrc changed after an interrupted reset; current settings were kept",
+                ));
             }
-            return Err(invalid("No original notification file backup is available"));
-        };
-        self.apply_full(&mut journal, &lock, &current, &snapshot)
-    }
-
-    fn apply_full(
-        &self,
-        journal: &mut Journal,
-        lock: &ConfigLock,
-        current: &Image,
-        snapshot: &Image,
-    ) -> io::Result<()> {
-        if current == snapshot && journal.state.pending_restore.is_none() {
-            return journal.clear();
+            "applied" => return self.finish_full(&mut journal),
+            "ready" => {
+                // Retire old full-file intent before making any field edits.
+                journal.state.pending_restore = None;
+                journal.save()?;
+            }
+            _ => {}
         }
-        if journal.state.pending_restore.is_none() {
-            journal.state.pending_restore = Some(PendingRestore {
-                before: current.fingerprint(),
-                changes: plasma::changed_groups(current, snapshot),
-            });
-            journal.save()?;
-        }
-        self.check_current(current)?;
-        if current != snapshot {
-            self.plasma.replace(snapshot, lock)?;
-        }
-        self.finish_full(journal)
+        self.finish_pending_hide(&mut journal, &current)?;
+        self.reveal(&mut journal, &lock, &current, &groups, |_| true)?;
+        journal.clear()
     }
 }
 
@@ -357,13 +341,30 @@ fn restore_phase(journal: &Journal, current: &Image) -> &'static str {
     let Some(pending) = &journal.state.pending_restore else {
         return "none";
     };
-    if journal.snapshot.as_ref() == Some(current) {
+    let fingerprint = current.fingerprint();
+    if journal.snapshot_fingerprint() == Some(fingerprint.as_str()) {
         "applied"
-    } else if current.fingerprint() == pending.before {
+    } else if fingerprint == pending.before {
         "ready"
     } else {
         "conflict"
     }
+}
+
+fn notify_saved_keys<'a>(originals: &Apps, apps: impl IntoIterator<Item = &'a String>) {
+    plasma::notify(
+        &apps
+            .into_iter()
+            .filter_map(|app| {
+                originals.get(app).map(|keys| {
+                    (
+                        format!("Applications\x1d{app}"),
+                        keys.keys().cloned().collect(),
+                    )
+                })
+            })
+            .collect(),
+    );
 }
 
 fn field_plan(
@@ -426,6 +427,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 struct Status {
     snapshot_available: bool,
     snapshot_originally_absent: bool,
+    undo_pending: bool,
     restore_phase: &'static str,
     apps: Vec<String>,
     config_error: Option<String>,
@@ -465,7 +467,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
         }
         "reset" if options == ["--apply"] => {
             recovery.reset(notification_hiding_disabled)?;
-            println!("Shisa's notification file changes were reset.");
+            println!("Shisa's remaining notification settings changes were undone.");
             Ok(())
         }
         _ => Err(usage()),

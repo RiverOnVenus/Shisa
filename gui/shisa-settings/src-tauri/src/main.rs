@@ -30,9 +30,8 @@ type R<T> = Result<T, String>;
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 struct NotificationStatus {
-    snapshot_available: bool,
+    undo_pending: bool,
     restore_phase: String,
-    apps: Vec<String>,
     config_error: Option<String>,
 }
 
@@ -52,15 +51,25 @@ async fn notification_command(args: Vec<String>) -> R<String> {
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-async fn notification_status() -> R<NotificationStatus> {
+async fn read_notification_status() -> R<NotificationStatus> {
     let output = notification_command(vec!["status".into(), "--format=toml".into()]).await?;
     toml::from_str(&output).map_err(|error| error.message().into())
 }
 
 #[tauri::command]
+async fn notification_status(links: State<'_, Links>) -> R<NotificationStatus> {
+    let mut status = read_notification_status().await?;
+    if !status.undo_pending {
+        let conn = links.system().await?;
+        let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+        status.undo_pending = !manager.hide_notifications().await.map_err(err)?.is_empty();
+    }
+    Ok(status)
+}
+
+#[tauri::command]
 async fn undo_file_changes(bus: State<'_, Bus>) -> R<()> {
-    let status = notification_status().await?;
+    let status = read_notification_status().await?;
     if status.restore_phase == "conflict" {
         return Err("Notification settings changed after an interrupted restore".into());
     }
