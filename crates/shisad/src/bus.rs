@@ -16,7 +16,7 @@ use crate::policy::{Change, State};
 use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{AppRow, BUS_NAME, DiagRow, INTERFACE, LaunchRow, OBJECT_PATH};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -93,8 +93,7 @@ fn take_waiter(waiting: &Waiting, id: u64) -> Option<oneshot::Sender<Result<(), 
 /// apply a change before the decision expires (docs/subsystems/authentication.md).
 #[derive(Default)]
 pub struct SettingsClients {
-    registered: HashMap<u32, Vec<String>>,
-    locked: HashMap<u32, Vec<String>>,
+    clients: HashMap<u32, HashMap<String, bool>>,
 }
 
 /// Registration needs no authentication. The settings app is single-instance
@@ -103,36 +102,51 @@ pub struct SettingsClients {
 const MAX_SETTINGS_CLIENTS: usize = 8;
 
 impl SettingsClients {
-    fn register(&mut self, uid: u32, sender: String) {
-        insert_bounded(self.registered.entry(uid).or_default(), sender);
+    fn register(&mut self, uid: u32, sender: String) -> bool {
+        let clients = self.clients.entry(uid).or_default();
+        if clients.contains_key(&sender) {
+            return true;
+        }
+        if clients.len() >= MAX_SETTINGS_CLIENTS {
+            return false;
+        }
+        clients.insert(sender, false);
+        true
     }
 
-    /// Move the user's registered windows to the locked set and return them
-    /// as signal destinations.
-    fn invalidate(&mut self, uid: u32) -> Vec<String> {
-        let clients = self.registered.remove(&uid).unwrap_or_default();
-        let locked = self.locked.entry(uid).or_default();
-        for client in &clients {
-            insert_bounded(locked, client.clone());
+    fn senders(&self, uid: u32) -> Vec<String> {
+        self.clients
+            .get(&uid)
+            .map(|clients| clients.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn prune(&mut self, uid: u32, disconnected: &HashSet<String>) {
+        if let Some(clients) = self.clients.get_mut(&uid) {
+            clients.retain(|name, _| !disconnected.contains(name));
         }
-        clients
+    }
+
+    /// Locked registrations keep their slots until the connection closes.
+    fn invalidate(&mut self, uid: u32) -> Vec<String> {
+        self.clients
+            .get_mut(&uid)
+            .into_iter()
+            .flatten()
+            .map(|(name, locked)| {
+                *locked = true;
+                name.clone()
+            })
+            .collect()
     }
 
     fn is_locked(&self, uid: u32, sender: &str) -> bool {
-        self.locked
+        self.clients
             .get(&uid)
-            .is_some_and(|clients| clients.iter().any(|client| client == sender))
+            .and_then(|clients| clients.get(sender))
+            .copied()
+            .unwrap_or(false)
     }
-}
-
-fn insert_bounded(clients: &mut Vec<String>, sender: String) {
-    if clients.iter().any(|client| client == &sender) {
-        return;
-    }
-    if clients.len() >= MAX_SETTINGS_CLIENTS {
-        clients.remove(0);
-    }
-    clients.push(sender);
 }
 
 pub fn screen_locked(
@@ -832,8 +846,21 @@ impl ManagerIface {
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
             .to_string();
+        let known = self.settings.lock().unwrap().senders(uid);
+        let mut disconnected = HashSet::new();
+        for name in known {
+            if name_has_owner(conn, &name).await == Some(false) {
+                disconnected.insert(name);
+            }
+        }
         let _commit = self.commit.lock().unwrap();
-        self.settings.lock().unwrap().register(uid, sender);
+        let mut settings = self.settings.lock().unwrap();
+        settings.prune(uid, &disconnected);
+        if !settings.register(uid, sender) {
+            return Err(zbus::fdo::Error::Failed(
+                "too many registered settings windows".into(),
+            ));
+        }
         debug!(uid, "settings window registered");
         Ok(())
     }
@@ -1025,6 +1052,19 @@ async fn caller_uid(conn: &AsyncConnection, hdr: &Header<'_>) -> zbus::fdo::Resu
         .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
 }
 
+async fn name_has_owner(conn: &AsyncConnection, name: &str) -> Option<bool> {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(name,),
+    )
+    .await
+    .ok()
+    .and_then(|reply| reply.body().deserialize::<bool>().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1115,36 @@ mod tests {
     fn names_match_the_design() {
         assert_eq!(BUS_NAME, "io.github.RiverOnVenus.Shisa");
         assert_eq!(OBJECT_PATH, "/io/github/RiverOnVenus/Shisa/Manager");
+    }
+
+    #[test]
+    fn settings_registration_keeps_locked_clients_in_the_capacity_limit() {
+        let mut clients = SettingsClients::default();
+        for index in 0..MAX_SETTINGS_CLIENTS {
+            assert!(clients.register(1, format!(":1.{index}")));
+        }
+        assert!(!clients.register(1, ":1.extra".into()));
+
+        let locked = clients.invalidate(1);
+        assert_eq!(locked.len(), MAX_SETTINGS_CLIENTS);
+        for index in 0..MAX_SETTINGS_CLIENTS {
+            assert!(clients.is_locked(1, &format!(":1.{index}")));
+        }
+
+        assert!(clients.register(1, ":1.0".into()));
+        assert!(clients.is_locked(1, ":1.0"));
+        assert!(!clients.register(1, ":2.new".into()));
+        clients.prune(1, &HashSet::from([":1.0".into()]));
+        assert!(clients.register(1, ":2.new".into()));
+    }
+
+    #[test]
+    fn settings_pruning_preserves_new_registrations() {
+        let mut clients = SettingsClients::default();
+        assert!(clients.register(1, ":1.old".into()));
+        assert_eq!(clients.senders(1), vec![":1.old"]);
+        assert!(clients.register(1, ":1.current".into()));
+        clients.prune(1, &HashSet::from([":1.old".into()]));
+        assert_eq!(clients.senders(1), vec![":1.current"]);
     }
 }

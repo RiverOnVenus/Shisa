@@ -77,6 +77,16 @@ The log keeps the results that the matrix cannot show, grouped by the build that
 - The release includes `shisa-0.1.11-1-x86_64.pkg.tar.zst` (sha256 `8365b17d0a480af6b315b61e66e6f74acb846781ff25d0953431a2fc25c27c80`), `shisa-0.1.11-1.x86_64.rpm` (`4bb98458325af185ca0b40a3d198a7fcbad810be38e75a61204272679a24f5ea`), `shisa_0.1.11-1_amd64.deb` (`978524f344def61fa09f0bf230cebb806b4f4f0d00b4545c9c81b4ac3e5c9c58`), `SHA256SUMS` (`6eb0065999f147b49e2b8f8cf65d15d53fd82af94348edc297334f3ac6203b99`), and `shisa-0.1.11.tar.gz` (`0690c284de4bf6edc31a2552c27dc6129e1af1612b364c27a0540eaf949f5075`).
 - The source archive checksum was verified before publication. The Arch source checksum was committed in PR #58. The Fedora and Debian packages were built but not installed on live KDE systems; SELinux and AppArmor checks remain pending.
 
+### 2026-11-30 — Configuration reload and settings registration
+
+- A failed configuration read or parse now re-marks every path in the last good policy before publishing it. This covers a package upgrade that replaced an executable while the user's configuration was unreadable.
+- `cargo test --workspace --locked --offline` passed 263 top-level tests. The reload tests check that a replaced path receives a new mark during a configuration failure, that the stale mark leaves the policy, and that a failed refresh retains the existing mark for the same inode.
+- Workspace Clippy with warnings denied and formatting passed.
+- The privileged fanotify path was not rerun for this change. The unit test uses the marker abstraction; the package check remains required before release.
+
+- Registry tests cover the shared limit for live and locked connections and confirm that pruning a disconnected name preserves a concurrent registration. The private-bus integration tests passed, including the lock-signal test.
+- The Tauri settings shell passed 9 tests, along with Clippy and formatting. Its new test checks that settings commands fail before the lock watcher confirms registration. The installed Wayland path for this change remains unverified.
+
 ### 2026-11-29 — Repository audit
 
 - `cargo test --workspace --locked --offline` passed 259 top-level tests, including the virtual KWin session, the private bus test that withholds settings lock signals until after a new change is refused, and the owner tests that re-execute in a user namespace. The hard-link resolver, stale inode revalidation, and interrupted notification reset tests each failed against the previous implementation and passed after the fixes.

@@ -160,6 +160,81 @@ fn usable_path(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Mark the paths of one app and return the paths that are actually in
+/// effect with the inodes that carry their marks. Re-marking the same inode
+/// is idempotent for the real gate, so this can also recover a previous
+/// policy after a configuration read failure.
+fn mark_paths(
+    marker: &dyn Marker,
+    user: &str,
+    app: &str,
+    paths: &[PathBuf],
+    marks: &mut Marks,
+    previous: &[FileId],
+) -> (Vec<PathBuf>, Vec<FileId>) {
+    let mut ids = Vec::new();
+    let mut effective = Vec::new();
+    for p in paths {
+        // A hand-written config can name a shell, a directory or a file that
+        // is not there. Marking it would either fail or break the session, so
+        // skip it and say why.
+        if let Err(why) = usable_path(p) {
+            warn!("{user}: {app}: skipping {}: {why}", p.display());
+            continue;
+        }
+        let id = match marker.mark(p) {
+            Ok(id) => id,
+            Err(e) => {
+                warn!("{user}: {app}: cannot mark {}: {e}", p.display());
+                let Ok(metadata) = fs::metadata(p) else {
+                    continue;
+                };
+                let id = FileId {
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                };
+                if !previous.contains(&id) || !marks.contains_key(&id) {
+                    continue;
+                }
+                id
+            }
+        };
+        marks.insert(id, p.clone());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        if !effective.contains(p) {
+            effective.push(p.clone());
+        }
+    }
+    if ids.is_empty() {
+        warn!("{user}: {app} has no usable path, it covers nothing");
+    }
+    (effective, ids)
+}
+
+/// Keep a user's last good policy when the configuration cannot be read or
+/// parsed. Re-mark its paths so a package upgrade that replaced an executable
+/// during the failure does not leave the new inode unprotected.
+fn remark_user(marker: &dyn Marker, previous: &UserPolicy, marks: &mut Marks) -> UserPolicy {
+    let mut user = previous.clone();
+    for app in &mut user.apps {
+        (app.effective, app.files) =
+            mark_paths(marker, &user.name, &app.id, &app.paths, marks, &app.files);
+    }
+    user
+}
+
+fn remark_policy(marker: &dyn Marker, old: &Policy, marks: &mut Marks) -> Policy {
+    Policy {
+        users: old
+            .users
+            .iter()
+            .map(|(uid, user)| (*uid, remark_user(marker, user, marks)))
+            .collect(),
+    }
+}
+
 /// Refuse values the daemon would not use as written. Checked when the
 /// request arrives, so the user is not asked for a password first, and again
 /// when the change is applied.
@@ -344,7 +419,7 @@ fn load_with(
         Err(e) => {
             error!("config directory {}: {e}", dir.display());
             return (
-                old.clone(),
+                remark_policy(marker, old, marks),
                 Failures {
                     directory: true,
                     users: Vec::new(),
@@ -362,7 +437,7 @@ fn load_with(
                 // unreadable directory and wait for the next reload.
                 error!("config directory {}: {e}", dir.display());
                 return (
-                    old.clone(),
+                    remark_policy(marker, old, marks),
                     Failures {
                         directory: true,
                         users: Vec::new(),
@@ -387,7 +462,9 @@ fn load_with(
             match old.users.iter().find(|(_, user)| user.name == name) {
                 Some((uid, previous)) => {
                     warn!("{name}: cannot resolve the account, keeping the previous policy");
-                    policy.users.insert(*uid, previous.clone());
+                    policy
+                        .users
+                        .insert(*uid, remark_user(marker, previous, marks));
                 }
                 None => warn!("{}: no such user, ignored", path.display()),
             }
@@ -403,7 +480,9 @@ fn load_with(
                 error!("{}: {e}", path.display());
                 if let Some(previous) = old.users.get(&uid) {
                     warn!("keeping the previous policy of {name}");
-                    policy.users.insert(uid, previous.clone());
+                    policy
+                        .users
+                        .insert(uid, remark_user(marker, previous, marks));
                 }
                 failures.users.push(name.to_string());
                 continue;
@@ -411,32 +490,7 @@ fn load_with(
         };
         let mut apps = Vec::new();
         for app in &config.apps {
-            let mut ids = Vec::new();
-            let mut effective = Vec::new();
-            for p in &app.paths {
-                // A hand-written config can name a shell, a directory or a
-                // file that is not there. Marking it would either fail or
-                // break the session, so skip it and say why.
-                if let Err(why) = usable_path(p) {
-                    warn!("{name}: {}: skipping {}: {why}", app.id, p.display());
-                    continue;
-                }
-                match marker.mark(p) {
-                    Ok(id) => {
-                        marks.insert(id, p.clone());
-                        if !ids.contains(&id) {
-                            ids.push(id);
-                        }
-                        if !effective.contains(p) {
-                            effective.push(p.clone());
-                        }
-                    }
-                    Err(e) => warn!("{name}: {}: cannot mark {}: {e}", app.id, p.display()),
-                }
-            }
-            if ids.is_empty() {
-                warn!("{name}: {} has no usable path, it covers nothing", app.id);
-            }
+            let (effective, files) = mark_paths(marker, name, &app.id, &app.paths, marks, &[]);
             apps.push(AppPolicy {
                 id: app.id.clone(),
                 grace: Duration::from_secs(config.grace_seconds(app)),
@@ -447,7 +501,7 @@ fn load_with(
                 hide_notifications: app.hide_notifications,
                 paths: app.paths.clone(),
                 effective,
-                files: ids,
+                files,
             });
         }
         info!("{name}: {} protected apps", apps.len());
@@ -1039,29 +1093,27 @@ mod tests {
 
     struct FakeMarker {
         fail: bool,
-        next: std::cell::Cell<u64>,
     }
 
     impl FakeMarker {
         fn new(fail: bool) -> Self {
-            Self {
-                fail,
-                next: std::cell::Cell::new(10),
-            }
+            Self { fail }
         }
     }
 
     impl Marker for FakeMarker {
-        fn mark(&self, _path: &Path) -> io::Result<FileId> {
+        fn mark(&self, path: &Path) -> io::Result<FileId> {
             if self.fail {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "test marker refuses",
                 ));
             }
-            let ino = self.next.get();
-            self.next.set(ino + 1);
-            Ok(FileId { dev: 1, ino })
+            let meta = fs::metadata(path)?;
+            Ok(FileId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
         }
 
         fn unmark(&self, _path: &Path, _id: FileId) -> io::Result<bool> {
@@ -1074,6 +1126,14 @@ mod tests {
     /// real one to `a_directory_not_owned_by_root_keeps_the_previous_policy`.
     fn permissive(_: &Path, _: &fs::Metadata) -> io::Result<()> {
         Ok(())
+    }
+
+    fn inode(path: &Path) -> FileId {
+        let meta = fs::metadata(path).unwrap();
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
     }
 
     fn config_dir(tag: &str) -> (PathBuf, String, u32) {
@@ -1123,7 +1183,7 @@ mod tests {
             load_with(&marker, &dir, &Policy::default(), &mut marks, permissive);
         assert!(!first_failed.any());
         let before = &first.users[&uid];
-        assert_eq!(before.apps[0].files, vec![FileId { dev: 1, ino: 10 }]);
+        assert_eq!(before.apps[0].files, vec![inode(&bin)]);
 
         fs::write(dir.join(format!("{name}.toml")), "this is not toml").unwrap();
         let (second, second_failed) = load_with(&marker, &dir, &first, &mut marks, permissive);
@@ -1144,7 +1204,66 @@ mod tests {
             .flat_map(|user| user.apps.iter().flat_map(|app| app.files.iter().copied()))
             .collect();
         drop_stale_marks(&marker, &mut marks, &keep);
-        assert!(marks.contains_key(&FileId { dev: 1, ino: 10 }));
+        assert!(marks.contains_key(&inode(&bin)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_config_re_marks_a_replaced_path() {
+        let (dir, name, uid) = config_dir("broken-replaced");
+        let bin = dir.join("bin");
+        fs::write(&bin, "one").unwrap();
+        write_config(&dir, &name, &bin);
+        let marker = FakeMarker::new(false);
+        let mut marks = Marks::new();
+        let (first, _) = load_with(&marker, &dir, &Policy::default(), &mut marks, permissive);
+        let old = inode(&bin);
+        assert_eq!(first.users[&uid].apps[0].files, vec![old]);
+
+        // A package upgrade replaces the executable, then the user's config
+        // becomes unreadable. The last good policy must mark the new inode.
+        fs::write(dir.join("bin.new"), "two").unwrap();
+        fs::rename(dir.join("bin.new"), &bin).unwrap();
+        fs::write(dir.join(format!("{name}.toml")), "this is not toml").unwrap();
+        let (second, failed) = load_with(&marker, &dir, &first, &mut marks, permissive);
+        assert!(failed.any());
+        let app = &second.users[&uid].apps[0];
+        let new = inode(&bin);
+        assert_ne!(old, new);
+        assert_eq!(app.paths, vec![bin.clone()]);
+        assert_eq!(app.effective, vec![bin.clone()]);
+        assert_eq!(app.files, vec![new]);
+        let keep: HashSet<FileId> = second
+            .users
+            .values()
+            .flat_map(|user| user.apps.iter().flat_map(|app| app.files.iter().copied()))
+            .collect();
+        drop_stale_marks(&marker, &mut marks, &keep);
+        assert!(!marks.contains_key(&old));
+        assert!(marks.contains_key(&new));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_remark_keeps_the_existing_mark_for_the_same_inode() {
+        let (dir, name, uid) = config_dir("remark-failure");
+        let bin = dir.join("bin");
+        fs::write(&bin, "one").unwrap();
+        write_config(&dir, &name, &bin);
+        let mut marks = Marks::new();
+        let (first, _) = load_with(
+            &FakeMarker::new(false),
+            &dir,
+            &Policy::default(),
+            &mut marks,
+            permissive,
+        );
+        fs::write(dir.join(format!("{name}.toml")), "this is not toml").unwrap();
+        let (second, failed) =
+            load_with(&FakeMarker::new(true), &dir, &first, &mut marks, permissive);
+        assert!(failed.any());
+        assert_eq!(second.users[&uid].apps[0].effective, vec![bin.clone()]);
+        assert_eq!(second.users[&uid].apps[0].files, vec![inode(&bin)]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1264,6 +1383,8 @@ mod tests {
     fn a_name_that_cannot_be_resolved_keeps_the_previous_policy() {
         let (dir, _, _) = config_dir("unknown-user");
         let name = "shisa-test-missing-user";
+        let bin = dir.join("bin");
+        fs::write(&bin, "x").unwrap();
         // The file exists but no account has this name, which is the same
         // answer a failed lookup gives.
         fs::write(dir.join(format!("{name}.toml")), "").unwrap();
@@ -1278,9 +1399,9 @@ mod tests {
                 autostart: false,
                 relock: Duration::ZERO,
                 hide_notifications: false,
-                paths: vec!["/usr/bin/app".into()],
-                effective: vec!["/usr/bin/app".into()],
-                files: vec![FileId { dev: 1, ino: 10 }],
+                paths: vec![bin.clone()],
+                effective: vec![bin.clone()],
+                files: vec![inode(&bin)],
             }],
         };
         let uid = 4242;
@@ -1295,10 +1416,7 @@ mod tests {
             "an unresolvable account dropped the previous policy"
         );
         assert_eq!(policy.users[&uid].apps[0].id, "app");
-        assert_eq!(
-            policy.users[&uid].apps[0].files,
-            vec![FileId { dev: 1, ino: 10 }]
-        );
+        assert_eq!(policy.users[&uid].apps[0].files, vec![inode(&bin)]);
         let _ = fs::remove_dir_all(&dir);
     }
 
