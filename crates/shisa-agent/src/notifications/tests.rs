@@ -49,6 +49,14 @@ impl Fixture {
 }
 
 #[test]
+fn status_names_the_config_file_even_before_it_exists() {
+    let fixture = Fixture::new();
+    let status = fixture.recovery.status().unwrap();
+    assert_eq!(Path::new(&status.config_path), fixture.config);
+    assert!(!status.undo_pending);
+}
+
+#[test]
 fn field_restore_respects_edits_and_keeps_the_first_snapshot_across_cycles() {
     if !plasma::editor_available() {
         return;

@@ -286,6 +286,7 @@ impl Recovery {
         let journal = Journal::open(&self.dir)?;
         let current = self.plasma.read()?;
         Ok(Status {
+            config_path: self.plasma.path().to_string_lossy().into_owned(),
             snapshot_available: journal.read_snapshot().is_ok_and(|image| image.is_some()),
             snapshot_originally_absent: journal.snapshot_originally_absent(),
             undo_pending: journal.snapshot_fingerprint().is_some()
@@ -425,6 +426,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 #[derive(Serialize)]
 struct Status {
+    config_path: String,
     snapshot_available: bool,
     snapshot_originally_absent: bool,
     undo_pending: bool,

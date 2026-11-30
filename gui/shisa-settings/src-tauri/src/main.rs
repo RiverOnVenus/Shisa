@@ -30,6 +30,7 @@ type R<T> = Result<T, String>;
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 struct NotificationStatus {
+    config_path: Option<String>,
     undo_pending: bool,
     restore_phase: String,
     // The apps whose notification fields Shisa still holds. The row names the
