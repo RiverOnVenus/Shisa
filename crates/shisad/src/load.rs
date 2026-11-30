@@ -170,6 +170,7 @@ fn mark_paths(
     app: &str,
     paths: &[PathBuf],
     marks: &mut Marks,
+    previous: &[FileId],
 ) -> (Vec<PathBuf>, Vec<FileId>) {
     let mut ids = Vec::new();
     let mut effective = Vec::new();
@@ -181,17 +182,29 @@ fn mark_paths(
             warn!("{user}: {app}: skipping {}: {why}", p.display());
             continue;
         }
-        match marker.mark(p) {
-            Ok(id) => {
-                marks.insert(id, p.clone());
-                if !ids.contains(&id) {
-                    ids.push(id);
+        let id = match marker.mark(p) {
+            Ok(id) => id,
+            Err(e) => {
+                warn!("{user}: {app}: cannot mark {}: {e}", p.display());
+                let Ok(metadata) = fs::metadata(p) else {
+                    continue;
+                };
+                let id = FileId {
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                };
+                if !previous.contains(&id) || !marks.contains_key(&id) {
+                    continue;
                 }
-                if !effective.contains(p) {
-                    effective.push(p.clone());
-                }
+                id
             }
-            Err(e) => warn!("{user}: {app}: cannot mark {}: {e}", p.display()),
+        };
+        marks.insert(id, p.clone());
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        if !effective.contains(p) {
+            effective.push(p.clone());
         }
     }
     if ids.is_empty() {
@@ -204,30 +217,12 @@ fn mark_paths(
 /// parsed. Re-mark its paths so a package upgrade that replaced an executable
 /// during the failure does not leave the new inode unprotected.
 fn remark_user(marker: &dyn Marker, previous: &UserPolicy, marks: &mut Marks) -> UserPolicy {
-    let apps = previous
-        .apps
-        .iter()
-        .map(|app| {
-            let (effective, files) = mark_paths(marker, &previous.name, &app.id, &app.paths, marks);
-            AppPolicy {
-                id: app.id.clone(),
-                grace: app.grace,
-                autostart: app.autostart,
-                relock: app.relock,
-                hide_notifications: app.hide_notifications,
-                paths: app.paths.clone(),
-                effective,
-                files,
-            }
-        })
-        .collect();
-    UserPolicy {
-        name: previous.name.clone(),
-        prompt_timeout: previous.prompt_timeout,
-        global_grace: previous.global_grace,
-        clear_on_lock: previous.clear_on_lock,
-        apps,
+    let mut user = previous.clone();
+    for app in &mut user.apps {
+        (app.effective, app.files) =
+            mark_paths(marker, &user.name, &app.id, &app.paths, marks, &app.files);
     }
+    user
 }
 
 fn remark_policy(marker: &dyn Marker, old: &Policy, marks: &mut Marks) -> Policy {
@@ -495,7 +490,7 @@ fn load_with(
         };
         let mut apps = Vec::new();
         for app in &config.apps {
-            let (effective, files) = mark_paths(marker, name, &app.id, &app.paths, marks);
+            let (effective, files) = mark_paths(marker, name, &app.id, &app.paths, marks, &[]);
             apps.push(AppPolicy {
                 id: app.id.clone(),
                 grace: Duration::from_secs(config.grace_seconds(app)),
@@ -1246,6 +1241,29 @@ mod tests {
         drop_stale_marks(&marker, &mut marks, &keep);
         assert!(!marks.contains_key(&old));
         assert!(marks.contains_key(&new));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_remark_keeps_the_existing_mark_for_the_same_inode() {
+        let (dir, name, uid) = config_dir("remark-failure");
+        let bin = dir.join("bin");
+        fs::write(&bin, "one").unwrap();
+        write_config(&dir, &name, &bin);
+        let mut marks = Marks::new();
+        let (first, _) = load_with(
+            &FakeMarker::new(false),
+            &dir,
+            &Policy::default(),
+            &mut marks,
+            permissive,
+        );
+        fs::write(dir.join(format!("{name}.toml")), "this is not toml").unwrap();
+        let (second, failed) =
+            load_with(&FakeMarker::new(true), &dir, &first, &mut marks, permissive);
+        assert!(failed.any());
+        assert_eq!(second.users[&uid].apps[0].effective, vec![bin.clone()]);
+        assert_eq!(second.users[&uid].apps[0].files, vec![inode(&bin)]);
         let _ = fs::remove_dir_all(&dir);
     }
 
