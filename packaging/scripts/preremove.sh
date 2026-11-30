@@ -9,8 +9,8 @@ esac
 cat <<'EOF'
 Shisa's configuration in /etc/shisa and the shisa-lock account are kept.
 
-Before removing Shisa, use the file changes section in General to restore
-the original Plasma notification settings file.
+Before removing Shisa, choose "Undo notification changes" in General to turn
+off notification hiding and restore the affected Plasma settings.
 
 To stop the services before removing them:
 

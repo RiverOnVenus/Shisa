@@ -84,7 +84,7 @@
           <div class="sub bad">{t("notificationRecovery.conflict")}</div>
         {:else if restored}
           <div class="sub" role="status">{t("notificationRecovery.restored")}</div>
-        {:else if status && !status.snapshotAvailable}
+        {:else if status && !status.undoPending}
           <div class="sub">{t("notificationRecovery.empty")}</div>
         {/if}
         {#if actionError || statusError}
@@ -94,7 +94,7 @@
       <button
         class="text action"
         bind:this={actionButton}
-        disabled={working || !status?.snapshotAvailable || status.restorePhase === "conflict"}
+        disabled={working || !status?.undoPending || !!status.configError || status.restorePhase === "conflict"}
         aria-expanded={confirming}
         aria-controls={confirming ? "file-changes-confirm" : undefined}
         onclick={start}

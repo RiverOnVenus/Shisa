@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -50,6 +50,13 @@ struct Snapshot {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct PendingHide {
+    pub before: String,
+    pub apps: BTreeSet<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingRestore {
     pub before: String,
     pub changes: Changes,
@@ -61,6 +68,7 @@ pub struct State {
     version: u8,
     slot: Option<u8>,
     snapshot: Option<Snapshot>,
+    pub pending_hide: Option<PendingHide>,
     pub pending_restore: Option<PendingRestore>,
     pub apps: Apps,
 }
@@ -71,6 +79,7 @@ impl Default for State {
             version: VERSION,
             slot: None,
             snapshot: None,
+            pending_hide: None,
             pending_restore: None,
             apps: Apps::new(),
         }
@@ -89,7 +98,6 @@ pub struct Journal {
     _lock: File,
     manifest_present: bool,
     pub state: State,
-    pub snapshot: Option<Image>,
 }
 
 impl Journal {
@@ -135,49 +143,59 @@ impl Journal {
             None => State::default(),
         };
         state.validate(slot)?;
-        let snapshot = match (&state.snapshot, slot) {
-            (None, _) => None,
-            (Some(info), Some(slot)) => {
-                let bytes = read_private(&snapshot_path(dir, slot))?
-                    .ok_or_else(|| invalid("notification snapshot is missing"))?;
-                if info.originally_absent && !bytes.is_empty() {
-                    return Err(invalid(
-                        "an originally absent notification file has snapshot data",
-                    ));
-                }
-                let image = Image {
-                    bytes,
-                    mode: info.mode,
-                };
-                if image.fingerprint() != info.fingerprint {
-                    return Err(invalid("notification snapshot does not match its state"));
-                }
-                Some(image)
-            }
-            (Some(_), None) => return Err(invalid("notification snapshot has no active slot")),
-        };
         Ok(Self {
             dir: dir.to_path_buf(),
             _lock: lock,
             manifest_present: manifest.is_some(),
             state,
-            snapshot,
         })
+    }
+
+    pub fn snapshot_fingerprint(&self) -> Option<&str> {
+        self.state
+            .snapshot
+            .as_ref()
+            .map(|info| info.fingerprint.as_str())
+    }
+
+    pub fn snapshot_originally_absent(&self) -> bool {
+        self.state
+            .snapshot
+            .as_ref()
+            .is_some_and(|info| info.originally_absent)
+    }
+
+    pub fn read_snapshot(&self) -> io::Result<Option<Image>> {
+        let (Some(info), Some(slot)) = (&self.state.snapshot, self.state.slot) else {
+            return Ok(None);
+        };
+        let bytes = read_private(&snapshot_path(&self.dir, slot))?
+            .ok_or_else(|| invalid("notification snapshot is missing"))?;
+        let image = Image {
+            bytes,
+            mode: info.mode,
+        };
+        if (info.originally_absent && !image.bytes.is_empty())
+            || image.fingerprint() != info.fingerprint
+        {
+            return Err(invalid("notification snapshot does not match its state"));
+        }
+        Ok(Some(image))
     }
 
     pub fn save(&mut self) -> io::Result<()> {
         if let Some(slot) = self.state.slot {
             return write_record(&self.dir, &state_path(&self.dir, slot), &self.state);
         }
-        self.publish(self.snapshot.clone())
+        self.publish(None)
     }
 
     pub fn new_cycle(&mut self, image: &Image) -> io::Result<()> {
-        self.publish(Some(image.clone()))
+        self.publish(Some(image))
     }
 
     pub fn clear(&mut self) -> io::Result<()> {
-        if self.snapshot.is_some() || !self.state.apps.is_empty() {
+        if self.state.snapshot.is_some() || !self.state.apps.is_empty() {
             self.state.apps.clear();
             self.publish(None)?;
         }
@@ -188,22 +206,21 @@ impl Journal {
         sync_dir(&self.dir)
     }
 
-    fn publish(&mut self, snapshot: Option<Image>) -> io::Result<()> {
+    fn publish(&mut self, snapshot: Option<&Image>) -> io::Result<()> {
         let slot = self.state.slot.map_or(0, |current| 1 - current);
         let old_slot = self.state.slot;
         let old_snapshot = self.state.snapshot.take();
         self.state.slot = Some(slot);
-        self.state.snapshot = snapshot.as_ref().map(|image| Snapshot {
+        self.state.snapshot = snapshot.map(|image| Snapshot {
             fingerprint: image.fingerprint(),
             originally_absent: image.mode.is_none(),
             mode: image.mode,
         });
-        if let Err(error) = self.write_slot(slot, snapshot.as_ref()) {
+        if let Err(error) = self.write_slot(slot, snapshot) {
             self.state.slot = old_slot;
             self.state.snapshot = old_snapshot;
             return Err(error);
         }
-        self.snapshot = snapshot;
         Ok(())
     }
 
@@ -254,6 +271,12 @@ impl State {
             })
             || self.pending_restore.as_ref().is_some_and(|pending| {
                 self.snapshot.is_none() || !valid_fingerprint(&pending.before)
+            })
+            || self.pending_hide.as_ref().is_some_and(|pending| {
+                self.pending_restore.is_some()
+                    || !valid_fingerprint(&pending.before)
+                    || pending.apps.is_empty()
+                    || pending.apps.iter().any(|app| !self.apps.contains_key(app))
             })
             || self.apps.iter().any(|(app, originals)| {
                 !plain_group_name(app)
@@ -425,7 +448,7 @@ mod tests {
         write_private(&dir, &snapshot_path(&dir, 1), b"incomplete cycle").unwrap();
         write_private(&dir, &state_path(&dir, 1), b"not TOML").unwrap();
         let mut journal = Journal::open(&dir).unwrap();
-        assert_eq!(journal.snapshot.as_ref(), Some(&original));
+        assert_eq!(journal.read_snapshot().unwrap(), Some(original));
         assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
         for entry in fs::read_dir(&dir).unwrap() {
             assert_eq!(entry.unwrap().metadata().unwrap().mode() & 0o777, 0o600);
@@ -433,7 +456,10 @@ mod tests {
         let next = image(b"next original");
         journal.new_cycle(&next).unwrap();
         drop(journal);
-        assert_eq!(Journal::open(&dir).unwrap().snapshot.as_ref(), Some(&next));
+        assert_eq!(
+            Journal::open(&dir).unwrap().read_snapshot().unwrap(),
+            Some(next)
+        );
     }
 
     #[test]
@@ -451,7 +477,13 @@ mod tests {
         )
         .unwrap();
         write_private(&dir, &snapshot_path(&dir, 0), b"incomplete").unwrap();
-        assert!(Journal::open(&dir).unwrap().snapshot.is_none());
+        assert!(
+            Journal::open(&dir)
+                .unwrap()
+                .read_snapshot()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -462,14 +494,14 @@ mod tests {
         let mut journal = Journal::open(&dir).unwrap();
         journal.new_cycle(&original).unwrap();
         journal.clear().unwrap();
-        assert!(journal.snapshot.is_none());
+        assert!(journal.read_snapshot().unwrap().is_none());
         assert!(journal.state.apps.is_empty());
         drop(journal);
         let mut journal = Journal::open(&dir).unwrap();
-        assert!(journal.snapshot.is_none());
+        assert!(journal.read_snapshot().unwrap().is_none());
         let next = image(b"new original");
         journal.new_cycle(&next).unwrap();
-        assert_eq!(journal.snapshot.as_ref(), Some(&next));
+        assert_eq!(journal.read_snapshot().unwrap(), Some(next));
     }
 
     #[test]
@@ -490,6 +522,6 @@ mod tests {
         journal.new_cycle(&maximum).unwrap();
         drop(journal);
         fs::write(snapshot_path(&dir, 0), &oversized.bytes).unwrap();
-        assert!(Journal::open(&dir).is_err());
+        assert!(Journal::open(&dir).unwrap().read_snapshot().is_err());
     }
 }
