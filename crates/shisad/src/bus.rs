@@ -93,13 +93,7 @@ fn take_waiter(waiting: &Waiting, id: u64) -> Option<oneshot::Sender<Result<(), 
 /// apply a change before the decision expires (docs/subsystems/authentication.md).
 #[derive(Default)]
 pub struct SettingsClients {
-    registered: HashMap<u32, Vec<String>>,
-    locked: HashMap<u32, Vec<String>>,
-    /// Once a user has accumulated more distinct locked windows than the
-    /// per-user bound, every future change from that account is refused until
-    /// the daemon restarts. This is fail-closed and avoids evicting a window
-    /// that still holds a retained authorization.
-    locked_all: HashSet<u32>,
+    clients: HashMap<u32, HashMap<String, bool>>,
 }
 
 /// Registration needs no authentication. The settings app is single-instance
@@ -109,66 +103,49 @@ const MAX_SETTINGS_CLIENTS: usize = 8;
 
 impl SettingsClients {
     fn register(&mut self, uid: u32, sender: String) -> bool {
-        let clients = self.registered.entry(uid).or_default();
-        if clients.len() >= MAX_SETTINGS_CLIENTS && !clients.iter().any(|client| client == &sender)
-        {
+        let clients = self.clients.entry(uid).or_default();
+        if clients.contains_key(&sender) {
+            return true;
+        }
+        if clients.len() >= MAX_SETTINGS_CLIENTS {
             return false;
         }
-        if !clients.iter().any(|client| client == &sender) {
-            clients.push(sender);
-        }
+        clients.insert(sender, false);
         true
     }
 
     fn senders(&self, uid: u32) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .registered
+        self.clients
             .get(&uid)
+            .map(|clients| clients.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn prune(&mut self, uid: u32, disconnected: &HashSet<String>) {
+        if let Some(clients) = self.clients.get_mut(&uid) {
+            clients.retain(|name, _| !disconnected.contains(name));
+        }
+    }
+
+    /// Locked registrations keep their slots until the connection closes.
+    fn invalidate(&mut self, uid: u32) -> Vec<String> {
+        self.clients
+            .get_mut(&uid)
             .into_iter()
             .flatten()
-            .chain(self.locked.get(&uid).into_iter().flatten())
-            .cloned()
-            .collect();
-        names.sort();
-        names.dedup();
-        names
-    }
-
-    fn prune(&mut self, uid: u32, alive: &HashSet<String>) {
-        if let Some(clients) = self.registered.get_mut(&uid) {
-            clients.retain(|client| alive.contains(client));
-        }
-        if let Some(clients) = self.locked.get_mut(&uid) {
-            clients.retain(|client| alive.contains(client));
-        }
-    }
-
-    /// Move the user's registered windows to the locked set and return them
-    /// as signal destinations.
-    fn invalidate(&mut self, uid: u32) -> Vec<String> {
-        let clients = self.registered.remove(&uid).unwrap_or_default();
-        if self.locked_all.contains(&uid) {
-            return clients;
-        }
-        let locked = self.locked.entry(uid).or_default();
-        if locked.len().saturating_add(clients.len()) > MAX_SETTINGS_CLIENTS {
-            self.locked_all.insert(uid);
-            return clients;
-        }
-        for client in &clients {
-            if !locked.iter().any(|known| known == client) {
-                locked.push(client.clone());
-            }
-        }
-        clients
+            .map(|(name, locked)| {
+                *locked = true;
+                name.clone()
+            })
+            .collect()
     }
 
     fn is_locked(&self, uid: u32, sender: &str) -> bool {
-        self.locked_all.contains(&uid)
-            || self
-                .locked
-                .get(&uid)
-                .is_some_and(|clients| clients.iter().any(|client| client == sender))
+        self.clients
+            .get(&uid)
+            .and_then(|clients| clients.get(sender))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -870,15 +847,15 @@ impl ManagerIface {
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
             .to_string();
         let known = self.settings.lock().unwrap().senders(uid);
-        let mut alive = HashSet::new();
+        let mut disconnected = HashSet::new();
         for name in known {
-            if name_has_owner(conn, &name).await != Some(false) {
-                alive.insert(name);
+            if name_has_owner(conn, &name).await == Some(false) {
+                disconnected.insert(name);
             }
         }
         let _commit = self.commit.lock().unwrap();
         let mut settings = self.settings.lock().unwrap();
-        settings.prune(uid, &alive);
+        settings.prune(uid, &disconnected);
         if !settings.register(uid, sender) {
             return Err(zbus::fdo::Error::Failed(
                 "too many registered settings windows".into(),
@@ -1141,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_registration_never_evicts_and_overflow_fails_closed() {
+    fn settings_registration_keeps_locked_clients_in_the_capacity_limit() {
         let mut clients = SettingsClients::default();
         for index in 0..MAX_SETTINGS_CLIENTS {
             assert!(clients.register(1, format!(":1.{index}")));
@@ -1154,20 +1131,20 @@ mod tests {
             assert!(clients.is_locked(1, &format!(":1.{index}")));
         }
 
-        for index in 0..MAX_SETTINGS_CLIENTS {
-            assert!(clients.register(1, format!(":2.{index}")));
-        }
-        clients.invalidate(1);
-        assert!(clients.is_locked(1, ":9.unregistered"));
+        assert!(clients.register(1, ":1.0".into()));
+        assert!(clients.is_locked(1, ":1.0"));
+        assert!(!clients.register(1, ":2.new".into()));
+        clients.prune(1, &HashSet::from([":1.0".into()]));
+        assert!(clients.register(1, ":2.new".into()));
     }
 
     #[test]
-    fn settings_registration_prunes_dead_names() {
+    fn settings_pruning_preserves_new_registrations() {
         let mut clients = SettingsClients::default();
         assert!(clients.register(1, ":1.old".into()));
-        let alive = HashSet::from([":1.current".to_string()]);
-        clients.prune(1, &alive);
+        assert_eq!(clients.senders(1), vec![":1.old"]);
         assert!(clients.register(1, ":1.current".into()));
+        clients.prune(1, &HashSet::from([":1.old".into()]));
         assert_eq!(clients.senders(1), vec![":1.current"]);
     }
 }

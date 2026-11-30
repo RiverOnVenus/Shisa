@@ -67,8 +67,7 @@ async fn undo_file_changes(bus: State<'_, Bus>) -> R<()> {
     if let Some(error) = status.config_error {
         return Err(error);
     }
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager.disable_notification_hiding().await.map_err(err)?;
     notification_command(vec!["reset".into(), "--apply".into()]).await?;
     Ok(())
@@ -399,8 +398,7 @@ async fn resolve_app(links: State<'_, Links>, app_id: String) -> R<(Vec<String>,
 
 #[tauri::command]
 async fn set_protected(bus: State<'_, Bus>, app_id: String, on: bool) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager.set_protected(&app_id, on).await.map_err(err)
 }
 
@@ -409,8 +407,7 @@ async fn set_protected(bus: State<'_, Bus>, app_id: String, on: bool) -> R<()> {
 
 #[tauri::command]
 async fn set_grace(bus: State<'_, Bus>, app_id: String, seconds: u64) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option(
             &app_id,
@@ -423,8 +420,7 @@ async fn set_grace(bus: State<'_, Bus>, app_id: String, seconds: u64) -> R<()> {
 
 #[tauri::command]
 async fn set_autostart(bus: State<'_, Bus>, app_id: String, allow: bool) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option(&app_id, "autostart", zbus::zvariant::Value::from(allow))
         .await
@@ -433,8 +429,7 @@ async fn set_autostart(bus: State<'_, Bus>, app_id: String, allow: bool) -> R<()
 
 #[tauri::command]
 async fn set_relock(bus: State<'_, Bus>, app_id: String, seconds: u64) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option(
             &app_id,
@@ -447,8 +442,7 @@ async fn set_relock(bus: State<'_, Bus>, app_id: String, seconds: u64) -> R<()> 
 
 #[tauri::command]
 async fn set_hide_notifications(bus: State<'_, Bus>, app_id: String, on: bool) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option(
             &app_id,
@@ -461,8 +455,7 @@ async fn set_hide_notifications(bus: State<'_, Bus>, app_id: String, on: bool) -
 
 #[tauri::command]
 async fn set_paths(bus: State<'_, Bus>, app_id: String, paths: Vec<String>) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option(&app_id, "paths", zbus::zvariant::Value::from(paths))
         .await
@@ -471,8 +464,7 @@ async fn set_paths(bus: State<'_, Bus>, app_id: String, paths: Vec<String>) -> R
 
 #[tauri::command]
 async fn set_clear_on_lock(bus: State<'_, Bus>, on: bool) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option("", "clear_on_screen_lock", zbus::zvariant::Value::from(on))
         .await
@@ -481,8 +473,7 @@ async fn set_clear_on_lock(bus: State<'_, Bus>, on: bool) -> R<()> {
 
 #[tauri::command]
 async fn set_prompt_timeout(bus: State<'_, Bus>, seconds: u64) -> R<()> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    let manager = bus.settings_manager().await?;
     manager
         .set_option(
             "",
@@ -558,11 +549,20 @@ async fn check_lock_windows() -> LockReport {
 /// send `SettingsLocked` to, and the authenticated commands all use it so the
 /// name that registered is the name that changes settings.
 #[derive(Clone, Default)]
-struct Bus(Arc<futures_util::lock::Mutex<Option<zbus::Connection>>>);
+struct Bus {
+    connection: Arc<futures_util::lock::Mutex<Option<zbus::Connection>>>,
+    registration: Arc<Mutex<Option<SettingsRegistration>>>,
+}
+
+#[derive(Clone)]
+struct SettingsRegistration {
+    connection: zbus::Connection,
+    owner: String,
+}
 
 impl Bus {
     async fn connection(&self) -> R<zbus::Connection> {
-        if let Some(conn) = self.0.lock().await.as_ref()
+        if let Some(conn) = self.connection.lock().await.as_ref()
             && !conn.is_closed()
         {
             return Ok(conn.clone());
@@ -571,7 +571,7 @@ impl Bus {
         // holding the lock so a slow bus does not block every command, then
         // prefer a connection another task stored meanwhile.
         let conn = zbus::Connection::system().await.map_err(err)?;
-        let mut slot = self.0.lock().await;
+        let mut slot = self.connection.lock().await;
         if let Some(existing) = slot.as_ref()
             && !existing.is_closed()
         {
@@ -579,6 +579,22 @@ impl Bus {
         }
         *slot = Some(conn.clone());
         Ok(conn)
+    }
+
+    async fn settings_manager(&self) -> R<ManagerProxy<'static>> {
+        let registration = self.registration.lock().unwrap().clone();
+        let Some(registration) = registration.filter(|entry| !entry.connection.is_closed()) else {
+            return Err(match i18n::current() {
+                Language::ZhCn => "Shisa 设置尚未注册，请稍后重试。".into(),
+                Language::En => "Shisa Settings has not registered yet. Try again shortly.".into(),
+            });
+        };
+        ManagerProxy::builder(&registration.connection)
+            .destination(registration.owner)
+            .map_err(err)?
+            .build()
+            .await
+            .map_err(err)
     }
 }
 
@@ -691,11 +707,16 @@ async fn watch_lock(app: &tauri::AppHandle, bus: &Bus) -> Result<bool, String> {
         app.exit(0);
         return Ok(true);
     }
+    *bus.registration.lock().unwrap() = Some(SettingsRegistration {
+        connection: conn.clone(),
+        owner: current.clone(),
+    });
     // A restarted daemon starts with an empty settings registry, and the bus
     // keeps this connection's signal subscription alive across the owner
     // change. The retained polkit decision belongs to this process, so exit
     // rather than leave a window that a later lock cannot revoke.
     let owner_app = app.clone();
+    let owner_bus = bus.clone();
     let registered_owner = current.clone();
     tauri::async_runtime::spawn(async move {
         while let Some(message) = owners.next().await {
@@ -710,12 +731,14 @@ async fn watch_lock(app: &tauri::AppHandle, bus: &Bus) -> Result<bool, String> {
                 None => "",
             };
             if owner_replaced(BUS_NAME, &registered_owner, args.name().as_str(), new_owner) {
+                *owner_bus.registration.lock().unwrap() = None;
                 owner_app.exit(0);
                 return;
             }
         }
     });
     let _ = locked.next().await;
+    *bus.registration.lock().unwrap() = None;
     app.exit(0);
     Ok(true)
 }
@@ -1212,6 +1235,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_settings_requires_a_confirmed_registration() {
+        let bus = Bus::default();
+        assert!(tauri::async_runtime::block_on(bus.settings_manager()).is_err());
+    }
     use zbus::zvariant::{OwnedValue, Value};
 
     fn owned(value: Value<'_>) -> OwnedValue {
