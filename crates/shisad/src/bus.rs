@@ -16,7 +16,7 @@ use crate::policy::{Change, State};
 use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{AppRow, BUS_NAME, DiagRow, INTERFACE, LaunchRow, OBJECT_PATH};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -95,6 +95,11 @@ fn take_waiter(waiting: &Waiting, id: u64) -> Option<oneshot::Sender<Result<(), 
 pub struct SettingsClients {
     registered: HashMap<u32, Vec<String>>,
     locked: HashMap<u32, Vec<String>>,
+    /// Once a user has accumulated more distinct locked windows than the
+    /// per-user bound, every future change from that account is refused until
+    /// the daemon restarts. This is fail-closed and avoids evicting a window
+    /// that still holds a retained authorization.
+    locked_all: HashSet<u32>,
 }
 
 /// Registration needs no authentication. The settings app is single-instance
@@ -103,36 +108,68 @@ pub struct SettingsClients {
 const MAX_SETTINGS_CLIENTS: usize = 8;
 
 impl SettingsClients {
-    fn register(&mut self, uid: u32, sender: String) {
-        insert_bounded(self.registered.entry(uid).or_default(), sender);
+    fn register(&mut self, uid: u32, sender: String) -> bool {
+        let clients = self.registered.entry(uid).or_default();
+        if clients.len() >= MAX_SETTINGS_CLIENTS && !clients.iter().any(|client| client == &sender)
+        {
+            return false;
+        }
+        if !clients.iter().any(|client| client == &sender) {
+            clients.push(sender);
+        }
+        true
+    }
+
+    fn senders(&self, uid: u32) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .registered
+            .get(&uid)
+            .into_iter()
+            .flatten()
+            .chain(self.locked.get(&uid).into_iter().flatten())
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    fn prune(&mut self, uid: u32, alive: &HashSet<String>) {
+        if let Some(clients) = self.registered.get_mut(&uid) {
+            clients.retain(|client| alive.contains(client));
+        }
+        if let Some(clients) = self.locked.get_mut(&uid) {
+            clients.retain(|client| alive.contains(client));
+        }
     }
 
     /// Move the user's registered windows to the locked set and return them
     /// as signal destinations.
     fn invalidate(&mut self, uid: u32) -> Vec<String> {
         let clients = self.registered.remove(&uid).unwrap_or_default();
+        if self.locked_all.contains(&uid) {
+            return clients;
+        }
         let locked = self.locked.entry(uid).or_default();
+        if locked.len().saturating_add(clients.len()) > MAX_SETTINGS_CLIENTS {
+            self.locked_all.insert(uid);
+            return clients;
+        }
         for client in &clients {
-            insert_bounded(locked, client.clone());
+            if !locked.iter().any(|known| known == client) {
+                locked.push(client.clone());
+            }
         }
         clients
     }
 
     fn is_locked(&self, uid: u32, sender: &str) -> bool {
-        self.locked
-            .get(&uid)
-            .is_some_and(|clients| clients.iter().any(|client| client == sender))
+        self.locked_all.contains(&uid)
+            || self
+                .locked
+                .get(&uid)
+                .is_some_and(|clients| clients.iter().any(|client| client == sender))
     }
-}
-
-fn insert_bounded(clients: &mut Vec<String>, sender: String) {
-    if clients.iter().any(|client| client == &sender) {
-        return;
-    }
-    if clients.len() >= MAX_SETTINGS_CLIENTS {
-        clients.remove(0);
-    }
-    clients.push(sender);
 }
 
 pub fn screen_locked(
@@ -832,8 +869,21 @@ impl ManagerIface {
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
             .to_string();
+        let known = self.settings.lock().unwrap().senders(uid);
+        let mut alive = HashSet::new();
+        for name in known {
+            if name_has_owner(conn, &name).await != Some(false) {
+                alive.insert(name);
+            }
+        }
         let _commit = self.commit.lock().unwrap();
-        self.settings.lock().unwrap().register(uid, sender);
+        let mut settings = self.settings.lock().unwrap();
+        settings.prune(uid, &alive);
+        if !settings.register(uid, sender) {
+            return Err(zbus::fdo::Error::Failed(
+                "too many registered settings windows".into(),
+            ));
+        }
         debug!(uid, "settings window registered");
         Ok(())
     }
@@ -1025,6 +1075,19 @@ async fn caller_uid(conn: &AsyncConnection, hdr: &Header<'_>) -> zbus::fdo::Resu
         .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
 }
 
+async fn name_has_owner(conn: &AsyncConnection, name: &str) -> Option<bool> {
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "NameHasOwner",
+        &(name,),
+    )
+    .await
+    .ok()
+    .and_then(|reply| reply.body().deserialize::<bool>().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1138,36 @@ mod tests {
     fn names_match_the_design() {
         assert_eq!(BUS_NAME, "io.github.RiverOnVenus.Shisa");
         assert_eq!(OBJECT_PATH, "/io/github/RiverOnVenus/Shisa/Manager");
+    }
+
+    #[test]
+    fn settings_registration_never_evicts_and_overflow_fails_closed() {
+        let mut clients = SettingsClients::default();
+        for index in 0..MAX_SETTINGS_CLIENTS {
+            assert!(clients.register(1, format!(":1.{index}")));
+        }
+        assert!(!clients.register(1, ":1.extra".into()));
+
+        let locked = clients.invalidate(1);
+        assert_eq!(locked.len(), MAX_SETTINGS_CLIENTS);
+        for index in 0..MAX_SETTINGS_CLIENTS {
+            assert!(clients.is_locked(1, &format!(":1.{index}")));
+        }
+
+        for index in 0..MAX_SETTINGS_CLIENTS {
+            assert!(clients.register(1, format!(":2.{index}")));
+        }
+        clients.invalidate(1);
+        assert!(clients.is_locked(1, ":9.unregistered"));
+    }
+
+    #[test]
+    fn settings_registration_prunes_dead_names() {
+        let mut clients = SettingsClients::default();
+        assert!(clients.register(1, ":1.old".into()));
+        let alive = HashSet::from([":1.current".to_string()]);
+        clients.prune(1, &alive);
+        assert!(clients.register(1, ":1.current".into()));
+        assert_eq!(clients.senders(1), vec![":1.current"]);
     }
 }

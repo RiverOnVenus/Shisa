@@ -80,9 +80,11 @@ The log keeps the results that the matrix cannot show, grouped by the build that
 ### 2026-11-30 — Configuration failure re-marking
 
 - A failed configuration read or parse now re-marks every path in the last good policy before publishing it. This covers a package upgrade that replaced an executable while the user's configuration was unreadable.
-- `cargo test --workspace --locked --offline` passed 260 top-level tests. The new `a_broken_config_re_marks_a_replaced_path` test replaces a marked executable, breaks the config, reloads, and checks the new inode, effective path, and stale-mark removal. The existing broken-config test still checks that the previous app and policy remain.
+- `cargo test --workspace --locked --offline` passed 262 top-level tests. The new `a_broken_config_re_marks_a_replaced_path` test replaces a marked executable, breaks the config, reloads, and checks the new inode, effective path, and stale-mark removal. The existing broken-config test still checks that the previous app and policy remain.
 - Workspace Clippy with warnings denied and formatting passed.
 - The privileged fanotify path was not rerun for this change. The unit test uses the marker abstraction; the package check remains required before release.
+
+- The settings registry no longer evicts a live registration to admit another. A full registered set refuses registration, and overflowing locked names make later settings changes fail closed. `cargo test -p shisad --test bus --locked --offline` passed 10 tests, including the existing lock-signal test; the five `bus` unit tests and Clippy also passed.
 
 ### 2026-11-29 — Repository audit
 

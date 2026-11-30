@@ -36,6 +36,8 @@ The settings window also watches the owner of the daemon's bus name. A daemon re
 
 A screen lock invalidates registered settings clients under the same commit mutex as the generation change. A delayed signal cannot extend the invalidated client's authorization. The signal destinations are captured at lock time. An established settings watcher also exits if its lock signal stream closes.
 
+Registration is bounded per account. A new registration prunes bus names whose connections have ended, but it never evicts a live registration to make room. If the registered set is full, registration fails. If repeated locks accumulate more distinct locked names than the bound, the account refuses later settings changes until the daemon restarts. This is fail-closed: a local process cannot evict the real settings window and leave its retained authorization usable.
+
 The installed rule `49-shisa-admin.rules` selects `unix-user:shisa-lock` for those actions only. The administrator sets or changes its separate password with `sudo passwd shisa-lock`. The account starts locked and has no login shell or home directory.
 
 Use `unix-process` with the pending exec caller's PID and start time for launches. Use `system-bus-name` with the caller's unique bus name for settings changes and `Unlock`. Avoid `unix-session` due to [polkit issue #699](https://github.com/polkit-org/polkit/issues/699). For processes in `user@.service`, polkit can find the user's graphical session by UID.
