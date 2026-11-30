@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-agent"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "futures-channel",
  "ksni",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-cli"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "libc",
  "shisa-core",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "libc",
  "proptest",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "shisad"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "futures-channel",
  "libc",
