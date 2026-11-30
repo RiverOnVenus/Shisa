@@ -71,6 +71,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-01 — 0.1.12 release
+
+- Tag `v0.1.12` points to `1ae0204`. The packages workflow run 46458022496 passed all five jobs: frontend, Arch, Debian, Fedora, and upload.
+- The release includes `shisa-0.1.12-1-x86_64.pkg.tar.zst` (sha256 `e276d107ce0f0708adfde295828f07e32cc93f72de2ad450db990f0401e02a4b`), `shisa-0.1.12-1.x86_64.rpm` (`18517bc0c89f715be8fc7858d9a8fcea437afded282a56c3b7876cf28ae77a3b`), `shisa_0.1.12-1_amd64.deb` (`967c169a4de9eed1db090850eafad2af5c64f998380f6296a3271f8e4a13de94`), `SHA256SUMS` (`9bbe6ee6ff48d21bac529b8b4cccbbf4fee59717007bed79b525868e36faf643`), and `shisa-0.1.12.tar.gz` (`2dab3dd97507b65895071c195691c6dd57190949a1add79fa9cd281bae74decb`).
+- The source checksum was committed in PR #66. `sha256sum -c SHA256SUMS` verified all three packages after downloading them from the public release, and the source archive matched the PKGBUILD. The Fedora and Debian packages were built but not installed on live KDE systems; SELinux and AppArmor checks remain pending. The Arch release package was not installed over the 0.1.11 test package.
+
 ### 2026-11-30 — File changes layout and help
 
 - `npm test` passed 10 Node and 47 vitest tests, including the restored help when there are no changes, Escape dismissal, and the separate affected-app count. `npm run build` completed.
