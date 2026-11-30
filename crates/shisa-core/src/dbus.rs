@@ -17,19 +17,30 @@ pub const WINDOW_INTERFACE: &str = "io.github.RiverOnVenus.Shisa.Window";
 pub const POLKIT_LAUNCH: &str = "io.github.RiverOnVenus.Shisa.launch";
 pub const POLKIT_CHANGE: &str = "io.github.RiverOnVenus.Shisa.change";
 
-/// A service that is absent or too old to answer can use a compatibility
-/// fallback. Timeouts and other failures must keep their normal handling.
-pub fn method_unavailable(error: &zbus::Error) -> bool {
+/// An answering service does not implement this method or interface.
+pub fn method_missing(error: &zbus::Error) -> bool {
     matches!(
         error,
         zbus::Error::MethodError(name, _, _) if matches!(
             name.as_str(),
             "org.freedesktop.DBus.Error.UnknownMethod"
                 | "org.freedesktop.DBus.Error.UnknownInterface"
-                | "org.freedesktop.DBus.Error.ServiceUnknown"
-                | "org.freedesktop.DBus.Error.NameHasNoOwner"
         )
     )
+}
+
+/// A service that is absent or too old to answer can use a compatibility
+/// fallback. Timeouts and other failures must keep their normal handling.
+pub fn method_unavailable(error: &zbus::Error) -> bool {
+    method_missing(error)
+        || matches!(
+            error,
+            zbus::Error::MethodError(name, _, _) if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            )
+        )
 }
 
 /// One row of the application list: id, ticket state, configured paths and
@@ -181,10 +192,16 @@ mod tests {
         for name in [
             "org.freedesktop.DBus.Error.UnknownMethod",
             "org.freedesktop.DBus.Error.UnknownInterface",
+        ] {
+            assert!(method_unavailable(&method_error(name)), "{name}");
+            assert!(method_missing(&method_error(name)), "{name}");
+        }
+        for name in [
             "org.freedesktop.DBus.Error.ServiceUnknown",
             "org.freedesktop.DBus.Error.NameHasNoOwner",
         ] {
             assert!(method_unavailable(&method_error(name)), "{name}");
+            assert!(!method_missing(&method_error(name)), "{name}");
         }
         for name in [
             "org.freedesktop.DBus.Error.AccessDenied",
@@ -192,6 +209,7 @@ mod tests {
             "org.freedesktop.DBus.Error.TimedOut",
         ] {
             assert!(!method_unavailable(&method_error(name)), "{name}");
+            assert!(!method_missing(&method_error(name)), "{name}");
         }
         assert!(!method_unavailable(&zbus::Error::InvalidReply));
     }

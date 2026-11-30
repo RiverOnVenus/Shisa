@@ -249,14 +249,6 @@ pub fn apply(
             }
         }
         Change::Paths(paths) => {
-            // An app without a path is listed as protected and stops nothing.
-            // Giving up the protection has its own request, which the
-            // authentication box names as such.
-            if paths.is_empty() {
-                return Err(format!(
-                    "{app} must keep at least one protected path, or turn off protection instead"
-                ));
-            }
             for path in paths {
                 usable_path(path)?;
             }
@@ -485,22 +477,26 @@ fn load_with(
 pub fn marks_are_current(policy: &Policy) -> bool {
     for user in policy.users.values() {
         for app in &user.apps {
+            let mut found = HashSet::new();
             for path in &app.paths {
-                let current = fs::metadata(path).ok().map(|m| FileId {
-                    dev: m.dev(),
-                    ino: m.ino(),
-                });
-                if current.is_some_and(|id| app.files.contains(&id)) {
-                    continue;
-                }
-                // Not marked now. If it was marked at the last load, it was
-                // replaced, removed or became unusable, which needs a reload.
-                // If it is usable but unmarked, the mark failed and is
-                // retried. A path that was already missing or unusable is
-                // left alone until it changes.
-                if app.effective.contains(path) || usable_path(path).is_ok() {
+                if app.effective.contains(path) {
+                    let Ok(metadata) = fs::metadata(path) else {
+                        return false;
+                    };
+                    let id = FileId {
+                        dev: metadata.dev(),
+                        ino: metadata.ino(),
+                    };
+                    if !app.files.contains(&id) {
+                        return false;
+                    }
+                    found.insert(id);
+                } else if usable_path(path).is_ok() {
                     return false;
                 }
+            }
+            if found.len() != app.files.len() {
+                return false;
             }
         }
     }
@@ -696,6 +692,54 @@ mod tests {
             Vec::new()
         )));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_that_starts_sharing_another_marked_inode_leaves_the_old_mark_stale() {
+        let dir = std::env::temp_dir().join(format!("shisad-merged-marks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first");
+        let second = dir.join("second");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        let paths = vec![first.clone(), second.clone()];
+        let files = paths
+            .iter()
+            .map(|path| {
+                let meta = fs::metadata(path).unwrap();
+                FileId {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }
+            })
+            .collect();
+        let policy = Policy {
+            users: HashMap::from([(
+                1,
+                UserPolicy {
+                    name: "user".into(),
+                    prompt_timeout: Duration::ZERO,
+                    global_grace: Duration::ZERO,
+                    clear_on_lock: true,
+                    apps: vec![AppPolicy {
+                        id: "app".into(),
+                        grace: Duration::ZERO,
+                        autostart: false,
+                        relock: Duration::ZERO,
+                        hide_notifications: false,
+                        effective: paths.clone(),
+                        paths,
+                        files,
+                    }],
+                },
+            )]),
+        };
+        assert!(marks_are_current(&policy));
+        fs::rename(&first, dir.join("old-first")).unwrap();
+        fs::hard_link(&second, &first).unwrap();
+        let current = marks_are_current(&policy);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!current);
     }
 
     #[test]

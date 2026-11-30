@@ -45,7 +45,7 @@ pub enum Msg {
     /// Every graphical session of this user locked. Registered settings
     /// windows have to exit so their retained polkit decision expires with
     /// the process (docs/subsystems/authentication.md).
-    SettingsLocked { uid: u32 },
+    SettingsLocked { destinations: Vec<String> },
 }
 
 struct Waiter {
@@ -92,7 +92,7 @@ fn take_waiter(waiting: &Waiting, id: u64) -> Option<oneshot::Sender<Result<(), 
 /// locked names are also refused, so a window that misses the signal cannot
 /// apply a change before the decision expires (docs/subsystems/authentication.md).
 #[derive(Default)]
-struct SettingsClients {
+pub struct SettingsClients {
     registered: HashMap<u32, Vec<String>>,
     locked: HashMap<u32, Vec<String>>,
 }
@@ -133,6 +133,30 @@ fn insert_bounded(clients: &mut Vec<String>, sender: String) {
         clients.remove(0);
     }
     clients.push(sender);
+}
+
+pub fn screen_locked(
+    state: &Shared,
+    settings: &Mutex<SettingsClients>,
+    commit: &Mutex<()>,
+    notify: &mpsc::Sender<Msg>,
+    uid: u32,
+) {
+    let (cleared, destinations) = {
+        let _commit = commit.lock().unwrap();
+        let cleared = state.lock().unwrap().screen_locked(uid);
+        let destinations = settings.lock().unwrap().invalidate(uid);
+        (cleared, destinations)
+    };
+    for app in cleared {
+        debug!(uid, %app, "tickets cleared, every graphical session is locked");
+        let _ = notify.send(Msg::StateChanged {
+            uid,
+            app,
+            unlocked: false,
+        });
+    }
+    let _ = notify.send(Msg::SettingsLocked { destinations });
 }
 
 /// Cap on threads doing desktop scans for D-Bus calls. The calls are cheap
@@ -192,10 +216,10 @@ pub fn spawn(
     activity: Arc<activity::Log>,
     diag: Arc<Diag>,
     commit: Arc<Mutex<()>>,
+    settings: Arc<Mutex<SettingsClients>>,
 ) -> Result<mpsc::Sender<Msg>, String> {
     let (tx, rx) = mpsc::channel::<Msg>();
     let agents: Arc<Mutex<HashMap<u32, String>>> = Arc::default();
-    let settings: Arc<Mutex<SettingsClients>> = Arc::default();
     let waiting: Waiting = Arc::default();
     let iface = ManagerIface {
         indexes: Arc::default(),
@@ -203,7 +227,7 @@ pub fn spawn(
         diag,
         state,
         agents: agents.clone(),
-        settings: settings.clone(),
+        settings,
         events: events.clone(),
         waiting: waiting.clone(),
         limits: Arc::default(),
@@ -218,7 +242,7 @@ pub fn spawn(
     .map_err(|e| e.to_string())?;
     thread::Builder::new()
         .name("dbus".into())
-        .spawn(move || run(conn, rx, agents, settings, waiting, events))
+        .spawn(move || run(conn, rx, agents, waiting, events))
         .map_err(|e| e.to_string())?;
     Ok(tx)
 }
@@ -227,7 +251,6 @@ fn run(
     conn: Connection,
     rx: mpsc::Receiver<Msg>,
     agents: Arc<Mutex<HashMap<u32, String>>>,
-    settings: Arc<Mutex<SettingsClients>>,
     waiting: Waiting,
     events: Arc<Events>,
 ) {
@@ -296,8 +319,7 @@ fn run(
                     debug!("SessionUnlocked: {e}");
                 }
             }
-            Msg::SettingsLocked { uid } => {
-                let destinations = settings.lock().unwrap().invalidate(uid);
+            Msg::SettingsLocked { destinations } => {
                 for dest in destinations {
                     if let Err(e) = conn.emit_signal(
                         Some(dest.as_str()),
@@ -810,6 +832,7 @@ impl ManagerIface {
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
             .to_string();
+        let _commit = self.commit.lock().unwrap();
         self.settings.lock().unwrap().register(uid, sender);
         debug!(uid, "settings window registered");
         Ok(())

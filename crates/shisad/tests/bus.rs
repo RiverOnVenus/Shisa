@@ -138,6 +138,7 @@ fn interface_and_settings_changes() {
         log.clone(),
         diag,
         Arc::new(Mutex::new(())),
+        Arc::default(),
     )
     .unwrap();
     // Wait until shisad owns the name.
@@ -346,6 +347,14 @@ fn wait_unlock(events: &Events) -> (u64, u32, String) {
 }
 
 fn start_daemon(state: Arc<Mutex<State>>) -> (Arc<Events>, mpsc::Sender<Msg>) {
+    start_daemon_with_settings(state, Arc::default(), Arc::default())
+}
+
+fn start_daemon_with_settings(
+    state: Arc<Mutex<State>>,
+    commit: Arc<Mutex<()>>,
+    settings: Arc<Mutex<bus::SettingsClients>>,
+) -> (Arc<Events>, mpsc::Sender<Msg>) {
     let events = Arc::new(Events::new().unwrap());
     let diag = Arc::new(Diag::new(PathBuf::from("/etc/shisa/users")));
     let tx = bus::spawn(
@@ -353,7 +362,8 @@ fn start_daemon(state: Arc<Mutex<State>>) -> (Arc<Events>, mpsc::Sender<Msg>) {
         events.clone(),
         Arc::new(activity::Log::default()),
         diag,
-        Arc::new(Mutex::new(())),
+        commit,
+        settings,
     )
     .unwrap();
     wait_for(|| {
@@ -671,7 +681,11 @@ fn a_registered_agent_receives_state_changes() {
 fn a_global_or_screen_lock_ends_registered_settings_windows() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
     let _bus = PrivateBus::start("settings-lock");
-    let (_events, tx) = start_daemon(state());
+    let state = state();
+    let commit = Arc::new(Mutex::new(()));
+    let settings = Arc::default();
+    let (_events, tx) =
+        start_daemon_with_settings(state.clone(), commit.clone(), Arc::clone(&settings));
 
     let observer = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&observer).unwrap();
@@ -711,25 +725,35 @@ fn a_global_or_screen_lock_ends_registered_settings_windows() {
         .expect("the change was not refused");
     assert!(refused.unwrap_err().to_string().contains("settings locked"));
 
-    // The screen-lock path arrives as a daemon message and uses the same
-    // registry. The first lock consumed it, so register on every try.
+    let screen_observer = zbus::blocking::connection::Builder::system()
+        .unwrap()
+        .method_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let manager = ManagerProxyBlocking::new(&screen_observer).unwrap();
+    let mut signals = manager.receive_settings_locked().unwrap();
+    manager.register_settings().unwrap();
+    let generation = manager.settings_generation().unwrap();
+    // Hold delivery until after the next D-Bus method. A slow notification
+    // thread cannot extend the window's retained settings authorization.
+    let (deferred, messages) = mpsc::channel();
+    bus::screen_locked(&state, &settings, &commit, &deferred, uid());
+    assert!(
+        manager
+            .set_protected("app", false)
+            .unwrap_err()
+            .to_string()
+            .contains("settings locked")
+    );
+    assert_eq!(manager.settings_generation().unwrap(), generation + 1);
     let (seen_tx, seen_rx) = mpsc::channel();
-    let watch_conn = observer.clone();
     let watcher = std::thread::spawn(move || {
-        let manager = ManagerProxyBlocking::new(&watch_conn).unwrap();
-        let mut signals = manager.receive_settings_locked().unwrap();
         let _ = seen_tx.send(signals.next().is_some());
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        manager.register_settings().unwrap();
-        tx.send(Msg::SettingsLocked { uid: uid() }).unwrap();
-        match seen_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(true) => break,
-            Ok(false) => panic!("the signal stream ended"),
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
-            Err(e) => panic!("no screen-lock SettingsLocked arrived: {e}"),
-        }
+    drop(deferred);
+    for message in messages {
+        tx.send(message).unwrap();
     }
+    assert!(seen_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     watcher.join().unwrap();
 }

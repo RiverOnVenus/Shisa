@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
-use shisa_core::dbus::{ManagerProxyBlocking, method_unavailable};
+use shisa_core::dbus::{ManagerProxyBlocking, method_missing};
 use tracing::{debug, warn};
 
 use plasma::{ConfigLock, Edits, Groups, Image, Plasma};
@@ -84,7 +84,7 @@ impl Concealer {
         // an older policy must not hide notifications again after reset.
         let enabled: HashSet<_> = match manager.hide_notifications() {
             Ok(apps) => apps.into_iter().collect(),
-            Err(error) if method_unavailable(&error) => HashSet::new(),
+            Err(error) if method_missing(&error) => HashSet::new(),
             Err(error) => return Err(io::Error::other(error)),
         };
         let hidden: HashSet<_> = protected
@@ -272,8 +272,7 @@ impl Recovery {
         if let Some(pending) = journal.state.pending_restore.take() {
             plasma::notify(&pending.changes);
         }
-        journal.state.apps.clear();
-        journal.save()
+        journal.clear()
     }
 
     fn status(&self) -> io::Result<Status> {
@@ -303,8 +302,7 @@ impl Recovery {
             ));
         }
         if phase == "applied" {
-            self.finish_full(&mut journal)?;
-            return journal.clear();
+            return self.finish_full(&mut journal);
         }
         let Some(snapshot) = journal.snapshot.clone() else {
             if journal.state.apps.is_empty() && journal.state.pending_restore.is_none() {
@@ -312,8 +310,7 @@ impl Recovery {
             }
             return Err(invalid("No original notification file backup is available"));
         };
-        self.apply_full(&mut journal, &lock, &current, &snapshot)?;
-        journal.clear()
+        self.apply_full(&mut journal, &lock, &current, &snapshot)
     }
 
     fn apply_full(
@@ -323,12 +320,8 @@ impl Recovery {
         current: &Image,
         snapshot: &Image,
     ) -> io::Result<()> {
-        let phase = restore_phase(journal, current);
-        if phase == "applied" {
-            return self.finish_full(journal);
-        }
-        if current == snapshot && journal.state.apps.is_empty() {
-            return Ok(());
+        if current == snapshot && journal.state.pending_restore.is_none() {
+            return journal.clear();
         }
         if journal.state.pending_restore.is_none() {
             journal.state.pending_restore = Some(PendingRestore {

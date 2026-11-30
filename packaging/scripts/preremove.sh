@@ -9,8 +9,8 @@ esac
 cat <<'EOF'
 Shisa's configuration in /etc/shisa and the shisa-lock account are kept.
 
-Unlock any app that hides its notifications before stopping shisa-agent.
-The agent then puts its Plasma notification settings back.
+Before removing Shisa, use the file changes section in General to restore
+the original Plasma notification settings file.
 
 To stop the services before removing them:
 

@@ -6,7 +6,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mount, unmount } from "svelte";
 
 const { state, close } = vi.hoisted(() => ({
-  state: { installed: [], hidden: {}, schemeRead: null, listeners: [] },
+  state: {
+    installed: [],
+    hidden: {},
+    restoreLeavesHidden: false,
+    schemeRead: null,
+    listeners: [],
+  },
   close: vi.fn(async () => {}),
 }));
 
@@ -21,7 +27,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "hidden_apps":
         return { ...state.hidden };
       case "restore_hidden":
-        delete state.hidden[args.appId];
+        if (!state.restoreLeavesHidden) delete state.hidden[args.appId];
         return null;
       case "list_installed":
         return state.installed;
@@ -62,6 +68,7 @@ beforeEach(() => {
   document.documentElement.lang = "";
   document.documentElement.dataset.theme = "";
   state.schemeRead = null;
+  state.restoreLeavesHidden = false;
   state.listeners = [];
   close.mockClear();
 });
@@ -143,6 +150,21 @@ test("restoring the last window confirms before the panel closes", async () => {
     expect(document.activeElement?.getAttribute("aria-label")).toBe("Close"),
   );
   await vi.waitFor(() => expect(close).toHaveBeenCalled(), { timeout: 2000 });
+});
+
+test("a restore that leaves the window hidden shows an error", async () => {
+  state.installed = [["org.example.editor", "Text Editor", ""]];
+  state.hidden = { "org.example.editor": 1 };
+  state.restoreLeavesHidden = true;
+  await render();
+  document.querySelector(".row").click();
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Restoring…"));
+  await vi.waitFor(
+    () => expect(document.body.textContent).not.toContain("Restoring…"),
+    { timeout: 4500 },
+  );
+  expect(document.body.textContent).toContain("Could not restore the window");
+  expect(close).not.toHaveBeenCalled();
 });
 
 test("the empty panel explains that only protected apps appear", async () => {

@@ -119,9 +119,9 @@ impl Drop for PathFd {
 /// Shisa's own programs. The check runs on the pinned descriptor, so a path
 /// swapped between the earlier validation and the mark cannot redirect the
 /// mark to a different inode.
-fn ensure_suitable(fd: RawFd) -> io::Result<()> {
+fn ensure_suitable(fd: RawFd, id: FileId) -> io::Result<()> {
     let real = fs::read_link(format!("/proc/self/fd/{fd}"))?;
-    match shisa_core::desktop::unsuitable(&real) {
+    match shisa_core::desktop::unsuitable_opened(&real, id.dev, id.ino) {
         Some(why) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             why.message(),
@@ -162,7 +162,7 @@ impl Gate {
                 "not a regular file",
             ));
         }
-        ensure_suitable(fd.0)?;
+        ensure_suitable(fd.0, id)?;
         self.change(libc::FAN_MARK_ADD, &fd)?;
         Ok(id)
     }
@@ -332,13 +332,15 @@ mod tests {
         let plain = dir.join("plain");
         fs::write(&plain, b"#!/bin/sh\n").unwrap();
         let ok = PathFd::open(&plain).unwrap();
-        assert!(ensure_suitable(ok.0).is_ok());
+        assert!(ensure_suitable(ok.0, fstat_id(ok.0).unwrap().0).is_ok());
 
         let link = dir.join("link");
         symlink("/usr/bin/bash", &link).unwrap();
         let bad = PathFd::open(&link).unwrap();
         assert_eq!(
-            ensure_suitable(bad.0).unwrap_err().kind(),
+            ensure_suitable(bad.0, fstat_id(bad.0).unwrap().0)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::PermissionDenied
         );
         let _ = fs::remove_dir_all(&dir);

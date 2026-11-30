@@ -154,6 +154,30 @@ fn reset_requires_notification_hiding_to_be_off_and_keeps_the_file_when_refused(
 }
 
 #[test]
+fn refresh_retires_an_interrupted_reset_whose_file_was_already_restored() {
+    let fixture = Fixture::new();
+    fixture.write(BEFORE, 0o640);
+    let original = fixture.current();
+    let mut journal = fixture.journal();
+    journal.new_cycle(&original).unwrap();
+    fixture.write("[Notifications]\nDoNotDisturb=true\n", 0o600);
+    let before = fixture.current();
+    journal.state.pending_restore = Some(PendingRestore {
+        before: before.fingerprint(),
+        changes: plasma::changed_groups(&before, &original),
+    });
+    journal.save().unwrap();
+    fixture.write(BEFORE, 0o640);
+    drop(journal);
+
+    fixture.sync(&[]).unwrap();
+    assert_eq!(fixture.current(), original);
+    let journal = fixture.journal();
+    assert!(journal.state.pending_restore.is_none());
+    assert!(journal.snapshot.is_none());
+}
+
+#[test]
 fn corrupt_private_records_stop_file_changes() {
     if !plasma::editor_available() {
         return;

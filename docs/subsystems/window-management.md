@@ -42,9 +42,11 @@ The agent syncs after every refresh's window-state read, outside the gate lock b
 
 When every protected app has the option on and the last pass confirmed the switches for the hidden apps, the lock result drops its Do Not Disturb reminder.
 
+If shisad disappears during a notification-policy read, the agent keeps the live notification settings and the saved records for a later refresh.
+
 ### Undoing file changes
 
-**General → Undo Shisa’s file changes** first disables notification hiding for all apps through the existing settings authorization. Under the journal and KConfig locks the agent restores the original bytes and mode, or removes a file Shisa created. Later edits to that file are replaced. The operation saves its pre-write fingerprint and pending change signal before touching Plasma. If interrupted, it finalizes when the live file matches the original and can resume when it still matches the pre-write fingerprint. The backup is retired after success. The next first write captures a new original.
+**General → Undo Shisa’s file changes** first disables notification hiding for all apps through the existing settings authorization. Under the journal and KConfig locks the agent restores the original bytes and mode, or removes a file Shisa created. Later edits to that file are replaced. The operation saves its pre-write fingerprint and pending change signal before touching Plasma. If interrupted, the next refresh retires the backup when the live file matches the original. An explicit reset can resume when the file still matches the pre-write fingerprint. The next first write captures a new original.
 
 ### Plasma behavior
 
@@ -94,6 +96,8 @@ The script runs inside KWin, so its behavior is tested against a fake workspace 
 [Notification tests](../../crates/shisa-agent/src/notifications/tests.rs) use private copies of the configuration and the real KConfig editor. They cover conditional field recovery, first-file capture, damaged records, exact bytes and permissions, and a full reset that overwrites later edits. [Journal tests](../../crates/shisa-agent/src/notifications/state.rs) exercise slot publication, retirement and the read/write limits. The virtual KWin session checks concealment, normal restore, reset refusal while policy is enabled, and the KConfig signal signature and payload on the private session bus.
 
 The extracted Arch agent passed the virtual KWin and file-reset checks, including contention with Qt's lock and the parent-directory sync sequence. The installed undo was exercised in the live desktop session: notification hiding was cleared for every app, the backup and saved fields were retired, and the live file matched the preserved pre-undo copy byte for byte at mode 0600. See the [verification log](../testing.md#2026-11-29--undo-shisas-file-changes).
+
+The repository-audit package's isolated KWin session verified the same path with a GTK client: lock concealed the window, the restore panel brought it back through a new authentication request, the notification switches followed both locks, and the file-changes action restored the original notification file byte for byte. The actions were dispatched through AT-SPI rather than a physical pointer.
 
 The agent test `a_ticket_grant_holds_the_previous_color_until_its_window_returns` in [main.rs](../../crates/shisa-agent/src/main.rs) covers restoring one of two concealed apps, showing amber while the other app stays hidden, and returning to blue after the ticket expires. The mixed state still needs an installed Plasma Wayland check.
 
