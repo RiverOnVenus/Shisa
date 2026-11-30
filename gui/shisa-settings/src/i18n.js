@@ -83,26 +83,21 @@ const zh = {
   "general.timeout.unit": "秒 · 5 到 85",
   "general.custom": "自定义",
   "general.language.name": "语言",
-  "notificationRecovery.title": "文件改动",
-  "notificationRecovery.help.action":
-    "Shisa 会在这个文件里隐藏通知，撤销时只恢复它改过的字段。",
-  "notificationRecovery.help.file": "当前修改的文件：",
-  "notificationRecovery.help.absent":
-    "如果文件由 Shisa 创建，撤销后仍可能留下这个文件和空的应用分组。",
-  "notificationRecovery.action": "撤销通知更改",
-  "notificationRecovery.pending.count":
-    "Shisa 写入了 {count} 个应用的通知设置。",
-  "notificationRecovery.pending": "Shisa 仍保存着通知设置。",
-  "notificationRecovery.empty": "没有需要撤销的设置。",
-  "notificationRecovery.conflict":
+  "fileChanges.title": "文件改动",
+  "fileChanges.help": "撤销会关闭相关功能，并恢复仍由 Shisa 管理的设置。",
+  "fileChanges.notifications.name": "隐藏通知",
+  "fileChanges.notifications.count": "涉及 {count} 个应用",
+  "fileChanges.notifications.effects":
+    "关闭所有应用的通知隐藏，并恢复仍由 Shisa 管理的通知设置。",
+  "fileChanges.action": "撤销改动",
+  "fileChanges.empty": "没有需要撤销的改动。",
+  "fileChanges.conflict":
     "上次撤销中断后文件又发生了变化。当前文件已保留。",
-  "notificationRecovery.restored": "已撤销 Shisa 写入的设置。",
-  "notificationRecovery.error": "未能完成撤销。请稍后重试。",
-  "notificationRecovery.confirmTitle": "撤销通知更改？",
-  "notificationRecovery.effects":
-    "将关闭所有应用的「隐藏通知」，并恢复仍由 Shisa 隐藏的设置。其它设置、新应用的配置和文件本身都会保留。",
-  "notificationRecovery.cancel": "取消",
-  "notificationRecovery.confirm": "确认撤销",
+  "fileChanges.restored": "已撤销 Shisa 的改动。",
+  "fileChanges.error": "未能完成撤销。请稍后重试。",
+  "fileChanges.confirmTitle": "撤销改动？",
+  "fileChanges.cancel": "取消",
+  "fileChanges.confirm": "确认撤销",
 
   "diag.view": "查看最近启动",
   "diag.title": "诊断",
@@ -312,27 +307,23 @@ const en = {
   "general.timeout.unit": "seconds · 5 to 85",
   "general.custom": "Custom",
   "general.language.name": "Language",
-  "notificationRecovery.title": "File changes",
-  "notificationRecovery.help.action":
-    "Shisa hides notifications in this file. Undo restores only the fields it changed.",
-  "notificationRecovery.help.file": "Current file:",
-  "notificationRecovery.help.absent":
-    "If Shisa created the file, it may remain with empty app groups after undo.",
-  "notificationRecovery.action": "Undo notification changes",
-  "notificationRecovery.pending.count":
-    "Shisa wrote notification settings for {count} app.|Shisa wrote notification settings for {count} apps.",
-  "notificationRecovery.pending": "Shisa still holds notification settings.",
-  "notificationRecovery.empty": "There are no changes to undo.",
-  "notificationRecovery.conflict":
+  "fileChanges.title": "File changes",
+  "fileChanges.help":
+    "Undo turns off the affected features and restores settings still managed by Shisa.",
+  "fileChanges.notifications.name": "Notification hiding",
+  "fileChanges.notifications.count": "Affects {count} app|Affects {count} apps",
+  "fileChanges.notifications.effects":
+    "Turns off notification hiding for all apps and restores the notification settings still managed by Shisa.",
+  "fileChanges.action": "Undo changes",
+  "fileChanges.empty": "There are no changes to undo.",
+  "fileChanges.conflict":
     "The file changed after an interrupted restore. The current file was kept.",
-  "notificationRecovery.restored": "Shisa's changes have been undone.",
-  "notificationRecovery.error":
+  "fileChanges.restored": "Shisa's changes have been undone.",
+  "fileChanges.error":
     "Could not finish undoing the changes. Try again later.",
-  "notificationRecovery.confirmTitle": "Undo notification changes?",
-  "notificationRecovery.effects":
-    "This turns off notification hiding for every app and restores notification settings Shisa still holds off. Other settings, new app preferences, and the file itself are kept.",
-  "notificationRecovery.cancel": "Cancel",
-  "notificationRecovery.confirm": "Undo",
+  "fileChanges.confirmTitle": "Undo changes?",
+  "fileChanges.cancel": "Cancel",
+  "fileChanges.confirm": "Undo",
 
   "diag.view": "View recent launches",
   "diag.title": "Diagnostics",

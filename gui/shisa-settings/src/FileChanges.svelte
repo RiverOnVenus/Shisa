@@ -13,9 +13,6 @@
   let cancelButton = $state(null);
   let reading = false;
 
-  // The agent names the apps whose notification fields it still holds. The
-  // daemon's hiding list can make undo pending without a journal entry, so a
-  // missing list is not the same as zero affected apps.
   let pendingApps = $derived(status?.apps?.length ?? 0);
   // A conflict or an unreadable file disables the action, so the row must not
   // paint it as ready just because the daemon still reports hiding as on.
@@ -91,46 +88,41 @@
 
 <svelte:window onkeydown={keydown} onfocus={loadStatus} />
 
-<section class="set" bind:this={card}>
-  <div class="list">
-    <div class="prefrow">
-      <div class="who">
-        <div class="name-line">
-          <span class="name">{t("notificationRecovery.title")}</span>
-          {@render help("file-changes", t("notificationRecovery.title"), [
-            t("notificationRecovery.help.action"),
-            {
-              before: t("notificationRecovery.help.file"),
-              code: "$XDG_CONFIG_HOME/plasmanotifyrc",
-            },
-            t("notificationRecovery.help.absent"),
-          ])}
-        </div>
-        {#if status?.restorePhase === "conflict"}
-          <div class="sub bad">{t("notificationRecovery.conflict")}</div>
-        {:else if status && !status.undoPending}
-          <div class="sub" role="status">{restored ? t("notificationRecovery.restored") : t("notificationRecovery.empty")}</div>
-        {:else if status?.undoPending}
-          <div class="sub">
-            {pendingApps > 0
-              ? t("notificationRecovery.pending.count", { count: pendingApps })
-              : t("notificationRecovery.pending")}
-          </div>
-        {/if}
-        {#if actionError || statusError}
-          <div class="sub bad" role="status" title={actionError || statusError}>{t("notificationRecovery.error")}</div>
-        {/if}
-      </div>
-      <button
-        class="text action"
-        class:danger={canUndo && !working}
-        bind:this={actionButton}
-        disabled={working || !canUndo}
-        aria-expanded={confirming}
-        aria-controls={confirming ? "file-changes-confirm" : undefined}
-        onclick={start}
-      >{t("notificationRecovery.action")}</button>
+<section class="set" aria-labelledby="file-changes-title" bind:this={card}>
+  <header class="change-header">
+    <div class="name-line">
+      <h2 id="file-changes-title">{t("fileChanges.title")}</h2>
+      {@render help("file-changes", t("fileChanges.title"), [t("fileChanges.help")])}
     </div>
+    <button
+      class="text action"
+      bind:this={actionButton}
+      disabled={working || confirming || !canUndo}
+      aria-expanded={confirming}
+      aria-controls={confirming ? "file-changes-confirm" : undefined}
+      onclick={start}
+    >{t("fileChanges.action")}</button>
+  </header>
+  <div class="list change-panel">
+    <ul class="change-list">
+      <li class="change-row">
+        <div class="change-file">
+          <div class="change-name">{t("fileChanges.notifications.name")}</div>
+          <code>{status?.configPath ?? "$XDG_CONFIG_HOME/plasmanotifyrc"}</code>
+        </div>
+        {#if pendingApps > 0}
+          <span class="change-count">{t("fileChanges.notifications.count", { count: pendingApps })}</span>
+        {/if}
+      </li>
+    </ul>
+    {#if status?.restorePhase === "conflict"}
+      <div class="feedback bad" role="status">{t("fileChanges.conflict")}</div>
+    {:else if status && !status.undoPending}
+      <div class="feedback" role="status">{restored ? t("fileChanges.restored") : t("fileChanges.empty")}</div>
+    {/if}
+    {#if actionError || statusError}
+      <div class="feedback bad" role="status" title={actionError || statusError}>{t("fileChanges.error")}</div>
+    {/if}
     {#if confirming}
       <div
         class="confirm"
@@ -138,11 +130,11 @@
         role="group"
         aria-labelledby="file-changes-confirm-title"
       >
-        <h3 id="file-changes-confirm-title">{t("notificationRecovery.confirmTitle")}</h3>
-        <p>{t("notificationRecovery.effects")}</p>
+        <h3 id="file-changes-confirm-title">{t("fileChanges.confirmTitle")}</h3>
+        <p>{t("fileChanges.notifications.effects")}</p>
         <div class="actions">
-          <button class="text" bind:this={cancelButton} disabled={working} onclick={cancel}>{t("notificationRecovery.cancel")}</button>
-          <button class="text action danger" disabled={working} onclick={apply}>{t("notificationRecovery.confirm")}</button>
+          <button class="text" bind:this={cancelButton} disabled={working} onclick={cancel}>{t("fileChanges.cancel")}</button>
+          <button class="text action danger" disabled={working} onclick={apply}>{t("fileChanges.confirm")}</button>
         </div>
       </div>
     {/if}
@@ -150,11 +142,93 @@
 </section>
 
 <style>
-  /* The confirmation reads as a danger zone without turning the whole card
-     red: a red-tinted top rule and a very light wash carry the warning. */
+  section {
+    margin-bottom: 12px;
+  }
+
+  .change-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    padding-inline: 2px;
+  }
+
+  h2 {
+    margin: 0;
+    color: var(--fg);
+    font-size: var(--text-lg);
+    font-weight: 600;
+  }
+
+  .list.change-panel {
+    border-radius: 8px;
+  }
+
+  .change-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .change-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    padding: 10px 14px;
+  }
+
+  .feedback {
+    border-top: 1px solid var(--line-2);
+  }
+
+  .change-file {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+
+  .change-name {
+    font-weight: 500;
+  }
+
+  code {
+    display: block;
+    margin-top: 2px;
+    font: var(--text-sm)/1.45 var(--code);
+    color: var(--muted);
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+
+  .change-count,
+  .feedback {
+    color: var(--muted);
+    font-size: var(--text-sm);
+  }
+
+  .change-count {
+    margin-inline-start: auto;
+    white-space: nowrap;
+  }
+
+  .feedback {
+    padding: 6px 14px;
+  }
+
+  .feedback.bad {
+    color: color-mix(in srgb, var(--red) 72%, var(--fg));
+  }
+
+  .text {
+    border-radius: 5px;
+  }
+
   .confirm {
     padding: 12px 16px 13px;
     border-top: 1px solid color-mix(in srgb, var(--red) 22%, var(--line));
+    border-radius: 0 0 7px 7px;
     background: color-mix(in srgb, var(--red) 3.5%, var(--card));
   }
 

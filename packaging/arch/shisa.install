@@ -79,7 +79,7 @@ EOT
 
 pre_remove() {
     cat <<'EOT'
-Before removing Shisa, choose "Undo Shisa's file changes" in General.
+Before removing Shisa, open General → File changes and choose "Undo changes".
 
 You can stop the services before removing:
 

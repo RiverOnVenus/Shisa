@@ -432,14 +432,14 @@ test("undo confirms once and can be retried after a failure", async () => {
     [...document.querySelectorAll("button")].find(
       (element) => element.textContent.trim() === text,
     );
-  const undoChanges = "Undo notification changes";
+  const undoChanges = "Undo changes";
   await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
   button(undoChanges).click();
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain(`${undoChanges}?`),
   );
   expect(document.body.textContent).toContain(
-    "Other settings, new app preferences, and the file itself are kept.",
+    "Turns off notification hiding for all apps and restores the notification settings still managed by Shisa.",
   );
   expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
     false,
@@ -475,15 +475,17 @@ test("the undo action is disabled when hiding is off and there are no changes", 
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("没有需要撤销的设置"),
+    expect(document.body.textContent).toContain("没有需要撤销的改动"),
   );
   const button = [...document.querySelectorAll("button")].find(
-    (element) => element.textContent.trim() === "撤销通知更改",
+    (element) => element.textContent.trim() === "撤销改动",
   );
   expect(button.disabled).toBe(true);
+  expect(document.querySelector('[aria-labelledby="file-changes-title"] code')?.textContent)
+    .toBe("$XDG_CONFIG_HOME/plasmanotifyrc");
 });
 
-test("the pending row names how many apps Shisa still holds", async () => {
+test("the file row shows the affected app count separately", async () => {
   state.notificationStatus = {
     undoPending: true,
     restorePhase: "none",
@@ -492,9 +494,7 @@ test("the pending row names how many apps Shisa still holds", async () => {
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain(
-      "Shisa 写入了 3 个应用的通知设置。",
-    ),
+    expect(document.querySelector(".change-count")?.textContent).toBe("涉及 3 个应用"),
   );
 });
 
@@ -507,7 +507,7 @@ test("Escape closes the undo confirmation without restoring", async () => {
     [...document.querySelectorAll("button")].find(
       (element) => element.textContent.trim() === text,
     );
-  const undoChanges = "Undo notification changes";
+  const undoChanges = "Undo changes";
   await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
   button(undoChanges).click();
   await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
@@ -531,7 +531,7 @@ test("undo can turn off notification hiding before it has written any fields", a
     [...document.querySelectorAll("button")].find(
       (element) => element.textContent.trim() === text,
     );
-  const undoChanges = "Undo notification changes";
+  const undoChanges = "Undo changes";
   await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
   button(undoChanges).click();
   await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
@@ -540,24 +540,46 @@ test("undo can turn off notification hiding before it has written any fields", a
   expect(state.hideNotifications).toBe(false);
 });
 
-test("file undo help names notification hiding and the changed file", async () => {
-  state.notificationStatus = { undoPending: true, restorePhase: "none" };
+test.each([
+  ["zh-CN", "文件改动", "隐藏通知", "撤销改动"],
+  ["en", "File changes", "Notification hiding", "Undo changes"],
+])(
+  "file changes list the feature and path inline in %s",
+  async (locale, title, feature, action) => {
+    const configPath = "/home/test/custom config/plasmanotifyrc";
+    state.notificationStatus = {
+      undoPending: true,
+      restorePhase: "none",
+      configPath,
+    };
+    await render(locale);
+    document.querySelector(".side-foot button.row").click();
+    await vi.waitFor(() => {
+      const section = document.querySelector('[aria-labelledby="file-changes-title"]');
+      const row = section?.querySelector("li");
+      expect(section?.querySelector("h2")?.textContent).toBe(title);
+      expect(row?.querySelector("code")?.textContent).toBe(configPath);
+      expect(row.textContent).toContain(feature);
+      expect(section.querySelector("header button.action")?.textContent.trim()).toBe(action);
+    });
+  },
+);
+
+test("file changes help explains undo even when there are no changes", async () => {
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
-  let trigger = null;
-  await vi.waitFor(() => {
-    trigger = document.querySelector('[aria-controls="help-file-changes"]');
-    expect(trigger).not.toBeNull();
+  const help = await vi.waitFor(() => {
+    const popup = document.getElementById("help-file-changes");
+    expect(popup?.hidden).toBe(true);
+    return popup;
   });
+  const trigger = document.querySelector('[aria-controls="help-file-changes"]');
   trigger.click();
-  const help = document.querySelector("#help-file-changes");
   await vi.waitFor(() => expect(help.hidden).toBe(false));
-  expect(help.textContent).toContain("隐藏通知");
-  expect(help.textContent).toContain("$XDG_CONFIG_HOME/plasmanotifyrc");
-  trigger.dispatchEvent(
-    new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }),
-  );
+  expect(help.textContent).toContain("撤销会关闭相关功能");
+  trigger.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
   await vi.waitFor(() => expect(help.hidden).toBe(true));
+  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(false);
 });
 
 test("a marking failure shows without opening the diagnostics fold", async () => {

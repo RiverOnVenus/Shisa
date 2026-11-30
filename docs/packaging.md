@@ -125,7 +125,7 @@ The libalpm hook marks a replaced protected file's new inode during the transact
 
 `/etc/shisa` and `/etc/shisa/users` are created by `shisad.service` at startup, not by the install script. Uninstall keeps both, plus the `shisa-lock` account. Remove them by hand if needed. The old `/etc/pam.d/shisa` is no longer part of the package. A modified copy is left as `.pacsave` and `post_upgrade` only warns about it.
 
-Before uninstalling, use **Undo notification changes** in General. The Arch, Fedora, and Debian removal hooks print the instruction. Run it while the settings app and shisad are still installed.
+Before uninstalling, use **Undo changes** in **General → File changes**. The Arch, Fedora, and Debian removal hooks print the instruction. Run it while the settings app and shisad are still installed.
 
 ## Dependency advisories
 

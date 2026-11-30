@@ -71,8 +71,12 @@ impl Plasma {
         Self { dir }
     }
 
+    pub(super) fn path(&self) -> PathBuf {
+        self.dir.join(CONFIG_FILE)
+    }
+
     pub fn read(&self) -> io::Result<Image> {
-        Image::read(&self.dir.join(CONFIG_FILE))
+        Image::read(&self.path())
     }
 
     pub fn lock(&self) -> io::Result<ConfigLock> {
@@ -142,7 +146,7 @@ impl Plasma {
 
     pub fn replace(&self, image: &Image, _lock: &ConfigLock) -> io::Result<()> {
         check_size(&image.bytes)?;
-        let path = self.dir.join(CONFIG_FILE);
+        let path = self.path();
         let mode = image
             .mode
             .ok_or_else(|| invalid("missing permissions for the staged plasmanotifyrc"))?;

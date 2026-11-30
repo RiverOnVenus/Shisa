@@ -150,12 +150,12 @@ test("translations fill parameters and choose the plural form", () => {
   assert.equal(en("restore.windows", { count: 1 }), "1 window");
   assert.equal(en("restore.windows", { count: 3 }), "3 windows");
   assert.equal(
-    en("notificationRecovery.pending.count", { count: 1 }),
-    "Shisa wrote notification settings for 1 app.",
+    en("fileChanges.notifications.count", { count: 1 }),
+    "Affects 1 app",
   );
   assert.equal(
-    en("notificationRecovery.pending.count", { count: 3 }),
-    "Shisa wrote notification settings for 3 apps.",
+    en("fileChanges.notifications.count", { count: 3 }),
+    "Affects 3 apps",
   );
   assert.equal(
     en("diag.uptime", { duration: "5 min", reloaded: "2 min ago" }),
