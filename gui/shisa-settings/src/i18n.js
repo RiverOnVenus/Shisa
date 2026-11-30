@@ -83,17 +83,24 @@ const zh = {
   "general.timeout.unit": "秒 · 5 到 85",
   "general.custom": "自定义",
   "general.language.name": "语言",
-  "notificationRecovery.title": "撤销 Shisa 的文件改动",
-  "notificationRecovery.help.action": "关闭所有应用的「隐藏通知」，并撤销仍由 Shisa 隐藏的通知设置。",
+  "notificationRecovery.title": "文件改动",
+  "notificationRecovery.help.action":
+    "Shisa 会在这个文件里隐藏通知，撤销时只恢复它改过的字段。",
   "notificationRecovery.help.file": "当前修改的文件：",
-  "notificationRecovery.help.absent": "如果文件由 Shisa 创建，撤销后仍可能留下这个文件和空的应用分组。",
-  "notificationRecovery.action": "撤销 Shisa 写入的通知设置",
-  "notificationRecovery.empty": "隐藏通知已关闭，没有待撤销的设置。",
-  "notificationRecovery.conflict": "上次恢复中断后文件又发生了变化。当前文件已保留。",
-  "notificationRecovery.restored": "隐藏通知已关闭，待撤销的设置已处理。",
+  "notificationRecovery.help.absent":
+    "如果文件由 Shisa 创建，撤销后仍可能留下这个文件和空的应用分组。",
+  "notificationRecovery.action": "撤销通知更改",
+  "notificationRecovery.pending.count":
+    "Shisa 写入了 {count} 个应用的通知设置。",
+  "notificationRecovery.pending": "Shisa 仍保存着通知设置。",
+  "notificationRecovery.empty": "没有需要撤销的设置。",
+  "notificationRecovery.conflict":
+    "上次撤销中断后文件又发生了变化。当前文件已保留。",
+  "notificationRecovery.restored": "已撤销 Shisa 写入的设置。",
   "notificationRecovery.error": "未能完成撤销。请稍后重试。",
-  "notificationRecovery.confirmTitle": "撤销 Shisa 写入的通知设置？",
-  "notificationRecovery.effects": "将关闭所有应用的「隐藏通知」，并撤销仍由 Shisa 隐藏的通知设置。其它设置和新应用的配置会保留。",
+  "notificationRecovery.confirmTitle": "撤销通知更改？",
+  "notificationRecovery.effects":
+    "将关闭所有应用的「隐藏通知」，并恢复仍由 Shisa 隐藏的设置。其它设置、新应用的配置和文件本身都会保留。",
   "notificationRecovery.cancel": "取消",
   "notificationRecovery.confirm": "确认撤销",
 
@@ -140,7 +147,8 @@ const zh = {
   "app.relock.note": "可从恢复面板或应用自己的托盘图标恢复窗口。",
   "app.relock.authOnly": "免密时长为「每次认证」时，恢复窗口需要重新认证。",
   "app.notifications.name": "窗口隐藏时也隐藏通知",
-  "app.notifications.help": "窗口隐藏期间，通知弹窗、通知历史和任务栏徽标也隐藏。",
+  "app.notifications.help":
+    "窗口隐藏期间，通知弹窗、通知历史和任务栏徽标也隐藏。",
   "app.notifications.note": "窗口恢复后，隐藏的通知会重新出现在通知历史里。",
   "app.notifications.warn": "勿扰模式下，新通知仍会进入通知历史。",
   "app.advanced": "高级设置与保护范围",
@@ -160,7 +168,8 @@ const zh = {
   "app.coverage.name": "保护范围",
   "app.paths.name": "启动入口",
   "app.paths.noneEffective": "当前没有路径在生效。",
-  "app.windows.note": "锁定受保护应用时会隐藏窗口并收回认证。同账号的程序可以绕过窗口隐藏。",
+  "app.windows.note":
+    "锁定受保护应用时会隐藏窗口并收回认证。同账号的程序可以绕过窗口隐藏。",
   "app.coverage.empty": "没有从 desktop 文件解析到可保护的入口。",
   "app.none": "选择左侧的应用",
   "app.addPath.absolute": "保护路径要写绝对路径，例如 /usr/bin/程序。",
@@ -294,7 +303,8 @@ const en = {
 
   "general.grace.name": "Default grace period",
   "general.clear.name": "Revoke authorization on screen lock",
-  "general.clear.note": "Screen lock also hides protected windows when enabled.",
+  "general.clear.note":
+    "Screen lock also hides protected windows when enabled.",
   "general.timeout.name": "Authentication timeout",
   "general.timeout.note":
     "A timeout refuses the launch. On Arch, the default is a 10-minute app-lock pause after three failures, which can include cancellations and timeouts. Login is unaffected. With pam_faillock, clear the pause by running",
@@ -302,17 +312,25 @@ const en = {
   "general.timeout.unit": "seconds · 5 to 85",
   "general.custom": "Custom",
   "general.language.name": "Language",
-  "notificationRecovery.title": "Undo Shisa’s file changes",
-  "notificationRecovery.help.action": "Turn off notification hiding for every app and restore notification settings that Shisa still holds off.",
+  "notificationRecovery.title": "File changes",
+  "notificationRecovery.help.action":
+    "Shisa hides notifications in this file. Undo restores only the fields it changed.",
   "notificationRecovery.help.file": "Current file:",
-  "notificationRecovery.help.absent": "If Shisa created the file, it may remain with empty app groups after undo.",
+  "notificationRecovery.help.absent":
+    "If Shisa created the file, it may remain with empty app groups after undo.",
   "notificationRecovery.action": "Undo notification changes",
-  "notificationRecovery.empty": "Notification hiding is off. There are no changes to undo.",
-  "notificationRecovery.conflict": "The file changed after an interrupted restore. The current file was kept.",
-  "notificationRecovery.restored": "Notification hiding is off. Outstanding changes have been handled.",
-  "notificationRecovery.error": "Could not finish undoing the changes. Try again later.",
+  "notificationRecovery.pending.count":
+    "Shisa wrote notification settings for {count} app.|Shisa wrote notification settings for {count} apps.",
+  "notificationRecovery.pending": "Shisa still holds notification settings.",
+  "notificationRecovery.empty": "There are no changes to undo.",
+  "notificationRecovery.conflict":
+    "The file changed after an interrupted restore. The current file was kept.",
+  "notificationRecovery.restored": "Shisa's changes have been undone.",
+  "notificationRecovery.error":
+    "Could not finish undoing the changes. Try again later.",
   "notificationRecovery.confirmTitle": "Undo notification changes?",
-  "notificationRecovery.effects": "This turns off notification hiding for every app and restores notification settings that Shisa still holds off. Other settings and new app preferences are kept.",
+  "notificationRecovery.effects":
+    "This turns off notification hiding for every app and restores notification settings Shisa still holds off. Other settings, new app preferences, and the file itself are kept.",
   "notificationRecovery.cancel": "Cancel",
   "notificationRecovery.confirm": "Undo",
 
@@ -360,7 +378,8 @@ const en = {
     "{count} protected path does not take effect, so launch gating is incomplete.|{count} protected paths do not take effect, so launch gating is incomplete.",
   "app.grace.name": "Grace period",
   "app.relock.name": "Hide when focus is lost",
-  "app.relock.help": "Hides the window when it loses focus and keeps the app authorization.",
+  "app.relock.help":
+    "Hides the window when it loses focus and keeps the app authorization.",
   "app.relock.warn":
     "Restore without a password during the grace period. Lock protected apps before lending your desktop.",
   "app.relock.note":

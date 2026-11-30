@@ -73,10 +73,24 @@ vi.mock("@tauri-apps/api/core", () => ({
         state.hideNotifications = args.on;
         return null;
       case "notification_status":
-        return state.notificationStatus ?? { undoPending: state.hideNotifications, restorePhase: "none" };
+        return (
+          state.notificationStatus ?? {
+            undoPending: state.hideNotifications,
+            restorePhase: "none",
+          }
+        );
       case "undo_file_changes":
-        if (state.notificationRestoreError) throw state.notificationRestoreError;
+        if (state.notificationRestoreError)
+          throw state.notificationRestoreError;
         state.hideNotifications = false;
+        // The agent drops its saved fields, so the next status read is the
+        // post-undo one rather than the snapshot from before the click.
+        if (state.notificationStatus) {
+          state.notificationStatus = {
+            undoPending: false,
+            restorePhase: "none",
+          };
+        }
         return null;
       case "resolve_app":
         return args.appId === "org.kde.dolphin"
@@ -192,11 +206,14 @@ test("renders the installed apps and the daemon state", async () => {
 
 test("a global lock shows the shell's summary in the window language", async () => {
   await render("zh-CN");
-  const lockButton = () => document.querySelector('button[aria-label="锁定受保护应用"]');
+  const lockButton = () =>
+    document.querySelector('button[aria-label="锁定受保护应用"]');
   await vi.waitFor(() => expect(lockButton()?.disabled).toBe(false));
   lockButton().click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("启动已上锁，已收起 2/2 个受保护窗口"),
+    expect(document.body.textContent).toContain(
+      "启动已上锁，已收起 2/2 个受保护窗口",
+    ),
   );
   expect(calls).toContainEqual(["lock", { appId: "", language: "zh-CN" }]);
 });
@@ -411,28 +428,41 @@ test("undo confirms once and can be retried after a failure", async () => {
   await render();
   state.agentOnline = false;
   document.querySelector(".side-foot button.row").click();
-  const button = (text) => [...document.querySelectorAll("button")].find(
-    (element) => element.textContent.trim() === text,
-  );
+  const button = (text) =>
+    [...document.querySelectorAll("button")].find(
+      (element) => element.textContent.trim() === text,
+    );
   const undoChanges = "Undo notification changes";
   await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
   button(undoChanges).click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain(`${undoChanges}?`));
-  expect(document.body.textContent).toContain("Other settings and new app preferences are kept.");
-  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(false);
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(`${undoChanges}?`),
+  );
+  expect(document.body.textContent).toContain(
+    "Other settings, new app preferences, and the file itself are kept.",
+  );
+  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
+    false,
+  );
   button("Cancel").click();
   await vi.waitFor(() => expect(button("Undo")).toBeUndefined());
   button(undoChanges).click();
   await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
   state.notificationRestoreError = "notification settings changed";
   button("Undo").click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Try again later."));
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Try again later."),
+  );
   expect(button("Undo")).toBeUndefined();
   state.notificationRestoreError = null;
   button(undoChanges).click();
   await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
   button("Undo").click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Notification hiding is off. Outstanding changes have been handled."));
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "Shisa's changes have been undone.",
+    ),
+  );
   expect(state.hideNotifications).toBe(false);
   expect(calls.filter(([command]) => command === "undo_file_changes")).toEqual([
     ["undo_file_changes", undefined],
@@ -444,20 +474,63 @@ test("the undo action is disabled when hiding is off and there are no changes", 
   state.notificationStatus = { undoPending: false, restorePhase: "none" };
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("没有待撤销的设置"));
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("没有需要撤销的设置"),
+  );
   const button = [...document.querySelectorAll("button")].find(
-    (element) => element.textContent.trim() === "撤销 Shisa 写入的通知设置",
+    (element) => element.textContent.trim() === "撤销通知更改",
   );
   expect(button.disabled).toBe(true);
+});
+
+test("the pending row names how many apps Shisa still holds", async () => {
+  state.notificationStatus = {
+    undoPending: true,
+    restorePhase: "none",
+    apps: ["org.kde.kate", "org.kde.dolphin", "org.example.notes"],
+  };
+  await render("zh-CN");
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "Shisa 写入了 3 个应用的通知设置。",
+    ),
+  );
+});
+
+test("Escape closes the undo confirmation without restoring", async () => {
+  state.hideNotifications = true;
+  state.notificationStatus = { undoPending: true, restorePhase: "none" };
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  const button = (text) =>
+    [...document.querySelectorAll("button")].find(
+      (element) => element.textContent.trim() === text,
+    );
+  const undoChanges = "Undo notification changes";
+  await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
+  button(undoChanges).click();
+  await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
+  document
+    .querySelector("#file-changes-confirm")
+    .dispatchEvent(
+      new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }),
+    );
+  await vi.waitFor(() => expect(button("Undo")).toBeUndefined());
+  expect(button(undoChanges)?.disabled).toBe(false);
+  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
+    false,
+  );
 });
 
 test("undo can turn off notification hiding before it has written any fields", async () => {
   state.hideNotifications = true;
   await render();
   document.querySelector(".side-foot button.row").click();
-  const button = (text) => [...document.querySelectorAll("button")].find(
-    (element) => element.textContent.trim() === text,
-  );
+  const button = (text) =>
+    [...document.querySelectorAll("button")].find(
+      (element) => element.textContent.trim() === text,
+    );
   const undoChanges = "Undo notification changes";
   await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(false));
   button(undoChanges).click();
@@ -481,7 +554,9 @@ test("file undo help names notification hiding and the changed file", async () =
   await vi.waitFor(() => expect(help.hidden).toBe(false));
   expect(help.textContent).toContain("隐藏通知");
   expect(help.textContent).toContain("$XDG_CONFIG_HOME/plasmanotifyrc");
-  trigger.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+  trigger.dispatchEvent(
+    new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }),
+  );
   await vi.waitFor(() => expect(help.hidden).toBe(true));
 });
 
@@ -511,7 +586,9 @@ test("a marking failure shows without opening the diagnostics fold", async () =>
   );
   const fold = card.querySelector("details");
   expect(fold.open).toBe(false);
-  expect(fold.querySelector("summary").textContent).toContain("Some paths could not be marked");
+  expect(fold.querySelector("summary").textContent).toContain(
+    "Some paths could not be marked",
+  );
 });
 
 test("choosing a language saves it and retitles the window", async () => {
@@ -621,11 +698,15 @@ test("an app with no launch entry cannot be protected", async () => {
 test("the notification switch turns the option on for the selected app", async () => {
   await render();
   const toggle = () =>
-    document.querySelector('button[role="switch"][aria-label="Hide notifications with windows"]');
+    document.querySelector(
+      'button[role="switch"][aria-label="Hide notifications with windows"]',
+    );
   const helpButton = () =>
     document.querySelector('button[aria-controls="help-notifications"]');
   const help = () => document.getElementById("help-notifications");
-  await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("false"));
+  await vi.waitFor(() =>
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
+  );
   expect(document.body.textContent).not.toContain("during Do Not Disturb");
   expect(helpButton()).toBeNull();
   toggle().click();
@@ -636,7 +717,9 @@ test("the notification switch turns the option on for the selected app", async (
     ]),
   );
   // The page reads the option back from the daemon after the change.
-  await vi.waitFor(() => expect(toggle()?.getAttribute("aria-checked")).toBe("true"));
+  await vi.waitFor(() =>
+    expect(toggle()?.getAttribute("aria-checked")).toBe("true"),
+  );
   await vi.waitFor(() => expect(helpButton()).not.toBeNull());
   expect(help().hidden).toBe(true);
   expect(document.body.textContent).toContain("during Do Not Disturb");
@@ -658,23 +741,41 @@ test("app help symbols appear only for enabled features", async () => {
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain("Hide when focus is lost"),
   );
-  expect(document.querySelector('button[aria-controls="help-relock"]')).toBeNull();
-  expect(document.querySelector('button[aria-controls="help-notifications"]')).toBeNull();
+  expect(
+    document.querySelector('button[aria-controls="help-relock"]'),
+  ).toBeNull();
+  expect(
+    document.querySelector('button[aria-controls="help-notifications"]'),
+  ).toBeNull();
 });
 
 test("the app fold shows each path once and keeps incomplete coverage visible", async () => {
   state.listReads.push([
-    ["org.kde.kate", true, ["/usr/bin/kate", "/missing/kate"], ["/usr/bin/kate"]],
+    [
+      "org.kde.kate",
+      true,
+      ["/usr/bin/kate", "/missing/kate"],
+      ["/usr/bin/kate"],
+    ],
   ]);
   state.configReads.push([300, false, true, 60]);
   await render();
-  await vi.waitFor(() => expect(document.body.textContent).toContain("Advanced settings and coverage"));
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "Advanced settings and coverage",
+    ),
+  );
   const fold = document.querySelector("details.advanced");
   expect(fold.open).toBe(false);
-  expect(document.querySelector(".app-head").textContent).toContain("launch gating is incomplete");
-  const relock = [...document.querySelectorAll(".prefrow")]
-    .find((row) => row.textContent.includes("Hide when focus is lost"));
-  const relockHelp = relock.querySelector('button[aria-controls="help-relock"]');
+  expect(document.querySelector(".app-head").textContent).toContain(
+    "launch gating is incomplete",
+  );
+  const relock = [...document.querySelectorAll(".prefrow")].find((row) =>
+    row.textContent.includes("Hide when focus is lost"),
+  );
+  const relockHelp = relock.querySelector(
+    'button[aria-controls="help-relock"]',
+  );
   const relockPopup = document.getElementById("help-relock");
   expect(relockHelp).not.toBeNull();
   expect(relockPopup.hidden).toBe(true);
@@ -708,13 +809,20 @@ test("settings search opens the timeout rules when their contents match", async 
 test("timeout rules open on hover or click and dismiss outside or with Escape", async () => {
   await render();
   document.querySelector(".side-foot button.row").click();
-  await vi.waitFor(() => expect(document.getElementById("help-timeout")).not.toBeNull());
+  await vi.waitFor(() =>
+    expect(document.getElementById("help-timeout")).not.toBeNull(),
+  );
   const help = document.getElementById("help-timeout");
   const trigger = document.querySelector('[aria-controls="help-timeout"]');
   const wrapper = trigger.parentElement;
   const hover = () =>
-    wrapper.dispatchEvent(new PointerEvent("pointerenter", { pointerType: "mouse" }));
-  const leave = () => wrapper.dispatchEvent(new PointerEvent("pointerleave", { pointerType: "mouse" }));
+    wrapper.dispatchEvent(
+      new PointerEvent("pointerenter", { pointerType: "mouse" }),
+    );
+  const leave = () =>
+    wrapper.dispatchEvent(
+      new PointerEvent("pointerleave", { pointerType: "mouse" }),
+    );
   const outside = document.getElementById("timeout-label");
 
   hover();
@@ -725,14 +833,18 @@ test("timeout rules open on hover or click and dismiss outside or with Escape", 
   hover();
   trigger.click();
   leave();
-  await vi.waitFor(() => expect(trigger.getAttribute("aria-expanded")).toBe("true"));
+  await vi.waitFor(() =>
+    expect(trigger.getAttribute("aria-expanded")).toBe("true"),
+  );
   expect(document.querySelectorAll(".hint-pop:not([hidden])")).toHaveLength(1);
   outside.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   await vi.waitFor(() => expect(help.hidden).toBe(true));
 
   trigger.click();
   await vi.waitFor(() => expect(help.hidden).toBe(false));
-  trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  trigger.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+  );
   await vi.waitFor(() => expect(help.hidden).toBe(true));
 });
 
@@ -745,7 +857,9 @@ test("app help symbols show one popup and close on an outside click", async () =
     expect(node).not.toBeNull();
     return node;
   });
-  const notifications = document.querySelector('button[aria-controls="help-notifications"]');
+  const notifications = document.querySelector(
+    'button[aria-controls="help-notifications"]',
+  );
   const relockPopup = document.getElementById("help-relock");
   const notificationPopup = document.getElementById("help-notifications");
   expect(relockPopup.hidden).toBe(true);
@@ -756,9 +870,9 @@ test("app help symbols show one popup and close on an outside click", async () =
   notifications.click();
   await vi.waitFor(() => expect(notificationPopup.hidden).toBe(false));
   expect(relockPopup.hidden).toBe(true);
-  document.querySelector(".app-head").dispatchEvent(
-    new PointerEvent("pointerdown", { bubbles: true }),
-  );
+  document
+    .querySelector(".app-head")
+    .dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
   await vi.waitFor(() => {
     expect(relockPopup.hidden).toBe(true);
     expect(notificationPopup.hidden).toBe(true);
