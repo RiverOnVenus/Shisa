@@ -32,6 +32,9 @@ type R<T> = Result<T, String>;
 struct NotificationStatus {
     undo_pending: bool,
     restore_phase: String,
+    // The apps whose notification fields Shisa still holds. The row names the
+    // count so the user can judge the scope before confirming.
+    apps: Vec<String>,
     config_error: Option<String>,
 }
 
