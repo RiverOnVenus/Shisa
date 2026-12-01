@@ -102,6 +102,37 @@ Shisa 不修改桌面入口、应用二进制、进程和应用数据。它的�
 
 完整清单见[威胁模型](docs/architecture.md#threat-model)。
 
+## 卸载
+
+卸载前打开 **Shisa 设置 → 通用 → 文件改动**，点「撤销改动」，恢复 Shisa 改过的通知设置。
+
+先停服务，再用包管理器卸载：
+
+```sh
+systemctl --user disable --now shisa-agent.service
+sudo systemctl disable --now shisad.service
+
+# Arch Linux
+sudo pacman -Rns shisa
+
+# Fedora
+sudo dnf remove shisa
+
+# Debian 或 Ubuntu
+sudo apt purge shisa
+```
+
+包会留下 `/etc/shisa`、`shisa-lock` 账号和用户状态。需要彻底清理时再执行：
+
+```sh
+sudo rm -rf /etc/shisa
+sudo userdel shisa-lock
+rm -rf ~/.config/shisa
+rm -rf ~/.local/state/shisa
+```
+
+`/etc/shisa` 是 shisad 的 root 策略目录，`shisa-lock` 是 polkit 认证账号。两者都在运行期创建，不归包管理器管，所以卸载后仍然存在。
+
 ## 开发
 
 运行 `cargo test --workspace` 检查 Rust 工作区。构建设置程序时，先在 `gui/shisa-settings` 运行 `npm ci` 和 `npm run build`，再在 `gui/shisa-settings/src-tauri` 运行 `cargo build --release --features custom-protocol`。

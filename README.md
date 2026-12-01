@@ -102,6 +102,37 @@ Shisa leaves desktop entries, app binaries, processes, and app data untouched. I
 
 See the [threat model](docs/architecture.md#threat-model) for the full list.
 
+## Uninstall
+
+Before removing the package, open **Shisa Settings → General → File changes** and choose **Undo changes**. It restores the notification settings Shisa changed.
+
+Stop the services and remove the package:
+
+```sh
+systemctl --user disable --now shisa-agent.service
+sudo systemctl disable --now shisad.service
+
+# Arch Linux
+sudo pacman -Rns shisa
+
+# Fedora
+sudo dnf remove shisa
+
+# Debian or Ubuntu
+sudo apt purge shisa
+```
+
+The package leaves `/etc/shisa`, the `shisa-lock` account, and user state behind. To remove them too:
+
+```sh
+sudo rm -rf /etc/shisa
+sudo userdel shisa-lock
+rm -rf ~/.config/shisa
+rm -rf ~/.local/state/shisa
+```
+
+`/etc/shisa` holds the root-owned policy, and `shisa-lock` is the polkit account. Both are created at runtime, so the package manager does not own or remove them.
+
 ## Development
 
 Run `cargo test --workspace` to check the Rust workspace. To build the settings app, run `npm ci` and `npm run build` in `gui/shisa-settings`, then `cargo build --release --features custom-protocol` in `gui/shisa-settings/src-tauri`.
