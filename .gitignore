@@ -25,5 +25,8 @@ gui/shisa-settings/node_modules/
 gui/shisa-settings/dist/
 gui/shisa-settings/src-tauri/gen/
 
+# Property-test failure seeds
+proptest-regressions/
+
 # Editor and tooling scratch
 .alma-snapshots/

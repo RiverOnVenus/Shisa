@@ -847,6 +847,7 @@ dependencies = [
  "futures-channel",
  "ksni",
  "libc",
+ "proptest",
  "serde",
  "sha2",
  "shisa-core",
@@ -862,6 +863,7 @@ name = "shisa-cli"
 version = "0.1.12"
 dependencies = [
  "libc",
+ "proptest",
  "shisa-core",
  "zbus",
 ]
@@ -873,6 +875,7 @@ dependencies = [
  "libc",
  "proptest",
  "serde",
+ "tempfile",
  "toml",
  "zbus",
 ]

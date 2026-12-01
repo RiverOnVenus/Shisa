@@ -1,6 +1,9 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+use proptest::prelude::*;
+
+use super::plasma::Groups;
 use super::state::PendingRestore;
 use super::*;
 
@@ -429,4 +432,54 @@ fn a_user_edit_after_an_interrupted_concealment_is_left_alone() {
         fixture.current().groups().unwrap()["chat"]["ShowPopups"],
         "true"
     );
+}
+
+fn recordable_value() -> impl Strategy<Value = String> {
+    prop_oneof![
+        prop::sample::select(vec![
+            "true", "false", "1", "0", "yes", "no", "on", "off", "True", "False", "YES", "NO",
+            "On", "Off",
+        ])
+        .prop_map(str::to_owned),
+        proptest::string::string_regex("[A-Za-z0-9]{1,16}").unwrap(),
+    ]
+}
+
+proptest! {
+    /// A refresh while an app stays hidden used to turn a switch the user had
+    /// changed back off, and the restore then brought back the older value.
+    /// Only a field that still holds Shisa's own `false` may be restored.
+    #[test]
+    fn a_restore_never_overwrites_a_value_the_user_changed(
+        original in prop::option::of(recordable_value()),
+        current in prop_oneof![
+            Just(HIDDEN.to_owned()),
+            recordable_value(),
+        ],
+    ) {
+        let original = Original::from_value(original);
+        let apps = BTreeMap::from([(
+            "chat".to_owned(),
+            BTreeMap::from([("ShowPopups".to_owned(), original.clone())]),
+        )]);
+        let groups: Groups = BTreeMap::from([(
+            "chat".to_owned(),
+            BTreeMap::from([("ShowPopups".to_owned(), current.clone())]),
+        )]);
+        let (restored, edits) = field_plan(&apps, &groups, |_| true);
+        prop_assert_eq!(restored, vec!["chat".to_owned()]);
+        match edits.get("chat").and_then(|fields| fields.get("ShowPopups")) {
+            None => {
+                prop_assert!(
+                    !(current == HIDDEN && original.value() != Some(HIDDEN)),
+                    "a hidden field with a different original must be restored"
+                );
+            }
+            Some(value) => {
+                prop_assert_eq!(current.as_str(), HIDDEN);
+                prop_assert_ne!(original.value(), Some(HIDDEN));
+                prop_assert_eq!(value.as_deref(), original.value());
+            }
+        }
+    }
 }

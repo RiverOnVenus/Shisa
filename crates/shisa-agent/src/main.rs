@@ -34,6 +34,9 @@ use zbus::message::Type;
 mod notifications;
 mod window;
 
+#[cfg(test)]
+mod tray_properties;
+
 use window::{NoReport, WindowReport};
 
 /// What a menu entry asks the worker thread to do.
