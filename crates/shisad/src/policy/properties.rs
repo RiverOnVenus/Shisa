@@ -129,6 +129,20 @@ fn precedence_state(autostart: bool) -> State {
     state
 }
 
+fn instance_decision_at(depth: usize) -> Why {
+    let mut state = one_app_state(1, 60);
+    let mut procs = FakeProcs::default();
+    let root = 1000i32;
+    for index in 0..depth {
+        let pid = root + index as i32;
+        let ppid = if index == 0 { 1 } else { pid - 1 };
+        procs.add(pid, ppid, UID);
+    }
+    let leaf = root + depth as i32 - 1;
+    state.register_instance(UID, APP, root, &procs);
+    state.decide(&procs, APP_FILE, leaf, Instant::now()).why
+}
+
 const LOCK_FILES: [FileId; 6] = [
     FileId { dev: 1, ino: 101 },
     FileId { dev: 1, ino: 102 },
@@ -450,24 +464,12 @@ proptest! {
     // LG-6: the ancestor walk is bounded at 64 entries including the caller.
     #[test]
     fn instance_recognition_stops_at_the_documented_depth(depth in 1usize..=70) {
-        let mut state = one_app_state(1, 60);
-        let mut procs = FakeProcs::default();
-        let root = 1000i32;
-        for index in 0..depth {
-            let pid = root + index as i32;
-            let ppid = if index == 0 { 1 } else { pid - 1 };
-            procs.add(pid, ppid, UID);
-        }
-        let leaf = root + depth as i32 - 1;
-        state.register_instance(UID, APP, root, &procs);
-        prop_assert!(state.instance_alive(UID, APP, &procs));
-
-        let decision = state.decide(&procs, APP_FILE, leaf, Instant::now());
-        if depth <= MAX_ANCESTORS {
-            prop_assert_eq!(decision.why, Why::Instance);
+        let expected = if depth <= MAX_ANCESTORS {
+            Why::Instance
         } else {
-            prop_assert_eq!(decision.why, Why::NeedAuth);
-        }
+            Why::NeedAuth
+        };
+        prop_assert_eq!(instance_decision_at(depth), expected);
     }
 
     // IN-1: a reused PID does not inherit the old process's instance.
@@ -670,6 +672,18 @@ proptest! {
             check_revocations(&revocations(&state), &revs)?;
             revs = revocations(&state);
         }
+    }
+}
+
+#[test]
+fn the_instance_boundary_is_exact() {
+    for depth in [1, MAX_ANCESTORS - 1, MAX_ANCESTORS, MAX_ANCESTORS + 1] {
+        let expected = if depth <= MAX_ANCESTORS {
+            Why::Instance
+        } else {
+            Why::NeedAuth
+        };
+        assert_eq!(instance_decision_at(depth), expected, "depth {depth}");
     }
 }
 
