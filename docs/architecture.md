@@ -17,6 +17,9 @@ Launch gating checks execution of protected inodes through menus, terminals, fil
 5. Resume authorized launches with the original arguments, environment, terminal, and cgroup.
 6. Explain refusals and provide a way to authenticate. Show the actual coverage for each app.
 
+The rules these principles require from the policy core are named in
+[Policy invariants](invariants.md).
+
 ## Terminology
 
 | Term                 | Meaning                                                                                   |
