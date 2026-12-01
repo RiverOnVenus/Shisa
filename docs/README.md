@@ -5,6 +5,7 @@
 - [Policy model checking](model-checking.md)
 - [Historical defects and their checks](bug-properties.md)
 - [Deletion audit](deletion-audit.md)
+- [Performance budgets](performance.md)
 - [Code standards](code-standards.md)
 - [Tests and verification](testing.md)
 - [Packaging and installation verification](packaging.md)

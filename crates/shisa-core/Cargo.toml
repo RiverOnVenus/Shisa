@@ -13,5 +13,10 @@ toml.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+criterion = "0.8"
 proptest = "1"
 tempfile = "3"
+
+[[bench]]
+name = "config"
+harness = false
