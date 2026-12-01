@@ -1,0 +1,12 @@
+[package]
+name = "shisa-policy-model"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+stateright = "0.31"
+
+# A separate workspace so `cargo test --workspace` at the root does not build
+# the model checker or its dependency tree. See docs/model-checking.md.
+[workspace]

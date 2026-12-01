@@ -21,6 +21,10 @@ Status of a check:
   [policy/properties.rs](../crates/shisad/src/policy/properties.rs).
 - **gap** means the rule is documented but no automated check reaches it yet.
 
+The bounded [policy model](model-checking.md) also checks the ticket, lock,
+window, and pending-authentication rows LK-1 to LK-5, LK-7, LK-9, TK-1 to
+TK-5, TK-8, TK-9, WA-1, WA-3, and LG-8.
+
 ## Launch decision
 
 | ID    | Invariant                                                                                                                                                                                                                                    | Check                                                                                                           |
