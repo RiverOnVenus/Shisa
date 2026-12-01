@@ -59,6 +59,9 @@ Already-open windows are handled by [window management](window-management.md). L
 
 ## Verification
 
+The policy-core rules on this page are cataloged with their checks in
+[Policy invariants](../invariants.md).
+
 Resolver tests cover a shared runtime reached through different hard links and the owner check for files under system roots. The revalidation test covers two configured paths converging on one marked inode, which leaves the previous inode stale even though both paths still lead to a mark.
 
 See [Tests and verification](../testing.md) for allow, deny, file replacement, and terminal entry-point checks. Live checks confirmed that execution from inside a Flatpak sandbox hits the host inode mark and that hard links and symlinks share coverage. See [Arch packaging](../packaging.md#installation-and-upgrade-verification) for the upgrade re-marking check.
