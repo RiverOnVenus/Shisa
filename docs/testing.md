@@ -4,6 +4,8 @@
 - A test stops everything it starts. Stop or join every daemon, thread, and timer before the test returns. Run daemon tests on the private bus with `tests/fake-polkit`, and leave the user's configuration, `/etc`, and `/run` untouched.
 - Leave a timing test room on both sides. Do not bound a test by a wall-clock duration a loaded machine can exceed, and keep fixtures far from the timeout they exercise. Reproduce a timing failure by injecting the delay, not by rerunning until it fails.
 
+The [quality plan](quality-plan.md) maps a change to the checks it needs. This page describes the checks themselves and where each one runs.
+
 ## Coverage matrix
 
 The rows are mechanisms. The columns say where each mechanism is checked.
