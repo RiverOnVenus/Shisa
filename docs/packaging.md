@@ -114,7 +114,7 @@ As of 0.1.12, none of these live checks has been recorded. The postinstall D-Bus
 
 ## Installation and upgrade verification
 
-With approval, install with `pacman -U` on Arch, `dnf install` for the RPM, or `apt install` for the DEB. Set a separate app-lock password on first install as shown in the [README](../README.md#installation). The packages do not restart a running `shisad`, `shisa-agent`, or settings window, so after an upgrade:
+With approval, install with `pacman -U` on Arch, `dnf install` for the RPM, or `apt install` for the DEB. Set a separate app-lock password on first install as shown in the [README](../README.md#quick-start). The packages do not restart a running `shisad`, `shisa-agent`, or settings window, so after an upgrade:
 
 1. With approval, restart `shisad.service` and the user unit `shisa-agent.service`.
 2. Close the settings window, clear `$XDG_RUNTIME_DIR/shisa-settings`, and reopen it from `/usr/bin/shisa-settings`.
