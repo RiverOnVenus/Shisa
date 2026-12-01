@@ -264,15 +264,15 @@ impl Model for PolicyModel {
                         if !state.alive(proc) || PROC_UID[proc] != user {
                             continue;
                         }
-                        // A unit can only matter for an app that is present
-                        // and allowed to autostart. The mismatched unit tests
-                        // that the cgroup has to name this app.
-                        let units: &[Option<usize>] =
-                            if state.is_present(user, app) && AUTOSTART[app] {
-                                &[None, Some(app), Some((app + 1) % APPS)]
-                            } else {
-                                &[None]
-                            };
+                        // Every present app gets a matching and a mismatched
+                        // unit, even when its autostart flag is off. That is
+                        // how the flag and the session window are exercised:
+                        // removing either check has to change the decision.
+                        let units: &[Option<usize>] = if state.is_present(user, app) {
+                            &[None, Some(app), Some((app + 1) % APPS)]
+                        } else {
+                            &[None]
+                        };
                         for &unit in units {
                             actions.push(Action::Launch {
                                 user,

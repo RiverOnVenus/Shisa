@@ -256,12 +256,11 @@ fn apply_real(
             }
             if allow && pending.generations == next.revocation(UIDS[user], APP_IDS[app]) {
                 let _ = next.grant_for_held_exec(UIDS[user], APP_IDS[app], at);
-                // The event loop registers the caller after the grant. A
-                // removed app must not gain an instance from an old answer.
-                if next.is_protected(UIDS[user], APP_IDS[app]) {
-                    procs.configure(before, None, None);
-                    next.register_instance(UIDS[user], APP_IDS[app], pending.pid, procs);
-                }
+                // The event loop registers the caller after the grant. The
+                // production `register_instance` refuses an app outside the
+                // policy, and this call exercises that guard.
+                procs.configure(before, None, None);
+                next.register_instance(UIDS[user], APP_IDS[app], pending.pid, procs);
             }
         }
         Action::LockAll { user } => {

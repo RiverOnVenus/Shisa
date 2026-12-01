@@ -35,7 +35,9 @@ The model fixes the policy and bounds the state space:
 The actions are `Launch`, `Unlock`, `Resolve`, `LockAll`, `LockApp`,
 `ScreenLock`, `Hide`, `Unhide`, `SetApp`, `SetUser`, `Exit`, `Reuse`, `Prune`,
 and `Advance`. A launch names the caller and the autostart unit its cgroup
-matches, if any.
+matches, if any. Every present app gets a matching and a mismatched unit, even
+when its autostart flag is off, so the flag and the session window are
+exercised in both the model and the refinement.
 
 The model checks these catalog rows:
 
@@ -138,7 +140,9 @@ corrected to match WA-1. The model also found a real gap: an authentication
 answer that arrived after the app left the policy called
 `register_instance` and recorded the caller anyway. `register_instance` now
 refuses an app outside the policy, and
-`register_instance_refuses_an_app_outside_the_policy` covers it.
+`register_instance_refuses_an_app_outside_the_policy` covers it. The
+refinement calls `register_instance` unconditionally, as the event loop does,
+so the production guard is exercised rather than duplicated by the harness.
 
 ## Why the check is not vacuous
 
