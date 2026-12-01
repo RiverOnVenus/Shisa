@@ -625,6 +625,12 @@ impl State {
     /// Register the process that was just allowed to start as an instance.
     /// Its descendants count as the app while it is alive (docs/subsystems/launch-gate.md).
     pub fn register_instance(&mut self, uid: u32, app: &str, pid: i32, procs: &impl Procs) {
+        // An authentication answer can arrive after the app left the policy.
+        // The grant is a no-op then, and the answer must not carry an
+        // instance over from before the reload.
+        if !self.is_protected(uid, app) {
+            return;
+        }
         if let Some((_, start)) = procs.stat(pid) {
             let me = ProcId { pid, start };
             self.remember_instance((uid, app.to_string()), Some(&me));
@@ -725,6 +731,20 @@ impl State {
         self.tickets
             .get(&(uid, app.to_string()))
             .map(|ticket| (ticket.expires, ticket.one_shot))
+    }
+
+    /// Raw instance identities for the refinement test in `model/`. Not part
+    /// of the daemon interface.
+    #[cfg(feature = "model")]
+    pub fn model_instances(&self, uid: u32, app: &str) -> Vec<(i32, u64)> {
+        self.instances
+            .get(&(uid, app.to_string()))
+            .map(|list| {
+                list.iter()
+                    .map(|instance| (instance.pid, instance.start))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Drop expired tickets and instances whose process has exited. Returns
@@ -1603,6 +1623,15 @@ mod tests {
             s.decide(&p, APP_BIN, 500, Instant::now()).why,
             Why::Instance
         );
+    }
+
+    #[test]
+    fn register_instance_refuses_an_app_outside_the_policy() {
+        let mut s = state();
+        s.register_instance(UID, "missing", 100, &procs());
+        assert!(!s.instance_alive(UID, "missing", &procs()));
+        s.register_instance(UID, "app", 100, &procs());
+        assert!(s.instance_alive(UID, "app", &procs()));
     }
 
     #[test]

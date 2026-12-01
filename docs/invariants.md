@@ -21,10 +21,11 @@ Status of a check:
   [policy/properties.rs](../crates/shisad/src/policy/properties.rs).
 - **gap** means the rule is documented but no automated check reaches it yet.
 
-The bounded [policy model](model-checking.md) also checks the ticket, lock,
-window, and pending-authentication rows LK-1 to LK-5, LK-7, LK-9, TK-1 to
-TK-5, TK-8, TK-9, WA-1, WA-3, and LG-8. Its refinement test compares the same
-observables against the Rust `State`.
+The bounded [policy model](model-checking.md) also checks the launch, ticket,
+instance, autostart, lock, window, and policy-reload rows LG-8, LK-1 to LK-5,
+LK-7, LK-9, TK-1 to TK-5, TK-8, TK-9, WA-1, WA-3, IN-1 to IN-6, AS-1 to AS-4,
+AS-6, and PL-1 to PL-3. Its refinement test compares the same observables
+against the Rust `State`.
 
 ## Launch decision
 
@@ -61,15 +62,15 @@ observables against the Rust `State`.
 
 ## Instances
 
-| ID   | Invariant                                                                                                     | Check                                                                                                                                                |
-| ---- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| IN-1 | An instance is identified by PID and start time. A reused PID does not revive it.                             | table `instance_ends_with_its_process_and_pid_reuse_does_not_revive_it`, property `a_reused_pid_does_not_revive_an_instance`                         |
-| IN-2 | A launch admitted by `Ticket` or `Autostart` registers the caller as an instance.                             | table `descendants_of_an_instance_are_allowed_after_ticket_expiry`, `autostart_registers_the_app_whose_unit_matched`                                 |
-| IN-3 | An instance survives ticket expiry and screen locking. Only its process ending or a policy reload removes it. | table `descendants_of_an_instance_are_allowed_after_ticket_expiry`, `reload_drops_state_of_removed_apps`, property `a_lock_does_not_end_an_instance` |
-| IN-4 | A dead instance is ignored by the next decision and by `instance_alive` without waiting for `prune`.          | table `instance_alive_follows_the_process`, property `a_reused_pid_does_not_revive_an_instance`                                                      |
-| IN-5 | `prune` removes instances whose process is gone and keeps live ones.                                          | table `instance_ends_with_its_process_and_pid_reuse_does_not_revive_it`                                                                              |
-| IN-6 | A policy reload drops instances of removed apps.                                                              | table `reload_drops_state_of_removed_apps`, property `every_reachable_state_only_holds_state_for_protected_apps`                                     |
-| IN-7 | `instance_alive` tells a refused second launch whether a sandbox is still serving the app.                    | table `instance_alive_follows_the_process`, `tests/bus.rs::a_refused_launch_reaches_the_agent`                                                       |
+| ID   | Invariant                                                                                                     | Check                                                                                                                                                                   |
+| ---- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| IN-1 | An instance is identified by PID and start time. A reused PID does not revive it.                             | table `instance_ends_with_its_process_and_pid_reuse_does_not_revive_it`, property `a_reused_pid_does_not_revive_an_instance`                                            |
+| IN-2 | A launch admitted by `Ticket` or `Autostart` registers the caller as an instance.                             | table `descendants_of_an_instance_are_allowed_after_ticket_expiry`, `autostart_registers_the_app_whose_unit_matched`                                                    |
+| IN-3 | An instance survives ticket expiry and screen locking. Only its process ending or a policy reload removes it. | table `descendants_of_an_instance_are_allowed_after_ticket_expiry`, `reload_drops_state_of_removed_apps`, property `a_lock_does_not_end_an_instance`                    |
+| IN-4 | A dead instance is ignored by the next decision and by `instance_alive` without waiting for `prune`.          | table `instance_alive_follows_the_process`, property `a_reused_pid_does_not_revive_an_instance`                                                                         |
+| IN-5 | `prune` removes instances whose process is gone and keeps live ones.                                          | table `instance_ends_with_its_process_and_pid_reuse_does_not_revive_it`                                                                                                 |
+| IN-6 | A policy reload drops instances of removed apps, and a late authentication answer cannot add one back.        | table `reload_drops_state_of_removed_apps`, `register_instance_refuses_an_app_outside_the_policy`, property `every_reachable_state_only_holds_state_for_protected_apps` |
+| IN-7 | `instance_alive` tells a refused second launch whether a sandbox is still serving the app.                    | table `instance_alive_follows_the_process`, `tests/bus.rs::a_refused_launch_reaches_the_agent`                                                                          |
 
 ## Autostart
 
@@ -100,12 +101,12 @@ observables against the Rust `State`.
 
 ## Window allowance
 
-| ID   | Invariant                                                                                                                              | Check                                                                                                                                                                                   |
-| ---- | -------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| WA-1 | The window allowance is per user and app. It is set by an authenticated launch, an autostart launch, a ticket launch, or `unhide_app`. | tables `a_ticket_launch_restores_a_focus_loss_hidden_window`, `autostart_window_allows_only_the_matching_unit`, property `autostart_requires_the_flag_the_window_and_the_matching_unit` |
-| WA-2 | The window allowance outlives ticket expiry and the periodic prune.                                                                    | table `a_used_ticket_does_not_hide_an_open_window`                                                                                                                                      |
-| WA-3 | `unhide_app` requires a valid ticket. Without one it returns false and the window stays hidden.                                        | table `unhiding_without_a_ticket_asks_for_authentication`                                                                                                                               |
-| WA-4 | A policy reload drops the window allowance of an app that is no longer protected.                                                      | table `unprotecting_an_app_drops_its_window_permission`, property `every_reachable_state_only_holds_state_for_protected_apps`                                                           |
+| ID   | Invariant                                                                                                                                                                    | Check                                                                                                                                                                                          |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| WA-1 | The window allowance is per user and app. It is set by an authenticated launch, an autostart launch, a ticket launch, or `unhide_app`. An `Instance` launch does not set it. | tables `a_ticket_launch_restores_a_focus_loss_hidden_window`, `autostart_window_allows_only_the_matching_unit`, property `autostart_requires_the_flag_the_window_and_the_matching_unit`, model |
+| WA-2 | The window allowance outlives ticket expiry and the periodic prune.                                                                                                          | table `a_used_ticket_does_not_hide_an_open_window`                                                                                                                                             |
+| WA-3 | `unhide_app` requires a valid ticket. Without one it returns false and the window stays hidden.                                                                              | table `unhiding_without_a_ticket_asks_for_authentication`                                                                                                                                      |
+| WA-4 | A policy reload drops the window allowance of an app that is no longer protected.                                                                                            | table `unprotecting_an_app_drops_its_window_permission`, property `every_reachable_state_only_holds_state_for_protected_apps`                                                                  |
 
 ## Policy reload
 

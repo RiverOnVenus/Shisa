@@ -106,6 +106,12 @@ the [policy catalog](invariants.md) does.
 | BP-51 | 2026-11-29: the restore panel kept a window listed and showed no error when its restore failed.                      | gap: the vitest component test is the only check.    |
 | BP-52 | 2026-11-23: the package postinstall discarded a failed D-Bus reload instead of warning.                              | gap: the fake-systemctl shell check is the only one. |
 
+## Model findings
+
+| ID    | Defect                                                                                                                | Check                                                                      |
+| ----- | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| BP-53 | 2026-12-01: an authentication answer that arrived after the app left the policy registered the caller as an instance. | table `register_instance_refuses_an_app_outside_the_policy`, bounded model |
+
 ## New properties
 
 The properties added for this register check the whole input space rather than
