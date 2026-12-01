@@ -164,6 +164,7 @@ impl Decision {
     }
 }
 
+#[derive(Clone)]
 struct Ticket {
     expires: Instant,
     /// Issued with a grace period of 0: covers one launch only.
@@ -194,7 +195,7 @@ enum GrantUse {
 
 type Key = (u32, String);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct State {
     policy: Policy,
     tickets: HashMap<Key, Ticket>,
@@ -715,6 +716,15 @@ impl State {
         self.tickets
             .get(&(uid, app.to_string()))
             .is_some_and(|t| t.expires > now)
+    }
+
+    /// Raw ticket state for the refinement test in `model/`. Not part of the
+    /// daemon interface.
+    #[cfg(feature = "model")]
+    pub fn model_ticket(&self, uid: u32, app: &str) -> Option<(Instant, bool)> {
+        self.tickets
+            .get(&(uid, app.to_string()))
+            .map(|ticket| (ticket.expires, ticket.one_shot))
     }
 
     /// Drop expired tickets and instances whose process has exited. Returns

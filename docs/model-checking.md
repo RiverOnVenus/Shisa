@@ -7,8 +7,8 @@ small action set and looks for a state that breaks a rule named in
 
 This is a specification model, not a proof of
 `crates/shisad/src/policy.rs`. It mirrors the rules the implementation is meant
-to follow. A refinement test that applies the same traces to the Rust `State`
-is a later step.
+to follow. A refinement test applies the same traces to the Rust `State` and
+compares every observable the model tracks.
 
 ## Scope
 
@@ -58,6 +58,7 @@ and PAM. The [invariant catalog](invariants.md) lists those layers separately.
 
 ```sh
 cargo run --manifest-path model/Cargo.toml --release
+cargo test --manifest-path model/Cargo.toml --test refinement
 ```
 
 Expected output on 2026-12-01:
@@ -67,12 +68,38 @@ explored 102462 unique states, max depth 7
 all modeled invariants hold
 ```
 
-The check took 27 ms with the release binary. The first build compiles
+The model check took 27 ms with the release binary. The first build compiles
 stateright and takes longer.
+
+The refinement test compared 102462 model states at depth 6 in 3.8 s with no
+mismatch. See [Refinement test](#refinement-test).
 
 `model/` is a separate workspace, like `fuzz/`, so the root
 `cargo test --workspace` does not build the model or its dependency tree. The
 formatting check in `test.yml` covers `model/Cargo.toml`.
+
+## Refinement test
+
+`model/tests/refinement.rs` walks the model's reachable states to depth 6. For
+each state it replays the first action trace that reached it against
+`shisad::policy::State`, using a fresh caller PID for each launch. It compares:
+
+- the raw ticket expiry and one-shot flag for every user and app,
+- the window allowance for every user and app,
+- the user and app generation for every user and app,
+- the pending authentication request and its recorded generations.
+
+The run compared 102462 model states in 3.8 s with no mismatch. A negative test
+changes one model window bit and expects the comparator to report a window
+mismatch, so the comparison is not vacuous.
+
+The test uses `shisad` as a dev-dependency with the `model` feature. The
+feature exposes `State::model_ticket`, which returns the raw ticket expiry and
+one-shot flag. The daemon build does not enable the feature.
+
+The real instance table is not modeled or compared. Fresh caller PIDs keep a
+later launch from taking the `Instance` path, so the modeled decisions stay
+comparable.
 
 ## Why the check is not vacuous
 
@@ -92,10 +119,10 @@ known violation would not be useful.
 
 ## Limits and next steps
 
-- The model is a specification. A differential test that applies the same
-  action sequences to this model and the Rust `State` would tie the two
-  together. That is the next step.
-- Extend the model to instances, autostart, and policy reload when those rules
-  change.
+- The refinement test is bounded to the model's six-step state space and the
+  modeled observables. Raise `MAX_STEPS` and `DEPTH` together when the action
+  set grows.
+- Extend the model and the refinement comparison to instances, autostart, and
+  policy reload when those rules change.
 - Keep the check manual. It is fast, but the separate workspace and the
   stateright dependency keep it out of the main test workflow.

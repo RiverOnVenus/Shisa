@@ -7,6 +7,9 @@ publish = false
 [dependencies]
 stateright = "0.31"
 
+[dev-dependencies]
+shisad = { path = "../crates/shisad", features = ["model"] }
+
 # A separate workspace so `cargo test --workspace` at the root does not build
 # the model checker or its dependency tree. See docs/model-checking.md.
 [workspace]
