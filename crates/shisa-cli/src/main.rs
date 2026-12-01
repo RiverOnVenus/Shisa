@@ -6,9 +6,7 @@
 //! `unprotect` authenticate the same way. `status` and `lock` go through the
 //! system bus without authentication (docs/subsystems/configuration.md).
 
-use shisa_core::dbus::{
-    AppRow, LockReport, ManagerProxyBlocking, method_missing, method_unavailable,
-};
+use shisa_core::dbus::{AppRow, LockReport, ManagerProxyBlocking, service_absent};
 use shisa_core::i18n::{self, Language, lock_report_text};
 use std::time::Duration;
 use std::{env, process};
@@ -234,9 +232,6 @@ fn status(language: Language) -> i32 {
             let config_failed = apps.is_empty()
                 && match manager.diagnostics() {
                     Ok((_, _, _, _, _, _, _, _, failed)) => failed != 0,
-                    // An older daemon has no diagnostics method. The empty
-                    // list is all it can report.
-                    Err(e) if method_missing(&e) => false,
                     Err(e) => {
                         eprintln!("shisa: {}", shown(e, language));
                         return 1;
@@ -497,9 +492,8 @@ fn resolve(app: String, language: Language) -> i32 {
                 }
                 return 0;
             }
-            // An older daemon without the method, or no daemon at all: the
-            // local scan is the best answer left.
-            Err(e) if method_unavailable(&e) => {}
+            // No daemon on the bus: the local scan is the best answer left.
+            Err(e) if service_absent(&e) => {}
             Err(e) => {
                 eprintln!("shisa: {app}: {}", shown(e, language));
                 return 1;

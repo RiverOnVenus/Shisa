@@ -4,7 +4,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use proptest::prelude::*;
 
 use super::plasma::Groups;
-use super::state::PendingRestore;
 use super::*;
 
 const BEFORE: &str = "# keep original formatting\r\n[Applications][chat]\r\n ShowPopups = yes\r\nShowBadges=false\r\nSeen=true\r\n";
@@ -235,64 +234,6 @@ fn reset_requires_notification_hiding_to_be_off_and_keeps_the_file_when_refused(
     );
     assert_eq!(fixture.current(), hidden);
     assert_eq!(fixture.journal().read_snapshot().unwrap(), Some(original));
-}
-
-#[test]
-fn refresh_retires_an_interrupted_reset_whose_file_was_already_restored() {
-    let fixture = Fixture::new();
-    fixture.write(BEFORE, 0o640);
-    let original = fixture.current();
-    let mut journal = fixture.journal();
-    journal.new_cycle(&original).unwrap();
-    fixture.write("[Notifications]\nDoNotDisturb=true\n", 0o600);
-    let before = fixture.current();
-    journal.state.pending_restore = Some(PendingRestore {
-        before: before.fingerprint(),
-        changes: plasma::changed_groups(&before, &original),
-    });
-    journal.save().unwrap();
-    fixture.write(BEFORE, 0o640);
-    drop(journal);
-
-    fixture.sync(&[]).unwrap();
-    assert_eq!(fixture.current(), original);
-    let journal = fixture.journal();
-    assert!(journal.state.pending_restore.is_none());
-    assert!(journal.read_snapshot().unwrap().is_none());
-}
-
-#[test]
-fn undo_replaces_legacy_full_restore_intent_with_field_recovery() {
-    if !plasma::editor_available() {
-        return;
-    }
-    let fixture = Fixture::new();
-    fixture.write(BEFORE, 0o640);
-    let original = fixture.current();
-    fixture.sync(&["chat"]).unwrap();
-    let hidden = String::from_utf8(fixture.current().bytes).unwrap();
-    fixture.write(&format!("{hidden}{LATER_APP}"), 0o640);
-    let before = fixture.current();
-    let mut journal = fixture.journal();
-    journal.state.pending_restore = Some(PendingRestore {
-        before: before.fingerprint(),
-        changes: plasma::changed_groups(&before, &original),
-    });
-    journal.save().unwrap();
-    drop(journal);
-
-    fixture.write(&format!("{hidden}{LATER_APP}# later edit\n"), 0o640);
-    assert_eq!(fixture.recovery.status().unwrap().restore_phase, "conflict");
-    assert!(fixture.recovery.reset(|| Ok(())).is_err());
-    assert!(fixture.current().bytes.ends_with(b"# later edit\n"));
-    fixture.write(&format!("{hidden}{LATER_APP}"), 0o640);
-    assert_eq!(fixture.recovery.status().unwrap().restore_phase, "ready");
-    fixture.recovery.reset(|| Ok(())).unwrap();
-    assert_eq!(
-        fixture.current().bytes,
-        format!("{BEFORE}{LATER_APP}").as_bytes()
-    );
-    assert!(fixture.journal().state.pending_restore.is_none());
 }
 
 #[test]

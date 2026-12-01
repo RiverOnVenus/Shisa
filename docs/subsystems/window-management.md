@@ -50,8 +50,6 @@ The **File changes** card in General lists notification hiding with the path to 
 
 The agent syncs the field commit, signals `ConfigChanged` for the saved keys, then removes their journal entries. A retry after the commit can resend the signal without rewriting the file. Background refresh may recover the fields first. Explicit undo retires the backup after all fields have been processed. The next first write captures a new original.
 
-For an interrupted full-file reset from an older agent, a matching original fingerprint means the full restore already landed. The agent resends its saved change signal and retires the record. A matching pre-restore fingerprint lets explicit undo replace the old intent with field recovery. When neither fingerprint matches, the agent reports a conflict and keeps the current file and private records for manual diagnosis. The snapshot in the active slot is a copy of the first original, so manually replacing the live file with it would overwrite later settings.
-
 The installed Arch package passed the live Wayland confirmation. The policy turned off and the saved fields were cleared while unrelated configuration and the file mode stayed intact. The private-bus KWin test separately verified signal replay without replacing the file. See [Tests and verification](../testing.md#coverage-matrix).
 
 ### Plasma behavior

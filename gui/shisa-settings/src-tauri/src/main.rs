@@ -13,7 +13,6 @@ use base64::Engine;
 use futures_util::StreamExt;
 use shisa_core::dbus::{
     AppRow, BUS_NAME, DiagRow, LOCK_UNCONFIRMED, LaunchRow, LockReport, ManagerProxy, lock_status,
-    method_missing, method_unavailable,
 };
 use shisa_core::i18n::{self, Language};
 use std::collections::HashMap;
@@ -32,7 +31,6 @@ type R<T> = Result<T, String>;
 struct NotificationStatus {
     config_path: Option<String>,
     undo_pending: bool,
-    restore_phase: String,
     // The apps whose notification fields Shisa still holds. The row names the
     // count so the user can judge the scope before confirming.
     apps: Vec<String>,
@@ -74,9 +72,6 @@ async fn notification_status(links: State<'_, Links>) -> R<NotificationStatus> {
 #[tauri::command]
 async fn undo_file_changes(bus: State<'_, Bus>) -> R<()> {
     let status = read_notification_status().await?;
-    if status.restore_phase == "conflict" {
-        return Err("Notification settings changed after an interrupted restore".into());
-    }
     if let Some(error) = status.config_error {
         return Err(error);
     }
@@ -356,18 +351,13 @@ async fn app_config(links: State<'_, Links>, app_id: String) -> R<(u64, bool, bo
     manager.app_config(&app_id).await.map_err(err)
 }
 
-/// Whether the app's notifications follow its hidden windows. `None` when
-/// the daemon predates the option, so the page leaves the switch out instead
-/// of offering a change the daemon would refuse.
+/// Whether the app's notifications follow its hidden windows.
 #[tauri::command]
 async fn hide_notifications(links: State<'_, Links>, app_id: String) -> R<Option<bool>> {
     let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-    match manager.hide_notifications().await {
-        Ok(apps) => Ok(Some(apps.contains(&app_id))),
-        Err(error) if method_missing(&error) => Ok(None),
-        Err(error) => Err(err(error)),
-    }
+    let apps = manager.hide_notifications().await.map_err(err)?;
+    Ok(Some(apps.contains(&app_id)))
 }
 
 #[tauri::command]
@@ -688,27 +678,19 @@ async fn watch_lock(app: &tauri::AppHandle, bus: &Bus) -> Result<bool, String> {
         return Ok(false);
     };
     // A lock between the generation snapshot and registration has no
-    // destination to signal. The second snapshot catches that gap. An older
-    // daemon has no generation method, so its registration keeps the previous
-    // behavior instead of making the settings window unusable after upgrade.
-    let generation = match manager.settings_generation().await {
-        Ok(generation) => Some(generation),
-        Err(error) if method_unavailable(&error) => None,
-        Err(error) => return Err(err(error)),
-    };
+    // destination to signal. The second snapshot catches that gap.
+    let generation = manager.settings_generation().await.map_err(err)?;
     let mut locked = manager.receive_settings_locked().await.map_err(err)?;
     manager.register_settings().await.map_err(err)?;
-    if let Some(generation) = generation {
-        match manager.settings_generation().await {
-            Ok(current) if current == generation => {}
-            // The second read failed, or it reported a newer generation. A
-            // daemon that vanished while the registration was in flight
-            // starts with an empty settings registry, so the retained
-            // authorization must not outlive the restart.
-            _ => {
-                app.exit(0);
-                return Ok(true);
-            }
+    match manager.settings_generation().await {
+        Ok(current) if current == generation => {}
+        // The second read failed, or it reported a newer generation. A
+        // daemon that vanished while the registration was in flight starts
+        // with an empty settings registry, so the retained authorization
+        // must not outlive the restart.
+        _ => {
+            app.exit(0);
+            return Ok(true);
         }
     }
     // Close the race between the owner lookup and the registration. A
@@ -1051,8 +1033,7 @@ async fn restore_hidden(bus: State<'_, Bus>, links: State<'_, Links>, app_id: St
     // An already allowed window needs no prompt. Otherwise a valid ticket
     // restores the permission, and only an app without one waits for polkit,
     // so a cancelled prompt reaches the panel as an error instead of
-    // silently closing it. An older shisad has no Unhide and falls through
-    // to authentication.
+    // silently closing it.
     let system = bus.connection().await?;
     let manager = ManagerProxy::new(&system).await.map_err(err)?;
     if !manager
@@ -1061,11 +1042,7 @@ async fn restore_hidden(bus: State<'_, Bus>, links: State<'_, Links>, app_id: St
         .map_err(err)?
         .contains(&app_id)
     {
-        let restored = match manager.unhide(&app_id).await {
-            Ok(restored) => restored,
-            Err(error) if method_missing(&error) => false,
-            Err(error) => return Err(err(error)),
-        };
+        let restored = manager.unhide(&app_id).await.map_err(err)?;
         if !restored {
             manager.unlock(&app_id).await.map_err(err)?;
         }

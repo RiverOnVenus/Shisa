@@ -17,30 +17,17 @@ pub const WINDOW_INTERFACE: &str = "io.github.RiverOnVenus.Shisa.Window";
 pub const POLKIT_LAUNCH: &str = "io.github.RiverOnVenus.Shisa.launch";
 pub const POLKIT_CHANGE: &str = "io.github.RiverOnVenus.Shisa.change";
 
-/// An answering service does not implement this method or interface.
-pub fn method_missing(error: &zbus::Error) -> bool {
+/// The answering service is not on the bus. A timeout, a permission error,
+/// or a method the service does not implement keeps its normal handling.
+pub fn service_absent(error: &zbus::Error) -> bool {
     matches!(
         error,
         zbus::Error::MethodError(name, _, _) if matches!(
             name.as_str(),
-            "org.freedesktop.DBus.Error.UnknownMethod"
-                | "org.freedesktop.DBus.Error.UnknownInterface"
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
         )
     )
-}
-
-/// A service that is absent or too old to answer can use a compatibility
-/// fallback. Timeouts and other failures must keep their normal handling.
-pub fn method_unavailable(error: &zbus::Error) -> bool {
-    method_missing(error)
-        || matches!(
-            error,
-            zbus::Error::MethodError(name, _, _) if matches!(
-                name.as_str(),
-                "org.freedesktop.DBus.Error.ServiceUnknown"
-                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
-            )
-        )
 }
 
 /// One row of the application list: id, ticket state, configured paths and
@@ -77,7 +64,7 @@ pub const LOCK_UNCONFIRMED: u8 = 2;
 /// KWin's scripting interface is not available on this desktop.
 pub const LOCK_NO_LAYER: u8 = 3;
 
-/// Interpret a report from any agent version. Unknown or inconsistent
+/// Interpret a lock report from the agent. Unknown or inconsistent
 /// confirmations must be shown as unconfirmed.
 pub fn lock_status(report: &LockReport) -> u8 {
     let (status, _, matched, hidden, missed) = report;
@@ -140,7 +127,6 @@ pub trait Manager {
     /// Per-app unfocus relock delays, apps with the feature off left out.
     fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
     /// Apps whose notifications are hidden while their windows are hidden.
-    /// An older shisad lacks the method, see [`method_unavailable`].
     fn hide_notifications(&self) -> zbus::Result<Vec<String>>;
     /// Disable notification hiding for all of the caller's apps in one policy change.
     fn disable_notification_hiding(&self) -> zbus::Result<()>;
@@ -177,7 +163,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_missing_method_interface_or_service_allows_a_fallback() {
+    fn only_an_absent_service_allows_a_fallback() {
         let call = zbus::Message::method_call("/Test", "ResolveApp")
             .unwrap()
             .build(&())
@@ -190,27 +176,20 @@ mod tests {
             zbus::Error::from(reply)
         };
         for name in [
-            "org.freedesktop.DBus.Error.UnknownMethod",
-            "org.freedesktop.DBus.Error.UnknownInterface",
-        ] {
-            assert!(method_unavailable(&method_error(name)), "{name}");
-            assert!(method_missing(&method_error(name)), "{name}");
-        }
-        for name in [
             "org.freedesktop.DBus.Error.ServiceUnknown",
             "org.freedesktop.DBus.Error.NameHasNoOwner",
         ] {
-            assert!(method_unavailable(&method_error(name)), "{name}");
-            assert!(!method_missing(&method_error(name)), "{name}");
+            assert!(service_absent(&method_error(name)), "{name}");
         }
         for name in [
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
             "org.freedesktop.DBus.Error.AccessDenied",
             "org.freedesktop.DBus.Error.NoReply",
             "org.freedesktop.DBus.Error.TimedOut",
         ] {
-            assert!(!method_unavailable(&method_error(name)), "{name}");
-            assert!(!method_missing(&method_error(name)), "{name}");
+            assert!(!service_absent(&method_error(name)), "{name}");
         }
-        assert!(!method_unavailable(&zbus::Error::InvalidReply));
+        assert!(!service_absent(&zbus::Error::InvalidReply));
     }
 }

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shisa_core::files::{WriteDurability, read_small_file, write_atomic};
 
-use super::plasma::{Changes, Image};
+use super::plasma::Image;
 use super::{KEYS, invalid, plain_group_name, recordable};
 
 pub const LIMIT: u64 = 1024 * 1024;
@@ -57,19 +57,11 @@ pub struct PendingHide {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct PendingRestore {
-    pub before: String,
-    pub changes: Changes,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct State {
     version: u8,
     slot: Option<u8>,
     snapshot: Option<Snapshot>,
     pub pending_hide: Option<PendingHide>,
-    pub pending_restore: Option<PendingRestore>,
     pub apps: Apps,
 }
 
@@ -80,7 +72,6 @@ impl Default for State {
             slot: None,
             snapshot: None,
             pending_hide: None,
-            pending_restore: None,
             apps: Apps::new(),
         }
     }
@@ -269,12 +260,8 @@ impl State {
                     || snapshot.originally_absent != snapshot.mode.is_none()
                     || snapshot.mode.is_some_and(|mode| mode > 0o7777)
             })
-            || self.pending_restore.as_ref().is_some_and(|pending| {
-                self.snapshot.is_none() || !valid_fingerprint(&pending.before)
-            })
             || self.pending_hide.as_ref().is_some_and(|pending| {
-                self.pending_restore.is_some()
-                    || !valid_fingerprint(&pending.before)
+                !valid_fingerprint(&pending.before)
                     || pending.apps.is_empty()
                     || pending.apps.iter().any(|app| !self.apps.contains_key(app))
             })
