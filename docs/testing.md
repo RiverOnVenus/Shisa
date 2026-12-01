@@ -81,7 +81,7 @@ The log keeps the results that the matrix cannot show, grouped by the build that
 
 - Added `crates/shisad/benches/policy.rs` and `crates/shisa-core/benches/config.rs` with Criterion. The policy is one user with 64 apps and 64 paths each. The config is 64 apps with 64 paths.
 - Added `tests/perf-report.sh`, which computes p50 and p99 from Criterion's raw 500-sample output.
-- Baseline: decide p99 5.0 µs, prune p99 5.9 µs, list_apps p99 0.30 ms, config parse p99 0.39 ms, config write p99 0.28 ms. The budgets in `docs/performance.md` give 3.0 to 5.4 times headroom at p99.
+- Baseline: decide p99 2.6 µs, prune p99 3.4 µs, list_apps p99 0.30 ms, config parse p99 0.39 ms, config write p99 0.28 ms. The budgets in `docs/performance.md` give 5.0 to 6.0 times headroom at p99.
 - No hot path was changed. The measured values are well under the budgets, so the linear policy scan and the config parser were left alone.
 - `cargo bench -p shisad -p shisa-core --no-run` compiled. Clippy, formatting, and the workspace tests were clean. The benchmarks are not in CI.
 

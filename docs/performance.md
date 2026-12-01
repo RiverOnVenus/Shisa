@@ -30,17 +30,17 @@ Measured on 2026-12-01 in the release bench profile on the local worktree:
 
 | Benchmark                                | p50        | p99        |
 | ---------------------------------------- | ---------- | ---------- |
-| `decide/unprotected_4096_files`          | 1.723 µs   | 2.108 µs   |
-| `decide/ticket_last_of_4096_files`       | 3.755 µs   | 4.413 µs   |
-| `decide/instance_descendant`             | 3.649 µs   | 5.040 µs   |
-| `prune/64_live_tickets_and_instances`    | 4.669 µs   | 4.943 µs   |
-| `prune/64_expired_tickets_and_instances` | 5.405 µs   | 5.912 µs   |
-| `list_apps_64_apps_4096_paths`           | 280.986 µs | 299.243 µs |
+| `decide/unprotected_4096_files`          | 0.864 µs   | 1.163 µs   |
+| `decide/ticket_last_of_4096_files`       | 2.201 µs   | 2.581 µs   |
+| `decide/instance_descendant`             | 2.003 µs   | 2.426 µs   |
+| `prune/64_live_tickets_and_instances`    | 0.209 µs   | 0.275 µs   |
+| `prune/64_expired_tickets_and_instances` | 2.997 µs   | 3.358 µs   |
+| `list_apps_64_apps_4096_paths`           | 281.576 µs | 300.586 µs |
 | `parse_64_apps_4096_paths`               | 356.503 µs | 387.834 µs |
 | `to_toml_64_apps_4096_paths`             | 231.354 µs | 279.280 µs |
 
-The maximum is not a budget. One preempted sample reached 17.5 ms during the
-expired-prune run, while the p99 stayed at 5.9 µs. The p99 uses 500 samples.
+The maximum is not a budget. One preempted sample can be far above p99. The
+p99 uses 500 samples.
 
 ## Budgets
 
@@ -52,15 +52,15 @@ expired-prune run, while the p99 stayed at 5.9 µs. The p99 uses 500 samples.
 | config parse        | 1 ms   | 2 ms   |
 | config write        | 0.6 ms | 1.5 ms |
 
-The budgets leave 1.8 to 2.8 times the baseline at p50 and 3.0 to 5.4 times at
+The budgets leave 2.1 to 3.6 times the baseline at p50 and 5.0 to 6.0 times at
 p99. They catch an order-of-magnitude regression without failing on a busy
 machine. A p50 that moves by more than a factor of two is worth investigating
 even while it stays under the budget.
 
-No path needed an optimization. The worst pure-policy p99 is 5.9 µs for prune,
-and config parsing is the slowest measured path at 0.39 ms. The launch
-decision scans 4096 files in under 5.1 µs, so the linear policy scan is not a
-measured bottleneck at the documented limits.
+No path needed an optimization. The worst pure-policy p99 is 3.4 µs for the
+expired prune, and config parsing is the slowest measured path at 0.39 ms. The
+launch decision scans 4096 files in under 2.6 µs, so the linear policy scan is
+not a measured bottleneck at the documented limits.
 
 ## What is not covered
 

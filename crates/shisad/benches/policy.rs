@@ -21,6 +21,26 @@ struct FakeProcs {
     chain: bool,
 }
 
+struct DeadProcs;
+
+impl Procs for DeadProcs {
+    fn uid(&self, _pid: i32) -> Option<u32> {
+        None
+    }
+
+    fn exe(&self, _pid: i32) -> Option<FileId> {
+        None
+    }
+
+    fn stat(&self, _pid: i32) -> Option<(i32, u64)> {
+        None
+    }
+
+    fn cgroup(&self, _pid: i32) -> Option<String> {
+        None
+    }
+}
+
 impl Procs for FakeProcs {
     fn uid(&self, pid: i32) -> Option<u32> {
         (pid == 100 || (self.chain && pid == 200)).then_some(UID)
@@ -114,6 +134,9 @@ fn decide(c: &mut Criterion) {
             || base.clone(),
             |mut state| {
                 black_box(state.decide(&procs, black_box(unprotected), 100, now).why);
+                // Return the state so its 4096-file policy is dropped outside
+                // the timed region.
+                state
             },
             BatchSize::SmallInput,
         );
@@ -126,6 +149,7 @@ fn decide(c: &mut Criterion) {
             || ticket.clone(),
             |mut state| {
                 black_box(state.decide(&procs, black_box(last_file), 100, now).why);
+                state
             },
             BatchSize::SmallInput,
         );
@@ -141,6 +165,7 @@ fn decide(c: &mut Criterion) {
             || instance.clone(),
             |mut state| {
                 black_box(state.decide(&chain, black_box(last_file), 200, now).why);
+                state
             },
             BatchSize::SmallInput,
         );
@@ -163,12 +188,14 @@ fn prune(c: &mut Criterion) {
         expired.register_instance(UID, &id, 100, &procs);
     }
     let later = now + Duration::from_secs(3600);
+    let dead = DeadProcs;
     let mut group = c.benchmark_group("prune");
     group.bench_function("64_live_tickets_and_instances", |b| {
         b.iter_batched(
             || live.clone(),
             |mut state| {
                 black_box(state.prune(&procs, now));
+                state
             },
             BatchSize::SmallInput,
         );
@@ -177,7 +204,8 @@ fn prune(c: &mut Criterion) {
         b.iter_batched(
             || expired.clone(),
             |mut state| {
-                black_box(state.prune(&procs, later));
+                black_box(state.prune(&dead, later));
+                state
             },
             BatchSize::SmallInput,
         );
