@@ -15,6 +15,7 @@ const UID: u32 = 1000;
 const OTHER_UID: u32 = 1001;
 const APP: &str = "app";
 const APP_FILE: FileId = FileId { dev: 7, ino: 70 };
+const APP_EXE: FileId = FileId { dev: 7, ino: 71 };
 
 #[derive(Debug, Clone)]
 struct FakeProc {
@@ -44,6 +45,10 @@ impl FakeProcs {
 
     fn set_start(&mut self, pid: i32, start: u64) {
         self.0.get_mut(&pid).expect("known pid").start = start;
+    }
+
+    fn set_exe(&mut self, pid: i32, exe: FileId) {
+        self.0.get_mut(&pid).expect("known pid").exe = exe;
     }
 
     fn set_cgroup(&mut self, pid: i32, cgroup: impl Into<String>) {
@@ -106,6 +111,20 @@ fn one_app_state(grace_seconds: u64, prompt_timeout: u64) -> State {
     let mut state = State::default();
     state.set_policy(Policy {
         users: HashMap::from([(UID, user)]),
+    });
+    state
+}
+
+fn precedence_state(autostart: bool) -> State {
+    let app = app_policy(
+        APP,
+        Duration::from_secs(30),
+        &[APP_FILE, APP_EXE],
+        autostart,
+    );
+    let mut state = State::default();
+    state.set_policy(Policy {
+        users: HashMap::from([(UID, user_policy(true, vec![app]))]),
     });
     state
 }
@@ -568,6 +587,58 @@ proptest! {
         } else {
             prop_assert_eq!(decision.why, Why::NeedAuth);
             prop_assert!(!state.is_window_allowed(UID, id));
+        }
+    }
+
+    // LG-9: among overlapping allow reasons, the decision keeps the order
+    // SelfExec, Instance, Ticket, Autostart, then NeedAuth.
+    #[test]
+    fn decision_precedence_is_stable(combination in 0u8..16) {
+        let t0 = Instant::now();
+        let self_exec = combination & 1 != 0;
+        let instance = combination & 2 != 0;
+        let ticket = combination & 4 != 0;
+        let autostart = combination & 8 != 0;
+
+        let mut state = precedence_state(autostart);
+        let mut procs = FakeProcs::default();
+        procs.add(100, 1, UID);
+        procs.add(200, 100, UID);
+        if self_exec {
+            procs.set_exe(200, APP_EXE);
+        }
+        if instance {
+            state.register_instance(UID, APP, 100, &procs);
+        }
+        if ticket {
+            prop_assert_eq!(state.grant(UID, APP, t0), Some(Duration::from_secs(30)));
+        }
+        if autostart {
+            state.set_session_start(UID, t0);
+            procs.set_cgroup(
+                200,
+                format!("/x/app-{}@autostart.service", unit_name_escape(APP)),
+            );
+        }
+
+        let decision = state.decide(&procs, APP_FILE, 200, t0);
+        let expected = if self_exec {
+            Why::SelfExec
+        } else if instance {
+            Why::Instance
+        } else if ticket {
+            Why::Ticket
+        } else if autostart {
+            Why::Autostart
+        } else {
+            Why::NeedAuth
+        };
+        prop_assert_eq!(decision.why, expected);
+        prop_assert_eq!(decision.why.allows(), expected != Why::NeedAuth);
+        if expected == Why::NeedAuth {
+            prop_assert!(decision.auth.is_some());
+        } else {
+            prop_assert!(decision.auth.is_none());
         }
     }
 
