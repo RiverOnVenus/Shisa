@@ -21,6 +21,8 @@ proptest = "1"
 # enables this.
 [features]
 fuzz = []
+# Exports State::model_ticket for the refinement test in model/.
+model = []
 
 [[bin]]
 name = "shisad"
