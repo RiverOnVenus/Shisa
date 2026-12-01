@@ -946,6 +946,18 @@ mod tests {
     }
 
     #[test]
+    fn has_ticket_expires_at_the_exact_boundary() {
+        let mut s = state();
+        let t0 = Instant::now();
+        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert!(s.has_ticket(UID, "app", t0 + Duration::from_secs(299)));
+        // A read must not consume the ticket, so the rejected boundary can be
+        // followed by a valid read of the same entry.
+        assert!(!s.has_ticket(UID, "app", t0 + Duration::from_secs(300)));
+        assert!(s.has_ticket(UID, "app", t0 + Duration::from_secs(299)));
+    }
+
+    #[test]
     fn ticket_is_per_app_and_per_user() {
         let mut s = state();
         let t0 = Instant::now();
@@ -1101,6 +1113,25 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_tickets_until_their_expiry() {
+        let mut s = state();
+        let p = procs();
+        let t0 = Instant::now();
+        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+
+        // The housekeeping sweep before expiry keeps the ticket.
+        assert!(s.prune(&p, t0 + Duration::from_secs(299)).is_empty());
+        assert!(s.has_ticket(UID, "app", t0 + Duration::from_secs(299)));
+
+        // At expiry it is removed and reported.
+        assert_eq!(
+            s.prune(&p, t0 + Duration::from_secs(300)),
+            vec![(UID, "app".to_string())]
+        );
+        assert!(!s.has_ticket(UID, "app", t0 + Duration::from_secs(300)));
+    }
+
+    #[test]
     fn running_app_may_exec_itself_without_ticket() {
         let mut s = state();
         let mut p = procs();
@@ -1195,6 +1226,34 @@ mod tests {
         assert_eq!(s.decide(&p, APP_BIN, 200, t0).why, Why::Unprotected);
         assert_eq!(s.tickets.len(), 1);
         assert!(s.instances.is_empty());
+    }
+
+    #[test]
+    fn policy_files_returns_every_protected_inode() {
+        let mut s = state();
+        let mut policy = s.policy().clone();
+        policy.users.insert(
+            1001,
+            UserPolicy {
+                name: "other".into(),
+                prompt_timeout: Duration::from_secs(60),
+                global_grace: Duration::from_secs(120),
+                clear_on_lock: true,
+                apps: vec![app("other", 300, &[FileId { dev: 2, ino: 1 }])],
+            },
+        );
+        s.set_policy(policy);
+        assert_eq!(
+            s.policy().files(),
+            HashSet::from([
+                APP_BIN,
+                APP_ALT,
+                FileId { dev: 1, ino: 30 },
+                SHARED,
+                FileId { dev: 1, ino: 40 },
+                FileId { dev: 2, ino: 1 },
+            ])
+        );
     }
 
     #[test]
@@ -1299,6 +1358,17 @@ mod tests {
     }
 
     #[test]
+    fn list_apps_reports_a_ticket_until_its_strict_expiry() {
+        let mut s = state();
+        let t0 = Instant::now();
+        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert!(s.list_apps(UID, t0 + Duration::from_secs(299))[0].1);
+        assert!(!s.list_apps(UID, t0 + Duration::from_secs(300))[0].1);
+        // The read does not consume the ticket.
+        assert!(s.has_ticket(UID, "app", t0 + Duration::from_secs(299)));
+    }
+
+    #[test]
     fn a_grace_change_drops_the_ticket_but_keeps_the_window() {
         let mut s = state();
         let t0 = Instant::now();
@@ -1348,6 +1418,13 @@ mod tests {
     }
 
     #[test]
+    fn prompt_timeout_reports_the_users_setting_or_none() {
+        let s = state();
+        assert_eq!(s.prompt_timeout(UID), Some(Duration::from_secs(60)));
+        assert_eq!(s.prompt_timeout(1001), None);
+    }
+
+    #[test]
     fn autostart_window_allows_only_the_matching_unit() {
         let auto = FileId { dev: 1, ino: 40 };
         let mut s = state();
@@ -1391,6 +1468,19 @@ mod tests {
 
         let mut s = state();
         assert_eq!(s.decide(&p, auto, 600, t0).why, Why::NeedAuth);
+    }
+
+    #[test]
+    fn session_start_round_trips_and_is_absent_for_unknown_users() {
+        let mut s = state();
+        let t0 = Instant::now();
+        assert_eq!(s.session_start(UID), None);
+        s.set_session_start(UID, t0);
+        assert_eq!(s.session_start(UID), Some(t0));
+        let later = t0 + Duration::from_secs(5);
+        s.set_session_start(UID, later);
+        assert_eq!(s.session_start(UID), Some(later));
+        assert_eq!(s.session_start(1001), None);
     }
 
     #[test]
