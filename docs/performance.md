@@ -9,13 +9,16 @@ D-Bus, KWin, or the settings UI.
 
 ```sh
 cargo bench -p shisad -p shisa-core
-tests/perf-report.sh
+cargo run --release -p shisad --example perf_latency
 ```
 
-`cargo bench` uses Criterion and keeps 500 samples per benchmark in
-`target/criterion`. Criterion's own output reports the mean and a confidence
-interval. `tests/perf-report.sh` reads the raw samples, divides each sample's
-total time by its iteration count, and prints p50, p99, and the maximum.
+`cargo bench` uses Criterion and keeps 500 samples per benchmark. Criterion's
+output reports the mean and a confidence interval, which is useful for
+comparing a change with its baseline. `cargo run --release -p shisad
+--example perf_latency` times one call at a time, 10,000 calls for the policy
+paths and 1,000 for the config paths, and prints p50, p99, and the maximum.
+The budgets use those individual-call percentiles, not percentiles of batch
+means.
 
 The policy is one user with 64 apps and 64 protected paths each, 4096 files in
 total. The decision and prune benchmarks leave the path lists empty because
@@ -26,21 +29,24 @@ writes 64 apps with 64 paths each.
 
 ## Baseline
 
-Measured on 2026-12-01 in the release bench profile on the local worktree:
+Measured on 2026-12-01 in the release profile on the local worktree:
 
-| Benchmark                                | p50        | p99        |
-| ---------------------------------------- | ---------- | ---------- |
-| `decide/unprotected_4096_files`          | 0.864 µs   | 1.163 µs   |
-| `decide/ticket_last_of_4096_files`       | 2.201 µs   | 2.581 µs   |
-| `decide/instance_descendant`             | 2.003 µs   | 2.426 µs   |
-| `prune/64_live_tickets_and_instances`    | 0.209 µs   | 0.275 µs   |
-| `prune/64_expired_tickets_and_instances` | 2.997 µs   | 3.358 µs   |
-| `list_apps_64_apps_4096_paths`           | 281.576 µs | 300.586 µs |
-| `parse_64_apps_4096_paths`               | 356.503 µs | 387.834 µs |
-| `to_toml_64_apps_4096_paths`             | 231.354 µs | 279.280 µs |
+| Benchmark                             | p50        | p99        |
+| ------------------------------------- | ---------- | ---------- |
+| `decide_unprotected_4096_files`       | 0.810 µs   | 1.570 µs   |
+| `decide_ticket_last_of_4096_files`    | 2.160 µs   | 4.360 µs   |
+| `decide_instance_descendant`          | 1.990 µs   | 3.450 µs   |
+| `prune_live_tickets_and_instances`    | 0.140 µs   | 0.240 µs   |
+| `prune_expired_tickets_and_instances` | 2.020 µs   | 3.190 µs   |
+| `list_apps_64_apps_4096_paths`        | 186.311 µs | 261.020 µs |
+| `parse_64_apps_4096_paths`            | 329.870 µs | 376.000 µs |
+| `to_toml_64_apps_4096_paths`          | 242.120 µs | 296.170 µs |
 
-The maximum is not a budget. One preempted sample can be far above p99. The
-p99 uses 500 samples.
+The maximum is not a budget. One preempted call reached 15.5 µs during the
+ticket decision, while the p99 stayed at 4.4 µs. The report uses 10,000 calls
+for the policy paths and 1,000 for config. Run-to-run variation of a few
+tenths of a microsecond is expected. The budgets are set above the observed
+p99, not at it.
 
 ## Budgets
 
@@ -52,15 +58,15 @@ p99 uses 500 samples.
 | config parse        | 1 ms   | 2 ms   |
 | config write        | 0.6 ms | 1.5 ms |
 
-The budgets leave 2.1 to 3.6 times the baseline at p50 and 5.0 to 6.0 times at
+The budgets leave 2.5 to 5.0 times the baseline at p50 and 3.4 to 6.3 times at
 p99. They catch an order-of-magnitude regression without failing on a busy
 machine. A p50 that moves by more than a factor of two is worth investigating
 even while it stays under the budget.
 
-No path needed an optimization. The worst pure-policy p99 is 3.4 µs for the
-expired prune, and config parsing is the slowest measured path at 0.39 ms. The
-launch decision scans 4096 files in under 2.6 µs, so the linear policy scan is
-not a measured bottleneck at the documented limits.
+No path needed an optimization. The worst pure-policy p99 is 4.4 µs for the
+ticket decision, and config parsing is the slowest measured path at 0.38 ms.
+The launch decision scans 4096 files in under 4.4 µs, so the linear policy
+scan is not a measured bottleneck at the documented limits.
 
 ## What is not covered
 
