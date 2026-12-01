@@ -1,54 +1,89 @@
-<p align="center">
-  <img src="data/icons/shisa.svg" width="96" height="96" alt="Shisa 图标">
-</p>
+<div align="center">
+
+<img src="data/icons/shisa.svg" width="96" height="96" alt="Shisa 图标">
 
 # Shisa
 
+### KDE Plasma 6（Wayland）上的应用锁
+
+短时间借出已解锁的桌面时收起私密窗口，之后要输入单独的应用锁密码，才能恢复窗口或重新启动这些应用。
+
 [![Test](https://github.com/RiverOnVenus/Shisa/actions/workflows/test.yml/badge.svg)](https://github.com/RiverOnVenus/Shisa/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/RiverOnVenus/Shisa?label=release&color=111111)](https://github.com/RiverOnVenus/Shisa/releases)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-111111)](LICENSE)
+
+Linux · systemd · polkit · KDE Plasma 6 on Wayland
 
 [English](README.md) · 简体中文
 
-Shisa 是 Linux 上 KDE Plasma 6（Wayland）的应用锁。主要用于短时间把已解锁的桌面借给别人：收起聊天、邮件等私密窗口，之后要输入单独的应用锁密码，才能恢复窗口或从受保护的入口重新启动应用。
+<br>
 
-> **注意：** Shisa 不是屏幕锁，也不是用户隔离工具，它的作用很有限。它适合把已解锁的桌面短时间借给小孩、家人或朋友，或者暂时把私密窗口收起来。有心或懂技术的攻击者，以及任何知道登录密码的人，都可以绕过它。具体边界见[保护范围](#保护范围)。
+<img src="docs/images/settings-zh.png" width="900" alt="Shisa 设置：受保护应用列表和认证开关">
 
-![Shisa 设置](docs/images/settings-zh.png)
+</div>
 
-## 安装
+## 适合谁
 
-从 [GitHub Releases](https://github.com/RiverOnVenus/Shisa/releases) 下载对应发行版的包，或在 Arch Linux 上从 AUR 安装 `shisa`，或在本地[构建测试包](docs/packaging.md#build-a-local-test-package)，然后完成首次设置：
+Shisa 适合把已解锁的桌面短时间借给小孩、家人或朋友。它只挡住顺手翻看，挡不住存心绕过的人。它不是屏幕锁，也不是用户隔离工具。离开电脑时请用屏幕锁，需要隔离数据时请用不同的系统账号。
+
+## 快速开始
+
+**安装。** 从 [GitHub Releases](https://github.com/RiverOnVenus/Shisa/releases) 下载对应发行版的包，在 Arch Linux 上从 AUR 安装 `shisa`，或在本地[构建测试包](docs/packaging.md#build-a-local-test-package)。
 
 ```sh
 # Arch Linux（AUR）
 paru -S shisa
+
 # Arch Linux（发行包）
 sudo pacman -U ./shisa-<version>-1-x86_64.pkg.tar.zst
+
 # Fedora
 sudo dnf install ./shisa-<version>-1.x86_64.rpm
+
 # Debian 或 Ubuntu
 sudo apt install ./shisa_<version>-1_amd64.deb
+```
 
+**设置应用锁密码并启动两个服务。**
+
+```sh
 sudo passwd shisa-lock
 sudo systemctl enable --now shisad.service
 systemctl --user daemon-reload
 systemctl --user enable --now shisa-agent.service
 ```
 
-应用锁密码和登录密码是分开的。升级后重启这两个服务，再重新打开设置窗口。Fedora 和 Debian 包由 CI 构建，暂无真机 KDE 验收。
+<sub>应用锁密码属于 `shisa-lock` 账号，和登录密码分开。升级后重启这两个服务，再重新打开 Shisa 设置。Fedora 和 Debian 包由 CI 构建，暂无真机 KDE 验收。</sub>
 
-## 使用
+**保护应用。** 打开 **Shisa 设置**，给每个需要保护的应用开启「启动时要求认证」。
 
-1. 打开 **Shisa 设置**，给需要保护的应用开启「启动时要求认证」。
-2. 借出电脑前，右键点击 Shisa 托盘图标，选择「锁定受保护应用」，再查看通知，确认受保护的窗口已收起。勿扰没开时，通知还会提醒你先开启。如果所有受保护应用都开了「窗口隐藏时也隐藏通知」，就不再提醒。
-3. 拿回电脑后，左键点击托盘图标，或从右键菜单选择「恢复窗口」，在面板里选择应用并认证。原窗口和其中未保存的内容都会保留。
+**借出桌面前**，右键点击托盘图标，选择「锁定受保护应用」。受保护的窗口会收起，启动凭证会撤销。确认通知会提醒你开启勿扰，除非所有受保护应用都开启了「窗口隐藏时也隐藏通知」。
 
-可以在 KDE 快捷键设置中绑定 `shisa lock`，从键盘执行同样的手动上锁。「失焦后隐藏」会在应用失去焦点后收起窗口，并保留启动凭证，所以在免密时长内恢复不会再次认证。借出桌面前请使用「锁定受保护应用」。「窗口隐藏时也隐藏通知」默认关闭，开启后应用的通知弹窗、通知历史和任务管理器图标上的未读角标随窗口一起隐藏和恢复。这个功能借助 Plasma 的按应用通知设置实现，需要 `kwriteconfig6`，只对 Plasma 能识别出来源应用的通知生效。
+**拿回桌面后**，左键点击托盘图标，或从右键菜单选择「恢复窗口」，再选择应用并认证。窗口会带着原来的状态和未保存的内容一起回来。
 
-开启「失焦后隐藏」或「窗口隐藏时也隐藏通知」后，标题旁会出现一个小问号。悬浮可预览说明，点击可固定，点其他位置或按 `Esc` 关闭。
+## 功能
 
-「通用 → 文件改动」列出各功能会修改的用户文件路径。标题旁的问号说明撤销会影响什么，没有待撤销的改动时也能打开。「撤销改动」目前会关闭所有应用的通知隐藏，并恢复仍由 Shisa 管理的通知设置。新应用的分组和其它设置会保留。操作需要 shisad，会话 agent 停止时也能使用。
+### 启动保护
 
-托盘里 Shisa 图标是一个圆环包着锁孔，圆环表示状态：
+从应用菜单、终端、文件关联或 D-Bus 激活启动受保护应用时，会要求输入应用锁密码。Flatpak 和 Portable 应用会按沙盒实际启动的程序解析，规则会跟着应用走。认证通过后，应用按原来的参数、环境和终端继续启动。
+
+### 锁定与恢复
+
+「锁定受保护应用」会收起所有受保护窗口，进程继续运行，同时撤销启动凭证。把 `shisa lock` 绑定到 KDE 快捷键，可以从键盘执行同样的锁定。恢复时窗口状态和未保存内容都会保留。
+
+受保护应用关掉最后一个窗口后会失去窗口权限。免密时长内重新打开不需要密码，超过免密时长后要通过恢复面板认证。
+
+### 失焦后隐藏
+
+默认关闭。开启「失焦后隐藏」后，受保护窗口在失去焦点时收起，但保留启动凭证，所以在免密时长内可以免密恢复。免密时长默认 5 分钟。
+
+### 隐藏通知
+
+默认关闭。开启「窗口隐藏时也隐藏通知」后，应用的通知弹窗、通知历史和任务管理器图标上的未读角标会随窗口一起隐藏和恢复。这个功能使用 Plasma 的按应用通知设置，Arch 上需要可选的 `kconfig` 包（Fedora 为 `kf6-kconfig`，Debian 为 `libkf6config-bin`），只对 Plasma 能识别出来源应用的通知生效。
+
+### 托盘状态
+
+托盘图标是圆环包着锁孔，圆环表示状态：
 
 |                                   图标                                    | 颜色   | 状态                                 |
 | :-----------------------------------------------------------------------: | ------ | ------------------------------------ |
@@ -57,19 +92,27 @@ systemctl --user enable --now shisa-agent.service
 | <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | 琥珀色 | 至少有一个受保护应用可免密启动或还原 |
 |  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | 红色   | shisad 离线                          |
 
-受保护应用关掉最后一个窗口后会失去窗口权限。免密时长内重新打开仍然免密，超过免密时长后要通过 Shisa 的恢复面板认证。tooltip 会说明有几个隐藏应用可免密还原，以及还有几个应用可在免密时长内免密启动。
-
 ## 保护范围
 
-启动认证只覆盖当前生效的保护入口。Shisa 会按 Flatpak 部署元数据和 Portable 配置解析到沙盒实际启动的程序。复制出来的二进制、直接调用沙盒运行时，或解析器读不到的配置，不在覆盖范围内。应用数据不加密，同一账号下的程序仍可读取数据，也可能干扰窗口隐藏。没开「窗口隐藏时也隐藏通知」时，隐藏只管窗口，被隐藏的应用照常弹通知，通知历史也照常能打开。开启后，勿扰期间收到的通知仍会进入通知历史。
+Shisa 不修改桌面入口、应用二进制、进程和应用数据。它的边界：
 
-各种情况下的防护边界见[威胁模型](docs/architecture.md#threat-model)。
+- 复制出来的二进制、直接调用沙盒运行时，或解析器读不到的配置，可以绕过启动保护。
+- 应用数据不加密。同一账号下的程序仍可读取这些数据，也可能干扰窗口隐藏。
+- 没开「窗口隐藏时也隐藏通知」时，通知照常弹出，通知历史也照常能打开。开启后，勿扰期间收到的通知仍会进入通知历史。
+
+完整清单见[威胁模型](docs/architecture.md#threat-model)。
 
 ## 开发
 
 运行 `cargo test --workspace` 检查 Rust 工作区。构建设置程序时，先在 `gui/shisa-settings` 运行 `npm ci` 和 `npm run build`，再在 `gui/shisa-settings/src-tauri` 运行 `cargo build --release --features custom-protocol`。
 
-架构、开发规范和测试方法见[开发文档](docs/README.md)。各发行版的构建与升级验证见[打包指南](docs/packaging.md)。
+## 文档
+
+|                                               |                          |
+| :-------------------------------------------- | :----------------------- |
+| [开发文档](docs/README.md)                    | 架构、开发规范和测试     |
+| [打包指南](docs/packaging.md)                 | 各发行版的构建与升级验证 |
+| [威胁模型](docs/architecture.md#threat-model) | Shisa 覆盖和不覆盖的情况 |
 
 ## 许可证
 
