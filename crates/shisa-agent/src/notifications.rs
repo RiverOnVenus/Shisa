@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
-use shisa_core::dbus::{ManagerProxyBlocking, method_missing};
+use shisa_core::dbus::ManagerProxyBlocking;
 use tracing::{debug, warn};
 
 use plasma::{ConfigLock, Edits, Groups, Image, Plasma};
@@ -82,11 +82,11 @@ impl Concealer {
         let journal = Journal::open(&recovery.dir)?;
         // Read policy after taking the journal lock. A queued refresh with
         // an older policy must not hide notifications again after reset.
-        let enabled: HashSet<_> = match manager.hide_notifications() {
-            Ok(apps) => apps.into_iter().collect(),
-            Err(error) if method_missing(&error) => HashSet::new(),
-            Err(error) => return Err(io::Error::other(error)),
-        };
+        let enabled: HashSet<_> = manager
+            .hide_notifications()
+            .map_err(io::Error::other)?
+            .into_iter()
+            .collect();
         let hidden: HashSet<_> = protected
             .iter()
             .filter(|app| enabled.contains(*app) && !allowed.contains(app))
@@ -115,16 +115,12 @@ impl Recovery {
     fn sync(&self, mut journal: Journal, hidden: &HashSet<String>) -> io::Result<bool> {
         let idle = hidden.is_empty()
             && journal.state.apps.is_empty()
-            && journal.state.pending_hide.is_none()
-            && journal.state.pending_restore.is_none();
+            && journal.state.pending_hide.is_none();
         if idle {
             return Ok(true);
         }
         let lock = self.plasma.lock()?;
         let mut current = self.plasma.read()?;
-        if journal.state.pending_restore.is_some() {
-            self.finish_interrupted(&mut journal, &current)?;
-        }
         let mut groups = current.groups()?;
         self.finish_pending_hide(&mut journal, &current)?;
 
@@ -262,26 +258,6 @@ impl Recovery {
         Ok(())
     }
 
-    fn finish_interrupted(&self, journal: &mut Journal, current: &Image) -> io::Result<()> {
-        match restore_phase(journal, current) {
-            "applied" => self.finish_full(journal),
-            "ready" => Err(invalid(
-                "reset was interrupted; run notifications reset --apply to resume",
-            )),
-            _ => Err(invalid(
-                "plasmanotifyrc changed after an interrupted reset; current settings were kept",
-            )),
-        }
-    }
-
-    fn finish_full(&self, journal: &mut Journal) -> io::Result<()> {
-        self.plasma.sync()?;
-        if let Some(pending) = journal.state.pending_restore.take() {
-            plasma::notify(&pending.changes);
-        }
-        journal.clear()
-    }
-
     fn status(&self) -> io::Result<Status> {
         let journal = Journal::open(&self.dir)?;
         let current = self.plasma.read()?;
@@ -291,7 +267,6 @@ impl Recovery {
             snapshot_originally_absent: journal.snapshot_originally_absent(),
             undo_pending: journal.snapshot_fingerprint().is_some()
                 || !journal.state.apps.is_empty(),
-            restore_phase: restore_phase(&journal, &current),
             apps: journal.state.apps.into_keys().collect(),
             config_error: current.groups().err().map(|error| error.to_string()),
         })
@@ -303,20 +278,6 @@ impl Recovery {
         let lock = self.plasma.lock()?;
         let current = self.plasma.read()?;
         let groups = current.groups()?;
-        match restore_phase(&journal, &current) {
-            "conflict" => {
-                return Err(invalid(
-                    "plasmanotifyrc changed after an interrupted reset; current settings were kept",
-                ));
-            }
-            "applied" => return self.finish_full(&mut journal),
-            "ready" => {
-                // Retire old full-file intent before making any field edits.
-                journal.state.pending_restore = None;
-                journal.save()?;
-            }
-            _ => {}
-        }
         self.finish_pending_hide(&mut journal, &current)?;
         self.reveal(&mut journal, &lock, &current, &groups, |_| true)?;
         journal.clear()
@@ -336,20 +297,6 @@ fn notification_hiding_disabled() -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn restore_phase(journal: &Journal, current: &Image) -> &'static str {
-    let Some(pending) = &journal.state.pending_restore else {
-        return "none";
-    };
-    let fingerprint = current.fingerprint();
-    if journal.snapshot_fingerprint() == Some(fingerprint.as_str()) {
-        "applied"
-    } else if fingerprint == pending.before {
-        "ready"
-    } else {
-        "conflict"
-    }
 }
 
 fn notify_saved_keys<'a>(originals: &Apps, apps: impl IntoIterator<Item = &'a String>) {
@@ -430,7 +377,6 @@ struct Status {
     snapshot_available: bool,
     snapshot_originally_absent: bool,
     undo_pending: bool,
-    restore_phase: &'static str,
     apps: Vec<String>,
     config_error: Option<String>,
 }
@@ -455,9 +401,6 @@ pub fn command(args: &[String]) -> io::Result<()> {
                 println!("Original notification file backup is available.");
             } else {
                 println!("No original notification file backup is available.");
-            }
-            if status.restore_phase != "none" {
-                println!("Interrupted reset: {}", status.restore_phase);
             }
             if !status.apps.is_empty() {
                 println!("Saved notification fields: {}", status.apps.join(", "));

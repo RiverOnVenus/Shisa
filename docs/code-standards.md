@@ -17,7 +17,7 @@
 ## Tests
 
 - When existing coverage misses a bug, add a regression test. Check that it fails on the old behavior for the expected reason and passes with the fix.
-- When changing defaults, config readers, or migrations, cover old configurations that omit the field and configurations with an explicit user value, including explicit values such as zero or false when supported.
+- When changing defaults or config readers, cover a file that omits the field and one with an explicit value, including zero or false. Do not add a migration for an older file format: the project has one user and no compatibility path.
 - Use [Tests and verification](testing.md) to pick checks for the affected paths. Report automated, isolated-session, and live desktop results separately when applicable. Identify relevant checks that were skipped.
 
 ## Commits
