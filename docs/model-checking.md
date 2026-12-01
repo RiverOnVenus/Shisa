@@ -107,7 +107,9 @@ seconds with no mismatch. See [Refinement test](#refinement-test).
 
 `model/` is a separate workspace, like `fuzz/`, so the root
 `cargo test --workspace` does not build the model or its dependency tree. The
-formatting check in `test.yml` covers `model/Cargo.toml`.
+formatting check in `test.yml` covers `model/Cargo.toml`. A separate
+`quality.yml` workflow runs the model check and refinement weekly and on
+manual dispatch, so the main test workflow still does not build the model.
 
 ## Refinement test
 
@@ -169,6 +171,6 @@ model that cannot report a known violation would not be useful.
   limit, reparenting, or a PID reused while an authentication is pending.
 - `SelfExec`, `CallerGone`, shared files between apps, AS-5, AS-7, AS-8, and
   settings generations stay with the table and property tests.
-- Keep the check manual. It is fast enough to run locally, but the separate
-  workspace and the stateright dependency keep it out of the main test
-  workflow.
+- Keep the main test workflow free of the model. `quality.yml` runs both
+  checks weekly and on manual dispatch, and the local commands above remain
+  the fastest feedback while changing the model.

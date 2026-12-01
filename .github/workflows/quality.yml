@@ -1,0 +1,35 @@
+name: Quality
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Monday 04:00 UTC. The fuzz workflow runs an hour earlier.
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - name: Model check
+        run: cargo run --manifest-path model/Cargo.toml --release --locked
+      - name: Refinement test
+        run: cargo test --manifest-path model/Cargo.toml --test refinement --locked
