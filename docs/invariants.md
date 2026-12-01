@@ -148,6 +148,9 @@ prove them.
 
 When a change adds or alters a rule, update the row in the same change. A new
 property test names the invariant it checks in its comment. `tests/docs.sh`
-checks that every test name in this catalog still has a matching definition and
-runs in CI. A counterexample is most useful when it can be replayed as a
-minimal proptest case and traced to one of these identifiers.
+checks that every test name in this catalog and in the
+[defect register](bug-properties.md) still has a matching definition, and runs
+in CI. A counterexample is most useful when it can be replayed as a minimal
+proptest case and traced to one of these identifiers. Defects outside the
+policy core, and the properties that generalize them, are listed in the
+[defect register](bug-properties.md).

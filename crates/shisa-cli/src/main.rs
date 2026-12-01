@@ -616,7 +616,9 @@ fn unlock_dbus(app: &str, language: Language) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -624,13 +626,52 @@ mod tests {
 
     #[test]
     fn invalid_ids_do_not_select_an_app_or_global_lock() {
-        use std::os::unix::ffi::OsStringExt;
         for command in ["lock", "unlock", "protect", "unprotect", "resolve"] {
             assert_eq!(parse_command(&args(&[command, ""])), None);
             assert_eq!(
                 parse_command(&[command.into(), OsString::from_vec(vec![0xff])]),
                 None
             );
+        }
+    }
+
+    proptest! {
+        /// A non-UTF-8 argument used to reach the daemon through a lossy
+        /// string. No command may accept one in an app position.
+        #[test]
+        fn no_invalid_byte_sequence_is_read_as_an_app_id(
+            tail in prop::collection::vec(any::<u8>(), 0..8),
+        ) {
+            let mut bytes = vec![0xff];
+            bytes.extend(tail);
+            let bad = OsString::from_vec(bytes);
+            for command in ["lock", "unlock", "protect", "unprotect", "resolve"] {
+                prop_assert_eq!(parse_command(&[OsString::from(command), bad.clone()]), None);
+            }
+            prop_assert_eq!(parse_command(&[bad]), None);
+        }
+
+        /// Only `shisa lock` with no argument may carry an empty app id. Any
+        /// other accepted command names a non-empty app.
+        #[test]
+        fn an_accepted_app_id_is_never_empty(
+            items in prop::collection::vec("[a-z]{0,6}", 0..4),
+        ) {
+            let items: Vec<OsString> = items.into_iter().map(OsString::from).collect();
+            if let Some(command) = parse_command(&items) {
+                match command {
+                    Command::Lock(app) if app.is_empty() => {
+                        prop_assert_eq!(items, vec![OsString::from("lock")]);
+                    }
+                    Command::Unlock(app)
+                    | Command::Resolve(app)
+                    | Command::Lock(app)
+                    | Command::Protect { app, .. } => {
+                        prop_assert!(!app.is_empty());
+                    }
+                    Command::Help | Command::Status => {}
+                }
+            }
         }
     }
 

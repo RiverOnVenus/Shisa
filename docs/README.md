@@ -3,6 +3,7 @@
 - [Architecture and threat model](architecture.md)
 - [Policy invariants](invariants.md)
 - [Policy model checking](model-checking.md)
+- [Historical defects and their checks](bug-properties.md)
 - [Code standards](code-standards.md)
 - [Tests and verification](testing.md)
 - [Packaging and installation verification](packaging.md)

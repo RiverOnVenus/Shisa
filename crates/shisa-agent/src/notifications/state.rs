@@ -524,4 +524,78 @@ mod tests {
         fs::write(snapshot_path(&dir, 0), &oversized.bytes).unwrap();
         assert!(Journal::open(&dir).unwrap().read_snapshot().is_err());
     }
+
+    use proptest::prelude::*;
+
+    fn recordable_value() -> impl Strategy<Value = String> {
+        prop_oneof![
+            prop::sample::select(vec![
+                "true", "false", "1", "0", "yes", "no", "on", "off", "True", "False", "YES", "NO",
+                "On", "Off",
+            ])
+            .prop_map(str::to_owned),
+            proptest::string::string_regex("[A-Za-z0-9]{1,16}").unwrap(),
+        ]
+    }
+
+    fn escaped_name() -> impl Strategy<Value = String> {
+        (
+            proptest::string::string_regex("[A-Za-z0-9.]{0,8}").unwrap(),
+            prop::sample::select(vec!['[', ']', '\\', '\u{7}']),
+            proptest::string::string_regex("[A-Za-z0-9.]{0,8}").unwrap(),
+        )
+            .prop_map(|(prefix, escaped, suffix)| format!("{prefix}{escaped}{suffix}"))
+    }
+
+    /// KConfig reads all of these as booleans. A record that accepted only
+    /// one spelling made the whole journal unreadable, so every switch was
+    /// restored to Plasma's default instead of the user's value.
+    #[test]
+    fn every_kconfig_boolean_spelling_is_recordable() {
+        for value in [
+            "true", "false", "1", "0", "yes", "no", "on", "off", "True", "False", "YES", "NO",
+            "On", "Off",
+        ] {
+            assert!(recordable(value), "{value}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_recordable_value_survives_the_record(value in recordable_value()) {
+            prop_assert!(recordable(&value));
+            let mut state = State::default();
+            state.apps.insert(
+                "chat".to_owned(),
+                BTreeMap::from([(
+                    "ShowPopups".to_owned(),
+                    Original::Value { value: value.clone() },
+                )]),
+            );
+            state.validate(None).unwrap();
+            let bytes = encode(&state).unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let (_, body) = text.split_once('\n').unwrap();
+            let decoded: State = toml::from_str(body).unwrap();
+            prop_assert_eq!(decoded.apps, state.apps);
+        }
+
+        /// An app id with KConfig group syntax cannot be read back, so it must
+        /// never enter the journal in the first place.
+        #[test]
+        fn an_escaped_group_name_cannot_enter_the_record(app in escaped_name()) {
+            prop_assert!(!plain_group_name(&app));
+            let mut state = State::default();
+            state.apps.insert(
+                app,
+                BTreeMap::from([(
+                    "ShowPopups".to_owned(),
+                    Original::Value {
+                        value: "false".to_owned(),
+                    },
+                )]),
+            );
+            prop_assert!(state.validate(None).is_err());
+        }
+    }
 }

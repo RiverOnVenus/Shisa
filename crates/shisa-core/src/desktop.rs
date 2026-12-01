@@ -475,10 +475,16 @@ pub fn display_name(app_id: &str, env: &Env) -> String {
 /// at the entry or byte budget returns no aliases: a partial table cannot
 /// tell which identifiers are ambiguous.
 pub fn window_aliases(app_ids: &[String], env: &Env) -> Vec<(String, String)> {
+    window_aliases_with(app_ids, env, MAX_ENTRIES)
+}
+
+/// The same table with an explicit entry budget. Tests use a small budget to
+/// exercise the rule that a partial scan publishes no aliases.
+fn window_aliases_with(app_ids: &[String], env: &Env, limit: usize) -> Vec<(String, String)> {
     if app_ids.is_empty() {
         return Vec::new();
     }
-    let (files, complete) = all_desktop_files_with(env, MAX_ENTRIES);
+    let (files, complete) = all_desktop_files_with(env, limit);
     if !complete {
         return Vec::new();
     }
@@ -2949,5 +2955,105 @@ mod tests {
             ),
         );
         assert!(resolve("grp.one", &fx.env).unwrap().paths.is_empty());
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn property_fixture() -> Fixture {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            fixture(&format!("prop-{}", NEXT.fetch_add(1, Ordering::Relaxed)))
+        }
+
+        fn desktop_entry(class: Option<&str>) -> String {
+            let class = class.map_or_else(String::new, |class| format!("StartupWMClass={class}\n"));
+            format!("[Desktop Entry]\nName=App\nExec=app\n{class}")
+        }
+
+        proptest! {
+            /// A window class must map to exactly one app, that app must be
+            /// one the caller asked about, and no class may be another
+            /// installed app's id. A partial scan must publish nothing.
+            #[test]
+            fn every_alias_names_one_unambiguous_claimant(
+                entries in prop::collection::btree_map(
+                    0usize..6,
+                    prop::option::of((0usize..6, any::<bool>())),
+                    0..6,
+                ),
+                wanted in prop::collection::vec(0usize..6, 0..=6),
+            ) {
+                let fx = property_fixture();
+                let ids: Vec<String> = entries.keys().map(|index| format!("app{index}")).collect();
+                let mut claims: std::collections::HashMap<String, Vec<String>> =
+                    std::collections::HashMap::new();
+                for (index, class) in &entries {
+                    let id = format!("app{index}");
+                    let class = class.map(|(number, is_app_id)| {
+                        if is_app_id {
+                            format!("app{number}")
+                        } else {
+                            format!("class{number}")
+                        }
+                    });
+                    app(&fx, &id, &desktop_entry(class.as_deref()));
+                    if let Some(class) = class
+                        && class != id
+                    {
+                        claims.entry(class).or_default().push(id);
+                    }
+                }
+                let wanted: Vec<String> = wanted
+                    .iter()
+                    .filter(|index| entries.contains_key(*index))
+                    .map(|index| format!("app{index}"))
+                    .collect();
+                let mut expected: Vec<(String, String)> = claims
+                    .into_iter()
+                    .filter(|(class, claimants)| {
+                        claimants.len() == 1
+                            && !ids.contains(class)
+                            && wanted.contains(&claimants[0])
+                    })
+                    .map(|(class, claimants)| (class, claimants[0].clone()))
+                    .collect();
+                expected.sort();
+                prop_assert_eq!(window_aliases_with(&wanted, &fx.env, MAX_ENTRIES), expected);
+            }
+        }
+
+        /// The alias cache is only safe because a partial table is discarded.
+        /// A scan that read the alias but exhausted the budget before
+        /// finishing must discard the partial table.
+        #[test]
+        fn a_partial_scan_publishes_no_aliases() {
+            let fx = property_fixture();
+            app(
+                &fx,
+                "app0",
+                "[Desktop Entry]\nName=App\nExec=app\nStartupWMClass=app0-class\n",
+            );
+            let second = fx.dir.join("second-share");
+            std::fs::create_dir_all(second.join("applications")).unwrap();
+            for name in ["junk-1", "junk-2"] {
+                std::fs::write(second.join("applications").join(name), "").unwrap();
+            }
+            let mut env = fx.env.clone();
+            env.data_dirs.push(second);
+            let wanted = vec!["app0".to_string()];
+            assert_eq!(
+                window_aliases_with(&wanted, &fx.env, MAX_ENTRIES),
+                vec![("app0-class".into(), "app0".into())]
+            );
+            // The first directory produced the alias, then the second one
+            // exhausted the two-entry budget. Without the completeness guard
+            // this partial table would publish that alias.
+            assert!(
+                window_aliases_with(&wanted, &env, 2).is_empty(),
+                "a scan that read the alias but stopped early must not publish it"
+            );
+        }
     }
 }
