@@ -3025,7 +3025,8 @@ mod tests {
         }
 
         /// The alias cache is only safe because a partial table is discarded.
-        /// A scan that stops before reading the entry must return no alias.
+        /// A scan that read the alias but exhausted the budget before
+        /// finishing must discard the partial table.
         #[test]
         fn a_partial_scan_publishes_no_aliases() {
             let fx = property_fixture();
@@ -3034,14 +3035,24 @@ mod tests {
                 "app0",
                 "[Desktop Entry]\nName=App\nExec=app\nStartupWMClass=app0-class\n",
             );
+            let second = fx.dir.join("second-share");
+            std::fs::create_dir_all(second.join("applications")).unwrap();
+            for name in ["junk-1", "junk-2"] {
+                std::fs::write(second.join("applications").join(name), "").unwrap();
+            }
+            let mut env = fx.env.clone();
+            env.data_dirs.push(second);
             let wanted = vec!["app0".to_string()];
             assert_eq!(
                 window_aliases_with(&wanted, &fx.env, MAX_ENTRIES),
                 vec![("app0-class".into(), "app0".into())]
             );
+            // The first directory produced the alias, then the second one
+            // exhausted the two-entry budget. Without the completeness guard
+            // this partial table would publish that alias.
             assert!(
-                window_aliases_with(&wanted, &fx.env, 0).is_empty(),
-                "a scan that stopped before reading any entry must not publish an alias"
+                window_aliases_with(&wanted, &env, 2).is_empty(),
+                "a scan that read the alias but stopped early must not publish it"
             );
         }
     }
