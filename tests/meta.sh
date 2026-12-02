@@ -33,14 +33,14 @@ run() {
 # Shell syntax. PKGBUILD and the pacman install script are bash too.
 while IFS= read -r file; do
     run "$file: bash syntax" bash -n "$root/$file"
-done < <(git -C "$root" ls-files '*.sh' 'PKGBUILD' '*.install')
+done < <(git -C "$root" ls-files '*.sh' ':(glob)**/PKGBUILD' '*.install')
 
 # ShellCheck adds semantic checks beyond the parser. The sudo redirects in
 # the live scripts are intentionally the invoking user's and carry a disable.
 if command -v shellcheck >/dev/null 2>&1; then
     while IFS= read -r file; do
         run "$file: shellcheck" shellcheck --severity=warning "$root/$file"
-    done < <(git -C "$root" ls-files '*.sh' 'PKGBUILD' '*.install')
+    done < <(git -C "$root" ls-files '*.sh' ':(glob)**/PKGBUILD' '*.install')
 else
     checked=$((checked + 1))
     fail "shellcheck is missing (install shellcheck)"
@@ -73,7 +73,7 @@ fi
 if command -v xmllint >/dev/null 2>&1; then
     while IFS= read -r file; do
         run "$file: XML" xmllint --nonet --noout "$root/$file"
-    done < <(git -C "$root" ls-files '*.xml' '*.svg' '*.policy')
+    done < <(git -C "$root" ls-files '*.xml' '*.svg' '*.policy' 'data/io.github.RiverOnVenus.Shisa.conf')
 else
     checked=$((checked + 1))
     fail "xmllint is missing (install libxml2 or libxml2-utils)"
@@ -105,7 +105,7 @@ check_unit() {
         fail "$file: systemd unit"
         return
     fi
-    if printf '%s\n' "$output" | grep -Fq -- "$tmp/$base"; then
+    if [[ $output == *"$tmp/$base"* ]]; then
         printf '%s\n' "$output" >&2
         fail "$file: systemd unit warning"
     fi

@@ -59,6 +59,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   }),
 }));
 
+import { invoke } from "@tauri-apps/api/core";
 import Restore from "../src/Restore.svelte";
 
 let app;
@@ -134,6 +135,37 @@ test("a unique display name needs no id", async () => {
   ]);
 });
 
+test("a focus refresh and a restore share the outstanding installed-app scan", async () => {
+  state.installed = [["org.example.editor", "Text Editor", ""]];
+  state.hidden = { "org.example.editor": 1 };
+  await render();
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(Date.now() + 31_000);
+    const original = invoke.getMockImplementation();
+    let finish;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    invoke.mockImplementation((cmd, args) =>
+      cmd === "list_installed" ? pending : original(cmd, args),
+    );
+    try {
+      invoke.mockClear();
+      window.dispatchEvent(new Event("focus"));
+      document.querySelector(".row").click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(invoke.mock.calls.filter(([cmd]) => cmd === "list_apps")).toHaveLength(2);
+      expect(invoke.mock.calls.filter(([cmd]) => cmd === "list_installed")).toHaveLength(1);
+    } finally {
+      invoke.mockImplementation(original);
+      finish(state.installed);
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(document.body.textContent).toContain("Restored.");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("restoring the last window confirms before the panel closes", async () => {
   state.installed = [["org.example.editor", "Text Editor", ""]];
   state.hidden = { "org.example.editor": 1 };
@@ -150,6 +182,25 @@ test("restoring the last window confirms before the panel closes", async () => {
     expect(document.activeElement?.getAttribute("aria-label")).toBe("Close"),
   );
   await vi.waitFor(() => expect(close).toHaveBeenCalled(), { timeout: 2000 });
+});
+
+test("locking during the last restore confirmation keeps the lock result visible", async () => {
+  state.installed = [["org.example.editor", "Text Editor", ""]];
+  state.hidden = { "org.example.editor": 1 };
+  await render();
+  vi.useFakeTimers();
+  try {
+    document.querySelector(".row").click();
+    await vi.advanceTimersByTimeAsync(0);
+    const lock = document.querySelector(".blank-actions button:last-child");
+    expect(lock.textContent.trim()).toBe("Lock now");
+    lock.click();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(document.body.textContent).toContain("Lock applied.");
+    expect(close).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a restore that leaves the window hidden shows an error", async () => {

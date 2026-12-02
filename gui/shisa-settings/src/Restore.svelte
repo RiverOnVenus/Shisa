@@ -63,6 +63,7 @@
   // application directories for every ListInstalled call, so a two-second
   // poll must not repeat that work. A failed read waits less before retrying.
   let installed = null;
+  let installedRead = null;
   let installedNextTry = 0;
   const INSTALLED_AGE = 30_000;
   const INSTALLED_RETRY = 5_000;
@@ -138,6 +139,11 @@
   /// index, and a missing entry falls back to the app id.
   async function installedApps() {
     if (Date.now() < installedNextTry) return installed;
+    installedRead ??= readInstalledApps();
+    return installedRead;
+  }
+
+  async function readInstalledApps() {
     try {
       const rows = await invoke("list_installed");
       installed = new Map(rows.map(([id, name, icon]) => [id, { name, icon }]));
@@ -146,6 +152,8 @@
       // Keep the previous index, or none on the first read, and do not
       // repeat the daemon's directory walk on every poll.
       installedNextTry = Date.now() + INSTALLED_RETRY;
+    } finally {
+      installedRead = null;
     }
     return installed;
   }
@@ -303,6 +311,7 @@
 
   async function lockAll() {
     if (busyLock || hasProtected !== true) return;
+    clearTimeout(closeTimer);
     busyLock = true;
     notice = "";
     error = "";

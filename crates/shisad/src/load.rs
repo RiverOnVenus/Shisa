@@ -75,10 +75,6 @@ fn read_config_with(
     shisa_core::files::read_small_text(path, MAX_CONFIG_SIZE, |_, meta| owner(path, meta))
 }
 
-fn uid_of(name: &str) -> Option<u32> {
-    shisa_core::users::uid(name)
-}
-
 /// The account name comes from NSS and must not reshape the path it is joined
 /// onto. A name that is empty, `.`, `..`, has a slash, or has a NUL is refused.
 fn config_file_name(name: &str) -> Result<String, String> {
@@ -454,22 +450,23 @@ fn load_with(
         let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(uid) = uid_of(name) else {
-            // The account may be gone, or the lookup may have failed (NSS
-            // down, a transient error). Without an answer the user is not
-            // known to have no configuration, so keep what the previous
-            // policy had for this name. Protection only grows here.
-            match old.users.iter().find(|(_, user)| user.name == name) {
-                Some((uid, previous)) => {
-                    warn!("{name}: cannot resolve the account, keeping the previous policy");
+        let uid = match shisa_core::users::lookup_uid(name) {
+            Ok(Some(uid)) => uid,
+            result => {
+                match result {
+                    Err(e) => warn!("{name}: account lookup failed: {e}"),
+                    _ => warn!("{name}: account not found"),
+                }
+                if let Some((uid, previous)) = old.users.iter().find(|(_, user)| user.name == name)
+                {
+                    warn!("{name}: keeping the previous policy");
                     policy
                         .users
                         .insert(*uid, remark_user(marker, previous, marks));
                 }
-                None => warn!("{}: no such user, ignored", path.display()),
+                failures.users.push(name.to_string());
+                continue;
             }
-            failures.users.push(name.to_string());
-            continue;
         };
         let parsed = read_config_with(&path, owner)
             .map_err(|e| e.to_string())
@@ -1385,8 +1382,7 @@ mod tests {
         let name = "shisa-test-missing-user";
         let bin = dir.join("bin");
         fs::write(&bin, "x").unwrap();
-        // The file exists but no account has this name, which is the same
-        // answer a failed lookup gives.
+        // A missing account still retains the last policy associated with its name.
         fs::write(dir.join(format!("{name}.toml")), "").unwrap();
         let previous = UserPolicy {
             name: name.into(),
