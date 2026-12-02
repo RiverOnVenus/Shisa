@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # The per-user policy files list the apps and paths a user protects. Earlier
 # packages installed them world-readable, so tighten the directory and files
 # whenever the package is installed or upgraded. Returns 0 when it tightened

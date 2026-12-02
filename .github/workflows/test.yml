@@ -59,7 +59,16 @@ jobs:
         timeout-minutes: 5
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxml2-utils desktop-file-utils python3-yaml
+          sudo apt-get install -y --no-install-recommends libxml2-utils desktop-file-utils python3-yaml shellcheck
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: false
+      - name: Install actionlint
+        timeout-minutes: 5
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Repository checks
         timeout-minutes: 5
         run: tests/meta.sh

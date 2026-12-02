@@ -8,7 +8,7 @@
 # that the test still exercises the rule.
 set -euo pipefail
 
-here=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname -- "$here")
 missing=0
 checked=0
