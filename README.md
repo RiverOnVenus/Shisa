@@ -12,8 +12,6 @@ Hide private windows before lending your unlocked desktop, then require a separa
 [![Release](https://img.shields.io/github/v/release/RiverOnVenus/Shisa?label=release&color=111111)](https://github.com/RiverOnVenus/Shisa/releases)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-111111)](LICENSE)
 
-Linux · systemd · polkit · KDE Plasma 6 on Wayland
-
 English · [简体中文](README.zh-CN.md)
 
 <br>
