@@ -1,3 +1,6 @@
+# shellcheck shell=bash
+# makepkg reads the package metadata after sourcing this file.
+# shellcheck disable=SC2034
 # Maintainer: RiverOnVenus <aur@zhui.dev>
 pkgname=shisa
 pkgver=0.1.12
@@ -19,7 +22,7 @@ source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgv
 sha256sums=('2dab3dd97507b65895071c195691c6dd57190949a1add79fa9cd281bae74decb')
 
 prepare() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$pkgver" || return 1
     export RUSTUP_TOOLCHAIN=stable
     cargo fetch --locked
     ( cd gui/shisa-settings/src-tauri && cargo fetch --locked )
@@ -27,11 +30,11 @@ prepare() {
 }
 
 build() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$pkgver" || return 1
     export RUSTUP_TOOLCHAIN=stable
     # Keep build paths out of the binaries so the package does not mention
     # the build directory.
-    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build/shisa --remap-path-prefix=$HOME/.cargo=/build/cargo"
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${srcdir:?}=/build/shisa --remap-path-prefix=$HOME/.cargo=/build/cargo"
     # The settings window is a Tauri app. Its frontend is built here so the
     # package is built from source rather than from a prebuilt bundle.
     ( cd gui/shisa-settings && npm run build )
@@ -40,7 +43,7 @@ build() {
 }
 
 check() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$pkgver" || return 1
     export RUSTUP_TOOLCHAIN=stable
     cargo test --workspace --release --frozen
     # The settings window is outside the workspace, and its frontend rules are
@@ -51,9 +54,9 @@ check() {
 }
 
 package() {
-    cd "$pkgname-$pkgver"
+    cd "$pkgname-$pkgver" || return 1
 
-    install -Dm755 target/release/shisad "$pkgdir/usr/bin/shisad"
+    install -Dm755 target/release/shisad "${pkgdir:?}/usr/bin/shisad"
     install -Dm755 target/release/shisa "$pkgdir/usr/bin/shisa"
     install -Dm755 target/release/shisa-agent "$pkgdir/usr/bin/shisa-agent"
     install -Dm755 gui/shisa-settings/src-tauri/target/release/shisa-settings \

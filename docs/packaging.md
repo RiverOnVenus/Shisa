@@ -33,6 +33,8 @@ The source archive and its checksum depend on the tag, so keep this order.
 
 `make-source.sh` refuses a tag whose workspace `Cargo.toml`, settings `Cargo.toml`, `package.json`, and `tauri.conf.json` do not all name the PKGBUILD version. The settings window compares its own version with `shisad`'s, so a manifest that lags behind would leave a permanent mismatch notice on a correct install.
 
+If hashing or generating the package metadata fails, `release.sh` leaves the existing `PKGBUILD` and `.SRCINFO` in place.
+
 The source archive excludes `packaging/`, so the checksum commit does not change the tarball or the checksum.
 
 ## Build a local test package
