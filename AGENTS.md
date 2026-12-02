@@ -9,9 +9,16 @@ between the design and the implementation before changing either.
 
 ## Subsystem design and review
 
-The design references live under [docs/subsystems](docs/subsystems). Update the
-affected reference in the same change when behavior, interfaces, or failure
-handling changes. The [policy invariant catalog](docs/invariants.md) names the
+Read [docs/subsystems/README.md](docs/subsystems/README.md) before changing a
+subsystem. Update the affected reference in the same change when behavior,
+interfaces, or failure handling changes. The page also says what a new
+reference must contain and how to review the change.
+
+## Reviewing contributions
+
+Before running a contributed change, read
+[docs/reviewing-contributions.md](docs/reviewing-contributions.md). A change
+that touches a privileged path stops for the maintainer. The [policy invariant catalog](docs/invariants.md) names the
 launch, ticket, instance, autostart, lock, window, and reload rules and maps
 each one to a table test, a property, or a named gap. Keep the row and its
 check in sync.
@@ -48,8 +55,9 @@ personal data.
 
 ## Lessons from fixed defects
 
-Before generalizing a fix, read the [defect register](docs/bug-properties.md)
-and the scope in the [model-checking guide](docs/model-checking.md). A defect
-that belongs to the kernel, D-Bus, KWin, polkit, or PAM has a named gap there,
-not a property test. A property that never failed against the old behavior is
-not yet a useful property.
+Before generalizing a fix, read the [review lessons](docs/lessons.md), the
+[defect register](docs/bug-properties.md), and the scope in the
+[model-checking guide](docs/model-checking.md). A defect that belongs to the
+kernel, D-Bus, KWin, polkit, or PAM has a named gap there, not a property test.
+A property that never failed against the old behavior is not yet a useful
+property.

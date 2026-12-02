@@ -8,7 +8,7 @@
 # The package checks own the real executable paths.
 set -euo pipefail
 
-here=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname -- "$here")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/shisa-meta.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -35,6 +35,17 @@ while IFS= read -r file; do
     run "$file: bash syntax" bash -n "$root/$file"
 done < <(git -C "$root" ls-files '*.sh' 'PKGBUILD' '*.install')
 
+# ShellCheck adds semantic checks beyond the parser. The sudo redirects in
+# the live scripts are intentionally the invoking user's and carry a disable.
+if command -v shellcheck >/dev/null 2>&1; then
+    while IFS= read -r file; do
+        run "$file: shellcheck" shellcheck --severity=warning "$root/$file"
+    done < <(git -C "$root" ls-files '*.sh' 'PKGBUILD' '*.install')
+else
+    checked=$((checked + 1))
+    fail "shellcheck is missing (install shellcheck)"
+fi
+
 # YAML, including GitHub workflows and the package manifest.
 while IFS= read -r file; do
     run "$file: YAML" python3 - "$root/$file" <<'PY'
@@ -45,6 +56,18 @@ with open(sys.argv[1], "rb") as handle:
     yaml.safe_load(handle)
 PY
 done < <(git -C "$root" ls-files '*.yml' '*.yaml')
+
+# GitHub Actions semantics, including the shell in run blocks when shellcheck
+# is on PATH. The YAML check above only proves the files parse.
+if command -v actionlint >/dev/null 2>&1; then
+    checked=$((checked + 1))
+    if ! (cd "$root" && actionlint -no-color); then
+        fail "GitHub workflows: actionlint"
+    fi
+else
+    checked=$((checked + 1))
+    fail "actionlint is missing (install actionlint)"
+fi
 
 # XML, SVG, and polkit policy files. --nonet keeps a DTD from reaching out.
 if command -v xmllint >/dev/null 2>&1; then
@@ -98,8 +121,9 @@ else
 fi
 
 # Local links in Markdown and inline HTML. Fenced code and inline code are
-# skipped, and so are URLs, anchors, and absolute paths.
-run "Markdown local links" python3 - "$root" <<'PY'
+# skipped, and so are URLs and absolute paths. A fragment is checked against
+# the headings and explicit anchors of the target Markdown file.
+run "Markdown local links and anchors" python3 - "$root" <<'PY'
 import os
 import re
 import subprocess
@@ -110,9 +134,48 @@ files = subprocess.check_output(
     ["git", "-C", root, "ls-files", "*.md"], text=True
 ).splitlines()
 inline = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-html = re.compile(r'(?:src|href)="([^"]+)"')
+html_href = re.compile(r'href="([^"]+)"')
+html_src = re.compile(r'src="([^"]+)"')
+heading = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+explicit_anchor = re.compile(r'<a\s+(?:name|id)="([^"]+)"')
+
+
+def slug(text):
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = text.strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
+    return text.replace(" ", "-")
+
+
+def anchors_for(path):
+    seen = {}
+    found = set()
+    in_fence = False
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            match = heading.match(line)
+            if match:
+                base = slug(match.group(2))
+                count = seen.get(base, 0)
+                seen[base] = count + 1
+                found.add(base if count == 0 else f"{base}-{count}")
+            found.update(explicit_anchor.findall(line))
+    return found
+
+
+anchors = {
+    relative: anchors_for(os.path.join(root, relative)) for relative in files
+}
 missing = 0
 checked = 0
+anchors_checked = 0
 
 for relative in files:
     path = os.path.join(root, relative)
@@ -127,32 +190,53 @@ for relative in files:
             if in_fence:
                 continue
             line = re.sub(r"`[^`]*`", "", line)
-            for target in inline.findall(line) + html.findall(line):
+            targets = [(target, True) for target in inline.findall(line)]
+            targets += [(target, True) for target in html_href.findall(line)]
+            targets += [(target, False) for target in html_src.findall(line)]
+            for target, check_anchor in targets:
                 target = target.strip()
                 if target.startswith("<") and target.endswith(">"):
                     target = target[1:-1]
                 target = target.split()[0] if target.split() else ""
-                target = target.split("#", 1)[0]
-                if not target or target.startswith(
-                    ("http://", "https://", "mailto:", "ftp:", "/", "#")
+                path_part, _, fragment = target.partition("#")
+                if not path_part and not fragment:
+                    continue
+                if path_part.startswith(
+                    ("http://", "https://", "mailto:", "ftp:", "/")
                 ):
                     continue
                 checked += 1
-                resolved = os.path.normpath(os.path.join(base, target))
+                if path_part:
+                    resolved = os.path.normpath(os.path.join(base, path_part))
+                else:
+                    resolved = path
                 if not os.path.exists(resolved):
                     print(
-                        f"{relative}: missing link target {target}",
+                        f"{relative}: missing link target {path_part or target}",
+                        file=sys.stderr,
+                    )
+                    missing += 1
+                    continue
+                if not check_anchor or not fragment:
+                    continue
+                if not resolved.endswith(".md") or not os.path.isfile(resolved):
+                    continue
+                target_relative = os.path.relpath(resolved, root)
+                anchors_checked += 1
+                if fragment not in anchors.get(target_relative, set()):
+                    print(
+                        f"{relative}: missing anchor #{fragment} in {target_relative}",
                         file=sys.stderr,
                     )
                     missing += 1
 
 if missing:
     print(
-        f"meta: {checked} local links checked, {missing} missing",
+        f"meta: {checked} local links and {anchors_checked} anchors checked, {missing} missing",
         file=sys.stderr,
     )
     sys.exit(1)
-print(f"meta: {checked} local links resolve")
+print(f"meta: {checked} local links and {anchors_checked} anchors resolve")
 PY
 
 if [ "$failures" -ne 0 ]; then

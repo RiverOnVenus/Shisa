@@ -1,5 +1,8 @@
 # Code standards
 
+For a contributed change, read
+[Reviewing contributions](reviewing-contributions.md) before running it.
+
 ## Code
 
 - Follow the module's naming, types, and error handling. Read callers and existing tests before changing behavior. Preserve interface behavior outside the change's scope.
@@ -29,6 +32,6 @@
 ## Documentation
 
 - Write developer documentation in English. Keep the root [README](../README.md) and its [Simplified Chinese version](../README.zh-CN.md) aligned when user-facing behavior changes.
-- Update the responsible subsystem reference in the same change when its interface, state transitions, user-visible behavior, compatibility, or failure handling changes. Put cross-component guarantees in the [architecture overview](architecture.md) and link to them from related pages.
+- Update the responsible subsystem reference in the same change when its interface, state transitions, user-visible behavior, compatibility, or failure handling changes. Follow the section contract in [Subsystem design references](subsystems/README.md). Put cross-component guarantees in the [architecture overview](architecture.md) and link to them from related pages.
 - Link important behavior to source files, named symbols, and existing tests. Prefer stable file links with symbol names in the text. Keep README diagrams compatible with Mermaid 9.
 - Run `tests/docs.sh` after changing `docs/invariants.md` or `docs/bug-properties.md`. It checks that every test name in the catalog and the defect register still has a definition.

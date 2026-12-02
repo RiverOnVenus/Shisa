@@ -56,6 +56,8 @@ start_shisad() {
   sudo rm -rf "$W/etc"
   sudo install -d -o root -g root -m 755 "$W/etc"
   sudo install -o root -g root -m 644 "$W/user.toml" "$W/etc/$ME.toml"
+  # The log belongs to the invoking user, so the redirect stays outside sudo.
+  # shellcheck disable=SC2024
   sudo env DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SYSTEM_BUS_ADDRESS" \
     "$SHISAD" --config-dir "$W/etc" --lifetime 900 --verbose > "$LOG" 2>&1 &
   for _ in $(seq 25); do grep -q 'shisad ready' "$LOG" 2>/dev/null && break; sleep 0.2; done

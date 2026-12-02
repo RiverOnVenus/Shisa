@@ -42,6 +42,8 @@ trap 'restore; exit 130' INT TERM
 
 sudo -v || exit 1
 sudo install -d -o root -g root -m 755 "$W/etc"
+# The log belongs to the invoking user, so the redirect stays outside sudo.
+# shellcheck disable=SC2024
 sudo "$SHISAD" --config-dir "$W/etc" --lifetime 1800 --verbose > "$W/shisad.log" 2>&1 &
 for _ in $(seq 25); do grep -q 'shisad ready' "$W/shisad.log" 2>/dev/null && break; sleep 0.2; done
 grep -q 'shisad ready' "$W/shisad.log" || { echo "shisad 没起来，见 $W/shisad.log"; exit 1; }

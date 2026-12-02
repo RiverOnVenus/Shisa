@@ -14,6 +14,7 @@ an agent deciding what to run.
 | Bounded model      | [model-checking.md](model-checking.md)                                                                       | Every interleaving of the modeled actions up to the step bound, with no invariant violation                                                                     |
 | Refinement         | [model-checking.md](model-checking.md#refinement-test)                                                       | Replays the model's traces against `shisad::policy::State` and compares tickets, windows, generations, instances, presence, pending requests, and session start |
 | Historical defects | [bug-properties.md](bug-properties.md)                                                                       | 53 defects from the verification log, each mapped to a property, a table test, or a named gap                                                                   |
+| Review lessons     | [lessons.md](lessons.md)                                                                                     | Rules from merged work and the change that prevents a repeat. A rule on three or more days moves to [code-standards.md](code-standards.md)                      |
 | Deletion           | [deletion-audit.md](deletion-audit.md)                                                                       | Measured removal of compatibility code and the reason the remaining large modules stay                                                                          |
 | Performance        | [performance.md](performance.md)                                                                             | Criterion means and individual-call p50/p99 budgets for the pure hot paths                                                                                      |
 
@@ -68,6 +69,8 @@ also run by `test.yml`, so running them locally is only for faster feedback.
 
 - Read `AGENTS.md` and [docs/README.md](README.md) first. Use this page to
   choose the checks after reading the affected subsystem reference.
+- Read [lessons.md](lessons.md) before changing code. A rule that recurs
+  moves into [code-standards.md](code-standards.md).
 - A policy change and its model change belong in the same commit. The
   refinement test only compares the model's current scope, so a stale model
   can still pass.

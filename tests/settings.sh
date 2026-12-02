@@ -179,6 +179,8 @@ say "== T7 a config the daemon cannot parse is reported by status =="
 # protected apps" hint it prints for an account that never configured one, so
 # the user went looking for a setting instead of at the file.
 stop_shisad
+# The copy belongs to the invoking user, so the redirect stays outside sudo.
+# shellcheck disable=SC2024
 sudo cat "$W/user.toml" > "$W/attempt.txt" 2>/dev/null
 printf 'unknown_key = 1\n' >> "$W/user.toml"
 start_shisad
