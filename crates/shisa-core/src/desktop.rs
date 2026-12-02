@@ -347,6 +347,9 @@ pub enum Note {
     SharedRuntime(PathBuf),
     /// The Flatpak entry binary could not be found.
     FlatpakEntryMissing(String),
+    /// The Flatpak launcher selects another installation, deployment, branch,
+    /// architecture, or command than the default entry the resolver reads.
+    FlatpakEntryUnconfirmed(String),
     /// Portable's configuration or the target it names could not be resolved.
     PortableEntryMissing(String),
     /// The command could not be found at all.
@@ -367,11 +370,17 @@ impl Note {
                 p.display()
             ),
             (Note::FlatpakEntryMissing(id), Language::ZhCn) => {
-                format!("{id} 的入口二进制没找到，覆盖不到。")
+                format!("{id} 的入口二进制没找到，覆盖不到。请手工配置实际路径。")
             }
-            (Note::FlatpakEntryMissing(id), Language::En) => {
-                format!("The entry binary for {id} was not found, so it is not covered.")
-            }
+            (Note::FlatpakEntryMissing(id), Language::En) => format!(
+                "The entry binary for {id} was not found, so it is not covered. Add the actual path manually."
+            ),
+            (Note::FlatpakEntryUnconfirmed(id), Language::ZhCn) => format!(
+                "{id} 的启动参数选择了非默认的安装、分支或命令，自动标记的入口可能不是实际运行的二进制。请手工配置实际路径。"
+            ),
+            (Note::FlatpakEntryUnconfirmed(id), Language::En) => format!(
+                "The launcher for {id} selects a non-default installation, branch, or command, so the marked entry may not be the binary that runs. Add the actual path manually."
+            ),
             (Note::PortableEntryMissing(id), Language::ZhCn) => {
                 format!("{id} 的 Portable 配置或目标解析不到，覆盖不到。")
             }
@@ -861,6 +870,16 @@ pub fn resolve_in(index: &Index, app_id: &str, env: &Env) -> Result<Resolved, Er
         };
         let file = match resolve_command(&all, env, &index.portable) {
             Command::File(file) => file,
+            Command::FlatpakEntryUnconfirmed(id, file) => {
+                let note = Note::FlatpakEntryUnconfirmed(id);
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                // The default entry stays so the app can still be protected
+                // and its paths edited. The note says the launch may use
+                // another binary.
+                file
+            }
             Command::Missing => {
                 let note = Note::CommandNotFound(command.clone());
                 if !notes.contains(&note) {
@@ -1293,6 +1312,7 @@ enum Command {
     File(PathBuf),
     Missing,
     FlatpakEntryMissing(String),
+    FlatpakEntryUnconfirmed(String, PathBuf),
     PortableEntryMissing(String),
 }
 
@@ -1322,8 +1342,13 @@ fn resolve_command(all: &[String], env: &Env, portable: &PortableEntries) -> Com
     let runs_flatpak = flatpak_run(args).is_some();
     if runs_flatpak && file.file_name().is_some_and(|n| n == "flatpak") {
         return match flatpak_entry(args, env) {
-            Some(entry) => Command::File(entry),
-            None => Command::FlatpakEntryMissing(flatpak_id(args).unwrap_or_default()),
+            FlatpakEntry::Confirmed(entry) => Command::File(entry),
+            FlatpakEntry::Unconfirmed(entry) => {
+                Command::FlatpakEntryUnconfirmed(flatpak_id(args).unwrap_or_default(), entry)
+            }
+            FlatpakEntry::Missing => {
+                Command::FlatpakEntryMissing(flatpak_id(args).unwrap_or_default())
+            }
         };
     }
     Command::File(file)
@@ -1385,34 +1410,65 @@ fn flatpak_run(args: &[String]) -> Option<usize> {
     None
 }
 
-fn flatpak_id(args: &[String]) -> Option<String> {
-    // Options that take their value as the following word would otherwise
-    // pass a branch or architecture name off as the application id.
-    const VALUED: &[&str] = &[
-        "--branch",
-        "--arch",
-        "--command",
-        "--installation",
-        "--app-path",
-        "--runtime",
-        "--runtime-version",
-    ];
-    let mut i = flatpak_run(args)? + 1;
+/// `flatpak` options that take their value as the following word. Skipping
+/// them keeps a branch, an architecture, or a command from passing as the
+/// application id.
+const FLATPAK_VALUED: &[&str] = &[
+    "--branch",
+    "--arch",
+    "--command",
+    "--installation",
+    "--app-path",
+    "--runtime",
+    "--runtime-version",
+];
+
+/// The system installation that `--system` selects.
+const SYSTEM_FLATPAK: &str = "/var/lib/flatpak";
+
+/// Walk the options of a `flatpak run` command line, calling `visit` for each
+/// one, and return the application id that ends the options.
+fn flatpak_options<'a>(
+    args: &'a [String],
+    mut visit: impl FnMut(&'a str, Option<&'a str>),
+) -> Option<&'a str> {
+    let run = flatpak_run(args)?;
+    let mut i = 1;
     while let Some(arg) = args.get(i) {
-        if arg == "--" {
+        if i == run {
             i += 1;
-            break;
+            continue;
         }
-        if VALUED.contains(&arg.as_str()) {
+        if arg == "--" {
+            // Before `run` it ends the global options, which `flatpak_run`
+            // already walked. After `run` the next word is the app id.
+            if i < run {
+                i += 1;
+                continue;
+            }
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some((name, value)) = arg.split_once('=')
+            && name.starts_with("--")
+        {
+            visit(name, Some(value));
+            i += 1;
+        } else if FLATPAK_VALUED.contains(&arg.as_str()) {
+            visit(arg.as_str(), args.get(i + 1).map(String::as_str));
             i += 2;
         } else if arg.starts_with('-') {
+            visit(arg.as_str(), None);
             i += 1;
         } else {
-            break;
+            return Some(arg.as_str());
         }
     }
-    let id = args.get(i)?;
-    valid_flatpak_id(id).then(|| id.clone())
+    None
+}
+
+fn flatpak_id(args: &[String]) -> Option<String> {
+    let id = flatpak_options(args, |_, _| {})?;
+    valid_flatpak_id(id).then(|| id.to_owned())
 }
 
 /// A reverse-DNS application id with at least three elements. Rejecting
@@ -1428,10 +1484,68 @@ fn valid_flatpak_id(id: &str) -> bool {
         })
 }
 
-fn flatpak_entry(args: &[String], env: &Env) -> Option<PathBuf> {
-    let id = flatpak_id(args)?;
+/// What a `flatpak run` Exec line selects compared with the deployment that
+/// `current/active` and the metadata describe.
+#[derive(Default)]
+struct FlatpakFlags {
+    branch: Option<String>,
+    arch: Option<String>,
+    command: Option<String>,
+    installation: Option<String>,
+    app_path: Option<String>,
+    user: bool,
+    system: bool,
+}
+
+fn flatpak_flags(args: &[String]) -> FlatpakFlags {
+    let mut flags = FlatpakFlags::default();
+    flatpak_options(args, |name, value| match name {
+        "--branch" => flags.branch = value.map(str::to_owned),
+        "--arch" => flags.arch = value.map(str::to_owned),
+        "--command" => flags.command = value.map(str::to_owned),
+        "--installation" => flags.installation = value.map(str::to_owned),
+        "--app-path" => flags.app_path = value.map(str::to_owned),
+        "--user" => flags.user = true,
+        "--system" => flags.system = true,
+        _ => {}
+    });
+    flags
+}
+
+/// The entry an Exec line names and whether the default deployment is the
+/// one that line selects.
+enum FlatpakEntry {
+    /// `current/active` and the metadata command are what the launcher runs.
+    Confirmed(PathBuf),
+    /// The entry exists, but the launcher may select another installation,
+    /// deployment, branch, architecture, or command.
+    Unconfirmed(PathBuf),
+    /// No deployment entry was found.
+    Missing,
+}
+
+fn flatpak_entry(args: &[String], env: &Env) -> FlatpakEntry {
+    let Some(id) = flatpak_id(args) else {
+        return FlatpakEntry::Missing;
+    };
+    let flags = flatpak_flags(args);
+    // A named installation and an explicit app path select something the
+    // default roots and `current/active` do not describe. The first default
+    // entry is still returned so an app can be protected and edited by hand.
+    let outside = flags.installation.is_some() || flags.app_path.is_some();
     for root in &env.flatpak_roots {
-        let base = root.join("app").join(&id).join("current/active");
+        if !outside {
+            // `--user` is the first root the default search tries. `--system`
+            // selects only the system installation.
+            if flags.system && root != Path::new(SYSTEM_FLATPAK) {
+                continue;
+            }
+            if flags.user && root == Path::new(SYSTEM_FLATPAK) {
+                continue;
+            }
+        }
+        let app = root.join("app").join(&id);
+        let base = app.join("current/active");
         let Ok(metadata) = env.read(&base.join("metadata")) else {
             continue;
         };
@@ -1440,9 +1554,9 @@ fn flatpak_entry(args: &[String], env: &Env) -> Option<PathBuf> {
         };
         // The metadata is user-writable. The command names a file inside the
         // deployment, never an absolute or escaping path.
-        let command = Path::new(&command);
-        if command.is_absolute()
-            || command
+        let command_path = Path::new(&command);
+        if command_path.is_absolute()
+            || command_path
                 .components()
                 .any(|c| !matches!(c, std::path::Component::Normal(_)))
         {
@@ -1451,7 +1565,7 @@ fn flatpak_entry(args: &[String], env: &Env) -> Option<PathBuf> {
         let bin_dir = base.join("files/bin");
         let (Ok(real_bin), Ok(real_entry)) = (
             fs::canonicalize(&bin_dir),
-            fs::canonicalize(bin_dir.join(command)),
+            fs::canonicalize(bin_dir.join(command_path)),
         ) else {
             continue;
         };
@@ -1461,10 +1575,79 @@ fn flatpak_entry(args: &[String], env: &Env) -> Option<PathBuf> {
         // Not canonicalized on purpose: `current/active` points at the
         // deployed commit, and the canonical path dies with the next update.
         // The mark follows the links, so a reload finds the new binary.
-        let entry = bin_dir.join(command);
-        return Some(entry);
+        let entry = bin_dir.join(command_path);
+        if outside
+            || !flatpak_confirmed(&flags, &app.join("current"), &base.join("files"), &command)
+        {
+            return FlatpakEntry::Unconfirmed(entry);
+        }
+        return FlatpakEntry::Confirmed(entry);
     }
-    None
+    FlatpakEntry::Missing
+}
+
+/// Whether `current/active` and the metadata command are what the Exec line
+/// selects. A different branch or architecture, or a command that names
+/// another file, means the marked entry may not be the one that runs.
+fn flatpak_confirmed(flags: &FlatpakFlags, current: &Path, files: &Path, command: &str) -> bool {
+    let target = fs::read_link(current).ok();
+    if let Some(branch) = &flags.branch {
+        let Some(target) = target.as_deref() else {
+            return false;
+        };
+        if target.file_name().and_then(|name| name.to_str()) != Some(branch.as_str()) {
+            return false;
+        }
+    }
+    if let Some(arch) = &flags.arch {
+        let Some(target) = target.as_deref() else {
+            return false;
+        };
+        if target
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            != Some(arch.as_str())
+        {
+            return false;
+        }
+    }
+    if let Some(selected) = &flags.command {
+        let Some(selected) = flatpak_command_path(selected, files) else {
+            return false;
+        };
+        let metadata = files.join("bin").join(command);
+        let (Ok(selected), Ok(metadata)) = (fs::canonicalize(selected), fs::canonicalize(metadata))
+        else {
+            return false;
+        };
+        if selected != metadata {
+            return false;
+        }
+    }
+    true
+}
+
+/// The file a `flatpak run --command` value starts in the deployment. A
+/// sandbox path under `/app` maps to the deployment's `files` directory, and
+/// a bare name is looked up in `files/bin`, the first directory in the
+/// sandbox PATH.
+fn flatpak_command_path(command: &str, files: &Path) -> Option<PathBuf> {
+    if let Some(rest) = command.strip_prefix("/app/") {
+        let rest = Path::new(rest);
+        if rest.is_absolute()
+            || rest
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        return Some(files.join(rest));
+    }
+    if command.starts_with('/') || command.contains('/') {
+        return None;
+    }
+    Some(files.join("bin").join(command))
 }
 
 /// The entry command from the `[Application]` group of a Flatpak metadata
@@ -1549,9 +1732,13 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
             if let Some(conf) = portable_conf(&all) {
                 portable.ensure(&conf, env);
             }
-            if let Command::File(file) = resolve_command(&all, env, &portable)
-                && let Ok(inode) = file_id(&file)
-            {
+            let file = match resolve_command(&all, env, &portable) {
+                Command::File(file) | Command::FlatpakEntryUnconfirmed(_, file) => file,
+                Command::Missing
+                | Command::FlatpakEntryMissing(_)
+                | Command::PortableEntryMissing(_) => continue,
+            };
+            if let Ok(inode) = file_id(&file) {
                 targets
                     .entry(inode)
                     .or_default()
@@ -1693,7 +1880,7 @@ fn all_desktop_files_with(env: &Env, limit: usize) -> (Vec<(String, PathBuf)>, b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     struct Fixture {
         dir: PathBuf,
@@ -2724,37 +2911,69 @@ mod tests {
         assert!(!files.iter().any(|(id, _)| id.contains("deep")));
     }
 
+    /// The real deployment layout: `current -> <arch>/<branch>` and
+    /// `<arch>/<branch>/active -> <commit>`. The resolver keeps the
+    /// `current/active` path so a reload follows the links.
+    fn flatpak_deployment(fx: &Fixture, id: &str, command: &str) -> PathBuf {
+        let app = fx.dir.join("home/.local/share/flatpak/app").join(id);
+        let branch = app.join("x86_64/stable");
+        let commit = branch.join("commit");
+        fs::create_dir_all(commit.join("files/bin")).unwrap();
+        fs::write(
+            commit.join("metadata"),
+            format!("[Application]\nname={id}\ncommand={command}\n"),
+        )
+        .unwrap();
+        symlink("commit", branch.join("active")).unwrap();
+        symlink("x86_64/stable", app.join("current")).unwrap();
+        let base = app.join("current/active");
+        executable_at(&base.join(format!("files/bin/{command}")));
+        base
+    }
+
     #[test]
     fn flatpak_deployment_entry() {
         let fx = fixture("flatpak");
-        let root = fx.dir.join("home/.local/share/flatpak");
-        let base = root.join("app/org.example.App/current/active");
-        fs::create_dir_all(base.join("files/bin")).unwrap();
-        fs::write(
-            base.join("metadata"),
-            "[Application]\nname=org.example.App\ncommand=example\n",
-        )
-        .unwrap();
+        let base = flatpak_deployment(&fx, "org.example.App", "example");
         // Name `flatpak` through the fixture PATH: an absolute /usr/bin path
         // would make the test depend on the host's Flatpak installation.
         binary(&fx, "flatpak");
         fs::rename(fx.dir.join("flatpak"), fx.env.path[0].join("flatpak")).unwrap();
-        fs::write(base.join("files/bin/example"), "#!/bin/sh\n").unwrap();
+        let mut env = fx.env.clone();
+        env.flatpak_roots = vec![fx.dir.join("home/.local/share/flatpak")];
         app(
             &fx,
             "org.example.App",
             "[Desktop Entry]\nName=Example\nExec=flatpak run --branch=stable --arch=x86_64 org.example.App\n",
         );
-        let mut env = fx.env.clone();
-        env.flatpak_roots = vec![root];
         let resolved = resolve("org.example.App", &env).unwrap();
         // The path keeps `current/active`, so it survives an update.
         assert_eq!(resolved.paths, vec![base.join("files/bin/example")]);
+        assert!(resolved.notes.is_empty());
         // Global options before `run` still name the deployment entry.
         app(
             &fx,
             "org.example.App",
             "[Desktop Entry]\nName=Example\nExec=flatpak --user run --branch=stable org.example.App\n",
+        );
+        assert_eq!(
+            resolve("org.example.App", &env).unwrap().paths,
+            vec![base.join("files/bin/example")]
+        );
+        // The generated `--command=/app/bin/<name>` form names the same file.
+        app(
+            &fx,
+            "org.example.App",
+            "[Desktop Entry]\nName=Example\nExec=flatpak run --branch=stable --arch=x86_64 --command=/app/bin/example org.example.App\n",
+        );
+        let resolved = resolve("org.example.App", &env).unwrap();
+        assert_eq!(resolved.paths, vec![base.join("files/bin/example")]);
+        assert!(resolved.notes.is_empty());
+        // A bare command is looked up in the deployment's bin.
+        app(
+            &fx,
+            "org.example.App",
+            "[Desktop Entry]\nName=Example\nExec=flatpak run --command=example org.example.App\n",
         );
         assert_eq!(
             resolve("org.example.App", &env).unwrap().paths,
@@ -2767,6 +2986,60 @@ mod tests {
         )
         .unwrap();
         assert!(resolve("org.example.App", &env).unwrap().paths.is_empty());
+    }
+
+    #[test]
+    fn flatpak_nondefault_selection_is_flagged() {
+        let fx = fixture("flatpak-nondefault");
+        let base = flatpak_deployment(&fx, "org.example.App", "example");
+        binary(&fx, "flatpak");
+        fs::rename(fx.dir.join("flatpak"), fx.env.path[0].join("flatpak")).unwrap();
+        let mut env = fx.env.clone();
+        env.flatpak_roots = vec![fx.dir.join("home/.local/share/flatpak")];
+        let note = Note::FlatpakEntryUnconfirmed("org.example.App".into());
+        for exec in [
+            "flatpak run --branch=beta org.example.App",
+            "flatpak run --arch=aarch64 org.example.App",
+            "flatpak run --command=/app/bin/other org.example.App",
+            "flatpak run --installation=test org.example.App",
+            "flatpak run --app-path=/tmp/deploy org.example.App",
+        ] {
+            app(
+                &fx,
+                "org.example.App",
+                &format!("[Desktop Entry]\nName=Example\nExec={exec}\n"),
+            );
+            let resolved = resolve("org.example.App", &env).unwrap();
+            // The default entry stays so the app can be protected and its
+            // paths edited. The note says the launch may use another binary.
+            assert_eq!(
+                resolved.paths,
+                vec![base.join("files/bin/example")],
+                "{exec}"
+            );
+            assert_eq!(resolved.notes, vec![note.clone()], "{exec}");
+        }
+    }
+
+    #[test]
+    fn flatpak_system_selection_skips_the_user_root() {
+        let fx = fixture("flatpak-system");
+        flatpak_deployment(&fx, "org.example.App", "example");
+        binary(&fx, "flatpak");
+        fs::rename(fx.dir.join("flatpak"), fx.env.path[0].join("flatpak")).unwrap();
+        let mut env = fx.env.clone();
+        env.flatpak_roots = vec![fx.dir.join("home/.local/share/flatpak")];
+        app(
+            &fx,
+            "org.example.App",
+            "[Desktop Entry]\nName=Example\nExec=flatpak --system run org.example.App\n",
+        );
+        let resolved = resolve("org.example.App", &env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert_eq!(
+            resolved.notes,
+            vec![Note::FlatpakEntryMissing("org.example.App".into())]
+        );
     }
 
     #[test]
@@ -2791,6 +3064,10 @@ mod tests {
             flatpak_id(&args(
                 "/usr/bin/flatpak --installation test --arch x86_64 run --branch stable org.example.App"
             )),
+            Some("org.example.App".into())
+        );
+        assert_eq!(
+            flatpak_id(&args("/usr/bin/flatpak -- run org.example.App")),
             Some("org.example.App".into())
         );
         // Not a run invocation: there is no application id to find.

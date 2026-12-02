@@ -80,6 +80,13 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-02 — Flatpak non-default launch selection
+
+- A Flatpak desktop entry that selects another branch, architecture, command, installation, or app path is no longer silently marked at the default deployment. The resolver compares `--branch` and `--arch` with the `current` link, compares the `--command` file with the metadata command, and follows `--user` or `--system` to the matching default root. A named `--installation` or an explicit `--app-path` is never confirmed. The default entry is still listed so the app can be protected and its paths edited, and settings shows a note that the marked entry may differ from the binary that runs.
+- The local resolver was checked with the daemon absent against the installed Steam and ProtonPlus entries. `--branch=stable --arch=x86_64 --command=/app/bin/steam` and `--command=protonplus` resolved with no note. A temporary fixture with `--branch=beta` resolved the default entry and printed the new note.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, and `cargo test --workspace --locked --offline` passed 319 tests in 23 suites with 0 failures. The new tests `flatpak_nondefault_selection_is_flagged` and `flatpak_system_selection_skips_the_user_root` pass. Removing the confirmation check or the `--system` root filter made the matching test fail. `cargo-mutants` is not installed, so the mutation check was manual. `tests/docs.sh` resolved 112 check names. `tests/meta.sh` resolved 189 local links and 41 anchors and exited 1 because shellcheck and actionlint are not installed.
+- Not run: a live Flatpak launch through the installed package, and the privileged regression scripts. The change is in path resolution and was covered by the resolver tests and the local resolve checks.
+
 ### 2026-12-02 — Bounded polkit checks and unreadable logind sessions
 
 - A polkit check now keeps its concurrency slot until its check and cancellation calls return. Before, the event loop freed the slot with the wait-table entry at the deadline while the thread could still be in a bus call. Settings changes and explicit unlocks draw on the existing 32 overall and four per user budget. Live launch checks have a separate 64 per user and 256 overall budget. The check connection carries a method timeout of the remaining wait plus two seconds, and a check that finds its budget full is refused at once.
