@@ -142,6 +142,8 @@ shisa-agent notifications reset --apply
 
 `status` reports saved application IDs, whether the first backup can be read and verified, and `undo_pending` for an outstanding journal or backup retirement. `reset --apply` requires notification hiding to be off, conditionally restores the saved fields, and retires the backup.
 
+The agent takes no argument other than `notifications`. An unknown first argument prints the usage and exits before the agent opens the session bus, so a mistyped command cannot start a second tray that owns the window bus name.
+
 The settings shell's `undo_file_changes` command coordinates feature-specific undo. Notifications call `DisableNotificationHiding` through the existing settings authorization, then `reset --apply` as the desktop user. The settings page also offers undo when the policy enables notification hiding and there are no saved fields yet. Future features that edit files the user already owns should join this entry point with their own field capture and recovery. See [Window management](window-management.md#undoing-file-changes).
 
 ## Verification
