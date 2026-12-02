@@ -135,24 +135,54 @@ fn sweep(
     let sessions: Vec<(String, u32, String, String, OwnedObjectPath)> =
         manager.call("ListSessions", &())?;
     let mut current = Sessions::new();
+    let mut unknown = HashSet::new();
     for (_id, uid, _user, _seat, path) in sessions {
         if state.lock().unwrap().prompt_timeout(uid).is_none() {
             continue;
         }
         // A session that vanishes between the list and the property reads
         // is normal on logout, and logout emits the very signal that starts
-        // this sweep. Skipping it must not skip the locked session after it.
-        match sweep_session(conn, state, uid, &path) {
-            Ok(Some(locked)) => {
-                current.insert(path.as_str().to_string(), SessionLock { uid, locked });
-            }
-            Ok(None) => {}
-            Err(e) => debug!(uid, "logind: session {path}: {e}"),
-        }
+        // this sweep. A failed read must not skip the locked session after
+        // it, and record_session keeps it unknown for this sweep.
+        record_session(
+            seen,
+            &mut current,
+            &mut unknown,
+            uid,
+            path.as_str(),
+            sweep_session(conn, state, uid, &path),
+        );
     }
-    apply_lock_changes(state, notify, seen, &current, commit, settings);
+    apply_lock_changes(state, notify, seen, &current, &unknown, commit, settings);
     *seen = current;
     Ok(())
+}
+
+/// Record one session from a sweep. A failed read is not proof that the
+/// session ended: keep its last known state for the next comparison and mark
+/// the user's sweep unknown, so a partial view cannot report a lock
+/// transition (docs/subsystems/launch-gate.md).
+fn record_session<E: std::fmt::Display>(
+    seen: &Sessions,
+    current: &mut Sessions,
+    unknown: &mut HashSet<u32>,
+    uid: u32,
+    path: &str,
+    state: Result<Option<bool>, E>,
+) {
+    match state {
+        Ok(Some(locked)) => {
+            current.insert(path.to_string(), SessionLock { uid, locked });
+        }
+        Ok(None) => {}
+        Err(e) => {
+            debug!(uid, "logind: session {path}: {e}");
+            unknown.insert(uid);
+            if let Some(previous) = seen.get(path) {
+                current.insert(path.to_string(), *previous);
+            }
+        }
+    }
 }
 
 fn sweep_session(
@@ -213,8 +243,12 @@ fn all_locked(sessions: &Sessions, uid: u32) -> Option<bool> {
 
 /// Compare one user across two sweeps. A user counts as locked only when all
 /// of their active graphical sessions are locked, so a locked session next to
-/// an unlocked one does not clear tickets.
-fn lock_change(previous: &Sessions, current: &Sessions, uid: u32) -> LockChange {
+/// an unlocked one does not clear tickets. A sweep that could not read one of
+/// the user's sessions has no complete view and reports no change.
+fn lock_change(previous: &Sessions, current: &Sessions, uid: u32, unknown: bool) -> LockChange {
+    if unknown {
+        return LockChange::None;
+    }
     match (all_locked(previous, uid), all_locked(current, uid)) {
         (_, None) => LockChange::None,
         (None, Some(true)) | (Some(false), Some(true)) => LockChange::Locked,
@@ -228,13 +262,15 @@ fn apply_lock_changes(
     notify: &Sender<Msg>,
     previous: &Sessions,
     current: &Sessions,
+    unknown: &HashSet<u32>,
     commit: &Mutex<()>,
     settings: &Mutex<SettingsClients>,
 ) {
     let mut uids: HashSet<u32> = previous.values().map(|session| session.uid).collect();
     uids.extend(current.values().map(|session| session.uid));
+    uids.extend(unknown.iter().copied());
     for uid in uids {
-        match lock_change(previous, current, uid) {
+        match lock_change(previous, current, uid, unknown.contains(&uid)) {
             LockChange::Locked => bus::screen_locked(state, settings, commit, notify, uid),
             LockChange::Unlocked => {
                 // KWin drops the window changes the script made while the
@@ -306,23 +342,104 @@ mod tests {
         let all_locked = sessions(&[(1, true), (1, true)]);
         let other_user = sessions(&[(2, true)]);
 
-        assert_eq!(lock_change(&empty, &one_locked, 1), LockChange::Locked);
-        assert_eq!(lock_change(&one_locked, &one_locked, 1), LockChange::None);
         assert_eq!(
-            lock_change(&one_locked, &one_unlocked, 1),
+            lock_change(&empty, &one_locked, 1, false),
+            LockChange::Locked
+        );
+        assert_eq!(
+            lock_change(&one_locked, &one_locked, 1, false),
+            LockChange::None
+        );
+        assert_eq!(
+            lock_change(&one_locked, &one_unlocked, 1, false),
             LockChange::Unlocked
         );
         assert_eq!(
-            lock_change(&one_unlocked, &one_locked, 1),
+            lock_change(&one_unlocked, &one_locked, 1, false),
             LockChange::Locked
         );
-        assert_eq!(lock_change(&one_locked, &mixed, 1), LockChange::Unlocked);
-        assert_eq!(lock_change(&mixed, &all_locked, 1), LockChange::Locked);
-        assert_eq!(lock_change(&all_locked, &mixed, 1), LockChange::Unlocked);
-        assert_eq!(lock_change(&mixed, &one_locked, 1), LockChange::Locked);
-        assert_eq!(lock_change(&one_locked, &empty, 1), LockChange::None);
-        assert_eq!(lock_change(&empty, &one_unlocked, 1), LockChange::None);
-        assert_eq!(lock_change(&one_locked, &other_user, 1), LockChange::None);
+        assert_eq!(
+            lock_change(&one_locked, &mixed, 1, false),
+            LockChange::Unlocked
+        );
+        assert_eq!(
+            lock_change(&mixed, &all_locked, 1, false),
+            LockChange::Locked
+        );
+        assert_eq!(
+            lock_change(&all_locked, &mixed, 1, false),
+            LockChange::Unlocked
+        );
+        assert_eq!(
+            lock_change(&mixed, &one_locked, 1, false),
+            LockChange::Locked
+        );
+        assert_eq!(lock_change(&one_locked, &empty, 1, false), LockChange::None);
+        assert_eq!(
+            lock_change(&empty, &one_unlocked, 1, false),
+            LockChange::None
+        );
+        assert_eq!(
+            lock_change(&one_locked, &other_user, 1, false),
+            LockChange::None
+        );
+    }
+
+    #[test]
+    fn an_unreadable_session_cannot_report_a_lock_change() {
+        let mixed = sessions(&[(1, true), (1, false)]);
+        let locked_only = sessions(&[(1, true)]);
+        let unlocked_only = sessions(&[(1, false)]);
+        // The unlocked session could not be read, so the remaining locked
+        // one must not turn into a Locked transition.
+        assert_eq!(
+            lock_change(&mixed, &locked_only, 1, false),
+            LockChange::Locked
+        );
+        assert_eq!(lock_change(&mixed, &locked_only, 1, true), LockChange::None);
+        // The same holds in the other direction: a partial view cannot start
+        // showing windows either.
+        assert_eq!(
+            lock_change(&locked_only, &unlocked_only, 1, false),
+            LockChange::Unlocked
+        );
+        assert_eq!(
+            lock_change(&locked_only, &unlocked_only, 1, true),
+            LockChange::None
+        );
+    }
+
+    #[test]
+    fn a_failed_session_read_is_kept_unknown() {
+        let seen = sessions(&[(1, false)]);
+        let mut current = Sessions::new();
+        let mut unknown = HashSet::new();
+        record_session(
+            &seen,
+            &mut current,
+            &mut unknown,
+            1,
+            "session-0",
+            Err::<Option<bool>, _>("bus error"),
+        );
+        assert!(unknown.contains(&1));
+        // The last known state survives for the next comparison.
+        assert_eq!(
+            current.get("session-0").map(|session| session.locked),
+            Some(false)
+        );
+        // A session that was never read contributes no state, but the sweep
+        // is still unknown for the user.
+        let mut current = Sessions::new();
+        record_session(
+            &Sessions::new(),
+            &mut current,
+            &mut unknown,
+            1,
+            "session-9",
+            Err::<Option<bool>, _>("bus error"),
+        );
+        assert!(current.is_empty());
     }
 
     #[test]

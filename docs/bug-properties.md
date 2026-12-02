@@ -75,6 +75,13 @@ the [policy catalog](invariants.md) does.
 | BP-35 | 2026-11-22: a settings change whose authorization answer crossed a lock could still commit.                                                                            | table in the private-bus and policy suites; no property.                                                                    |
 | BP-36 | 2026-11-22: a pending launch's answer could commit after a lock because the generations were not recorded.                                                             | table `a_pending_exec_records_the_lock_generation`, property `a_lock_invalidates_the_generation_a_waiting_request_recorded` |
 
+## Session and authentication liveness
+
+| ID    | Defect                                                                                                                                                          | Check                                                                                                                          |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| BP-54 | 2026-12-02: a timed-out polkit check freed its concurrency slot with its wait-table entry, so a stuck bus could grow the daemon's threads without bound.        | table `live_checks_hold_their_budget_until_dropped`, `launch_checks_have_their_own_budget`, `the_total_check_budget_is_capped` |
+| BP-55 | 2026-12-02: a failed logind session read was treated as a vanished session, so the remaining locked sessions could look like a complete lock and clear tickets. | table `an_unreadable_session_cannot_report_a_lock_change`, `a_failed_session_read_is_kept_unknown`                             |
+
 ## CLI and terminal authentication
 
 | ID    | Defect                                                                                                                             | Check                                                                                                                                                           |

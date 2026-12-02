@@ -138,8 +138,9 @@ prove them.
 - **Daemon lifetime.** A daemon exit drops marks and releases pending execs,
   and systemd restarts it. This is a packaging and service property.
 - **Authentication rounds.** polkit `auth_admin` for launches, `auth_admin_keep`
-  for settings changes, cancellation on the original bus connection, and
-  timeout handling. See [Authentication](subsystems/authentication.md) and
+  for settings changes, cancellation on the original bus connection, timeout
+  handling, and the live-check budgets that keep a stuck bus from growing the
+  daemon's thread table. See [Authentication](subsystems/authentication.md) and
   `tests/bus.rs`.
 - **Window layer.** KWin concealment, notification hiding, journal recovery,
   and the settings window exit on a lock. See

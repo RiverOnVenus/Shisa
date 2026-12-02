@@ -278,6 +278,7 @@ fn on_request(
     state: &Mutex<State>,
     pending: &mut Vec<Pending>,
     events: &Arc<Events>,
+    checks: &polkit::Checks,
     activity: &activity::Log,
     bus: &mpsc::Sender<Msg>,
     req: Request,
@@ -403,16 +404,20 @@ fn on_request(
         activity::after(timeout),
     );
     polkit::spawn(
-        events.clone(),
-        id,
-        uid,
-        app.clone(),
-        POLKIT_LAUNCH,
-        polkit::Subject::Process {
-            pid: pid as u32,
-            start,
+        checks,
+        polkit::Budget::Launch,
+        polkit::Request {
+            id,
+            events: events.clone(),
+            uid,
+            app: app.clone(),
+            action: POLKIT_LAUNCH,
+            subject: polkit::Subject::Process {
+                pid: pid as u32,
+                start,
+            },
+            deadline,
         },
-        deadline,
     );
     pending.push(Pending {
         id,
@@ -767,6 +772,9 @@ fn main() {
     let mut pending: Vec<Pending> = Vec::new();
     let mut changes: Vec<PendingChange> = Vec::new();
     let mut unlocks: Vec<PendingUnlock> = Vec::new();
+    // Live checks keep their slot after a request leaves these tables at
+    // its deadline, so a stuck bus cannot start threads without bound.
+    let checks = polkit::Checks::new();
     let mut fds = [
         libc::pollfd {
             fd: gate.fd(),
@@ -876,13 +884,17 @@ fn main() {
                         .unwrap_or(DEFAULT_WAIT);
                     let deadline = Instant::now() + timeout;
                     polkit::spawn(
-                        events.clone(),
-                        id,
-                        uid,
-                        app.clone(),
-                        POLKIT_CHANGE,
-                        polkit::Subject::BusName(sender),
-                        deadline,
+                        &checks,
+                        polkit::Budget::Settings,
+                        polkit::Request {
+                            id,
+                            events: events.clone(),
+                            uid,
+                            app: app.clone(),
+                            action: POLKIT_CHANGE,
+                            subject: polkit::Subject::BusName(sender),
+                            deadline,
+                        },
                     );
                     changes.push(PendingChange {
                         id,
@@ -912,13 +924,17 @@ fn main() {
                         .unwrap_or(DEFAULT_WAIT);
                     let deadline = Instant::now() + timeout;
                     polkit::spawn(
-                        events.clone(),
-                        id,
-                        uid,
-                        app,
-                        POLKIT_LAUNCH,
-                        polkit::Subject::BusName(sender),
-                        deadline,
+                        &checks,
+                        polkit::Budget::Settings,
+                        polkit::Request {
+                            id,
+                            events: events.clone(),
+                            uid,
+                            app,
+                            action: POLKIT_LAUNCH,
+                            subject: polkit::Subject::BusName(sender),
+                            deadline,
+                        },
                     );
                     unlocks.push(PendingUnlock {
                         id,
@@ -1055,8 +1071,18 @@ fn main() {
             die("poll", e);
         }
         if fds[0].revents != 0 {
-            gate.drain(|req| on_request(&state, &mut pending, &events, &activity, &bus_tx, req))
-                .unwrap_or_else(|e| die("fanotify read", e));
+            gate.drain(|req| {
+                on_request(
+                    &state,
+                    &mut pending,
+                    &events,
+                    &checks,
+                    &activity,
+                    &bus_tx,
+                    req,
+                )
+            })
+            .unwrap_or_else(|e| die("fanotify read", e));
         }
         if fds[1].revents != 0 {
             let mut stop = false;
