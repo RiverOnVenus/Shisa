@@ -67,7 +67,9 @@ else
 fi
 
 # Systemd unit syntax. systemd-analyze reports a malformed line as a warning
-# and still exits 0, so any output is treated as a failure.
+# and still exits 0, so output that names the unit under test is a failure.
+# The host's own units can also emit warnings while dependencies are loaded,
+# and those are not this check's concern.
 check_unit() {
     local file=$1
     local base
@@ -78,7 +80,9 @@ check_unit() {
     if ! output=$(systemd-analyze verify --man=no "$tmp/$base" 2>&1); then
         printf '%s\n' "$output" >&2
         fail "$file: systemd unit"
-    elif [ -n "$output" ]; then
+        return
+    fi
+    if printf '%s\n' "$output" | grep -Fq -- "$tmp/$base"; then
         printf '%s\n' "$output" >&2
         fail "$file: systemd unit warning"
     fi
