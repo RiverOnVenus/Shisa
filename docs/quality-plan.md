@@ -19,12 +19,12 @@ an agent deciding what to run.
 
 ## Automatic checks
 
-| Workflow       | When                                 | What                                                                                 |
-| -------------- | ------------------------------------ | ------------------------------------------------------------------------------------ |
-| `test.yml`     | Every push and pull request          | Formatting, Clippy, workspace tests, `tests/docs.sh`, frontend and KWin script tests |
-| `quality.yml`  | Monday 04:00 UTC and manual dispatch | Model check and refinement                                                           |
-| `fuzz.yml`     | Monday 03:00 UTC and manual dispatch | 120 seconds per fuzz target                                                          |
-| `packages.yml` | Release and manual dispatch          | Arch, Fedora, and Debian package builds and package checks                           |
+| Workflow       | When                                 | What                                                                                                  |
+| -------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `test.yml`     | Every push and pull request          | Formatting, Clippy, workspace tests, `tests/docs.sh`, `tests/meta.sh`, frontend and KWin script tests |
+| `quality.yml`  | Monday 04:00 UTC and manual dispatch | Model check and refinement                                                                            |
+| `fuzz.yml`     | Monday 03:00 UTC and manual dispatch | 120 seconds per fuzz target                                                                           |
+| `packages.yml` | Release and manual dispatch          | Arch, Fedora, and Debian package builds and package checks                                            |
 
 `test.yml` covers the code that every change can affect. `quality.yml` keeps
 the model and refinement current without adding the stateright build to every
@@ -39,6 +39,7 @@ sensitive to the runner.
 | A new invariant, property, or table test                                                                          | Run mutation on the affected file and `tests/docs.sh`                                                        |
 | `decide`, `prune`, `list_apps`, config parse or write, related data structures, or a dependency that affects them | Run `cargo bench` and the latency example, then compare with the budgets in [performance.md](performance.md) |
 | `docs/invariants.md` or `docs/bug-properties.md`                                                                  | Run `tests/docs.sh`                                                                                          |
+| Scripts, workflows, packaging metadata, service units, desktop entries, or documentation links                    | Run `tests/meta.sh`                                                                                          |
 | fanotify, D-Bus, polkit, PAM, session handling, or configuration reload                                           | Run `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`                                                |
 | Window layer or notification hiding                                                                               | Run the KWin virtual test and follow the live procedure in [testing.md](testing.md#live-desktop-procedure)   |
 | Release                                                                                                           | Run every manual check above                                                                                 |
@@ -55,6 +56,7 @@ cargo test --manifest-path model/Cargo.toml --test refinement --locked
 cargo bench -p shisad -p shisa-core --locked
 cargo run --release -p shisad --example perf_latency
 tests/docs.sh
+tests/meta.sh
 cargo mutants -p shisad --file crates/shisad/src/policy.rs
 ```
 

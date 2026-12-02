@@ -628,6 +628,36 @@ impl Tray for TrayState {
     }
 }
 
+/// What the process arguments ask for. The agent has no argument of its own,
+/// so an unknown one must stop here instead of starting a tray that could
+/// take the window bus name from the real agent.
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Agent,
+    Notifications(Vec<String>),
+    Usage,
+}
+
+const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply";
+
+/// Split the arguments before any connection is opened. `None` for the
+/// program name is already consumed by the caller. Everything that is not
+/// `notifications` becomes `Usage`, never the agent: `shisa-agent --help`
+/// once started a second tray that took over the window bus name.
+fn parse_mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Result<Mode> {
+    match args.next() {
+        None => Ok(Mode::Agent),
+        Some(command) if command == "notifications" => args
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+            .map(Mode::Notifications),
+        Some(_) => Ok(Mode::Usage),
+    }
+}
+
 fn main() -> std::process::ExitCode {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -636,25 +666,28 @@ fn main() -> std::process::ExitCode {
         .without_time()
         .init();
 
-    let mut args = std::env::args_os().skip(1);
-    if args
-        .next()
-        .is_some_and(|command| command == "notifications")
-    {
-        let result = args
-            .map(|arg| {
-                arg.into_string()
-                    .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
-            })
-            .collect::<std::io::Result<Vec<_>>>()
-            .and_then(|args| notifications::command(&args));
-        return match result {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("notifications: {error}");
-                std::process::ExitCode::FAILURE
-            }
-        };
+    let mode = match parse_mode(std::env::args_os().skip(1)) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("shisa-agent: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match mode {
+        Mode::Usage => {
+            eprintln!("{USAGE}");
+            return std::process::ExitCode::FAILURE;
+        }
+        Mode::Notifications(args) => {
+            return match notifications::command(&args) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("notifications: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        Mode::Agent => {}
     }
 
     let (actions_tx, actions_rx) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
@@ -1815,6 +1848,39 @@ fn open_settings(gate: &Arc<Mutex<Option<window::Gate>>>, restore: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_notifications_subcommand_reaches_the_agent() {
+        use std::ffi::OsString;
+
+        let cases = [
+            (vec![], Mode::Agent),
+            (vec!["notifications"], Mode::Notifications(vec![])),
+            (
+                vec!["notifications", "status", "--format=toml"],
+                Mode::Notifications(vec!["status".into(), "--format=toml".into()]),
+            ),
+            (vec!["--help"], Mode::Usage),
+            (vec!["status"], Mode::Usage),
+        ];
+        for (args, expected) in cases {
+            let parsed = parse_mode(args.clone().into_iter().map(OsString::from)).unwrap();
+            assert_eq!(parsed, expected, "arguments {args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notifications_argument_that_is_not_utf8_is_refused() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let args = [
+            OsString::from("notifications"),
+            OsString::from_vec(vec![0xff]),
+        ];
+        assert!(parse_mode(args.into_iter()).is_err());
+    }
 
     /// Only one test may change `DBUS_SESSION_BUS_ADDRESS`.
     static PORTABLE_TEST: Mutex<()> = Mutex::new(());
