@@ -48,6 +48,22 @@ jobs:
       - name: Documentation checks
         run: tests/docs.sh
 
+  meta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install check tools
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxml2-utils desktop-file-utils python3-yaml
+      - name: Repository checks
+        timeout-minutes: 5
+        run: tests/meta.sh
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 10
