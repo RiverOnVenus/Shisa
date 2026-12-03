@@ -424,3 +424,25 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn mixed_notification_settings_report_partial_coverage() {
+    let apps = ["chat".into(), "mail".into()];
+    let enabled = HashSet::from(["chat".into()]);
+    assert_eq!(
+        Coverage::confirmed(&apps, &enabled, true),
+        Coverage::Partial
+    );
+    assert_eq!(
+        Coverage::confirmed(&apps, &enabled, false),
+        Coverage::Unconfirmed
+    );
+    assert_eq!(
+        Coverage::confirmed(&apps, &HashSet::new(), true),
+        Coverage::Disabled
+    );
+    assert_eq!(
+        Coverage::confirmed(&apps[..1], &enabled, true),
+        Coverage::Complete
+    );
+}

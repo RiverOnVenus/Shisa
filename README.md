@@ -55,7 +55,7 @@ systemctl --user enable --now shisa-agent.service
 
 **Protect your apps.** Open **Shisa Settings** and turn on **Require authentication before launch** for each app you want to protect.
 
-**Before lending the desktop**, right-click the tray icon and choose **Lock protected apps**. Protected windows are hidden and their launch tickets are revoked. Unless every protected app hides notifications with its windows, the confirmation reminds you to turn on Do Not Disturb.
+**Before lending the desktop**, right-click the tray icon and choose **Lock protected apps**. Protected windows are hidden and their launch tickets are revoked. If no protected app has notification hiding enabled, the confirmation can suggest Do Not Disturb to silence popups. With mixed settings, it warns that notifications arriving during Do Not Disturb remain visible in history.
 
 **When you get the desktop back**, left-click the tray icon, or choose **Restore windows** from its right-click menu, then pick an app and authenticate. Windows return with their state and unsaved content.
 

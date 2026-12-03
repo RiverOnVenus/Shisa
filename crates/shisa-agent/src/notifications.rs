@@ -43,14 +43,38 @@ pub fn sync(
         .sync(read, protected, allowed, manager);
 }
 
-pub fn covers() -> bool {
-    CONCEALER.lock().unwrap().covers
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coverage {
+    #[default]
+    Unconfirmed,
+    Disabled,
+    Partial,
+    Complete,
+}
+
+impl Coverage {
+    fn confirmed(protected: &[String], enabled: &HashSet<String>, applied: bool) -> Self {
+        if !applied || protected.is_empty() {
+            return Self::Unconfirmed;
+        }
+        if protected.iter().all(|app| enabled.contains(app)) {
+            Self::Complete
+        } else if protected.iter().any(|app| enabled.contains(app)) {
+            Self::Partial
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+pub fn coverage() -> Coverage {
+    CONCEALER.lock().unwrap().coverage
 }
 
 #[derive(Default)]
 struct Concealer {
     read: u64,
-    covers: bool,
+    coverage: Coverage,
 }
 
 impl Concealer {
@@ -66,7 +90,7 @@ impl Concealer {
             return;
         }
         self.read = read;
-        self.covers = false;
+        self.coverage = Coverage::Unconfirmed;
         if let Err(error) = self.apply(protected, allowed, manager) {
             warn!("notification settings: {error}");
         }
@@ -93,8 +117,7 @@ impl Concealer {
             .cloned()
             .collect();
         let applied = recovery.sync(journal, &hidden)?;
-        self.covers =
-            applied && !protected.is_empty() && protected.iter().all(|app| enabled.contains(app));
+        self.coverage = Coverage::confirmed(protected, &enabled, applied);
         Ok(())
     }
 }
