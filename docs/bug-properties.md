@@ -55,6 +55,7 @@ the [policy catalog](invariants.md) does.
 | BP-25 | 2026-11-26: a hard link to a shell or interpreter under an unrelated name passed the protected-path check.                                                                                                 | table `a_renamed_hard_link_to_a_shell_is_unsuitable`                                               |
 | BP-26 | 2026-11-28: the window-alias cache could outlive a newly installed desktop entry and keep mapping its class to the old app.                                                                                | table `a_cached_alias_map_expires_and_a_forced_check_ignores_it`                                   |
 | BP-56 | 2026-12-02: a Flatpak launcher that selected another branch, architecture, command, installation, or app path was marked at the default entry, so the mark could cover a binary the launcher does not run. | table `flatpak_nondefault_selection_is_flagged`, `flatpak_system_selection_skips_the_user_root`    |
+| BP-58 | 2026-12-03: Flatpak placed user deployments in a custom `XDG_DATA_HOME`, but Shisa searched only the default home directory for their exports and metadata.                                                | table `flatpak_user_deployments_follow_the_xdg_data_home`                                          |
 
 ## Files and configuration
 
@@ -100,10 +101,10 @@ the [policy catalog](invariants.md) does.
 | BP-42 | 2026-11-26: KWin's QJSEngine rejected the optional catch binding, so the generated script failed to parse and none of its D-Bus calls ran.              | gap: no test exercises the real QJSEngine parser.                                                                 |
 | BP-43 | 2026-11-26: the agent waited 1200 milliseconds for the script start report while the save fallback took about a second, then unloaded the script.       | table in the virtual KWin suite; the live session is the only real check.                                         |
 | BP-44 | 2026-11-22: the agent accepted a window report from a stale generation.                                                                                 | table `a_report_above_the_expected_generation_is_ignored`                                                         |
-| BP-45 | 2026-11-30: a tray restore could publish its older window state after a lock and show the locked app's notifications.                                   | gap: the race is covered by review and the private-bus tests, not a property.                                     |
-| BP-46 | 2026-11-30: a tray restore that won the race dropped a refresh's newer protected-app list.                                                              | gap: same race, no property harness.                                                                              |
+| BP-45 | 2026-11-30: a tray restore could publish its older window state after a lock and show the locked app's notifications.                                   | property `only_the_latest_window_read_can_change_notifications` at the notification sync boundary.                |
+| BP-46 | 2026-11-30: a tray restore that won the race dropped a refresh's newer protected-app list.                                                              | gap: caller-side pairing of protected apps and window allowance still needs a race harness.                       |
 | BP-47 | 2026-11-29: a lock result dropped the Do Not Disturb reminder when a setting was missing or a write failed.                                             | table `the_dnd_hint_follows_a_lock_that_hid_something`                                                            |
-| BP-57 | 2026-12-03: a lock result suggested Do Not Disturb when only some protected apps hid notifications, making their new notifications appear in history. | table `mixed_notification_settings_report_partial_coverage`, `the_dnd_hint_follows_a_lock_that_hid_something` |
+| BP-57 | 2026-12-03: a lock result suggested Do Not Disturb when only some protected apps hid notifications, making their new notifications appear in history.   | table `mixed_notification_settings_report_partial_coverage`, `the_dnd_hint_follows_a_lock_that_hid_something`     |
 
 ## Settings and packaging
 

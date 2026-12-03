@@ -81,7 +81,7 @@ impl Env {
             .filter(|v| !v.is_empty())
             .or_else(|| std::env::var("LC_MESSAGES").ok().filter(|v| !v.is_empty()))
             .or_else(|| std::env::var("LANG").ok().filter(|v| !v.is_empty()));
-        let mut env = Env::from_dirs(data_home, &data_dirs, &path, &home, config_home);
+        let mut env = Env::from_dirs(data_home, &data_dirs, &path, config_home);
         env.locale = locale;
         env
     }
@@ -115,7 +115,7 @@ impl Env {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(".config"));
-        let mut env = Env::from_dirs(data_home, data_dirs, path, &home, config_home);
+        let mut env = Env::from_dirs(data_home, data_dirs, path, config_home);
         env.locale = vars
             .get("LC_ALL")
             .filter(|v| !v.is_empty())
@@ -172,19 +172,16 @@ impl Env {
         Ok(text)
     }
 
-    fn from_dirs(
-        data_home: PathBuf,
-        data_dirs: &str,
-        path: &str,
-        home: &Path,
-        config_home: PathBuf,
-    ) -> Self {
+    fn from_dirs(data_home: PathBuf, data_dirs: &str, path: &str, config_home: PathBuf) -> Self {
         // A relative value resolves against the process's working directory.
         // It is dropped here the same way a relative XDG_DATA_DIRS entry is.
         let mut dirs = Vec::new();
+        let mut flatpak_roots = Vec::new();
         if data_home.is_absolute() {
+            flatpak_roots.push(data_home.join("flatpak"));
             dirs.push(data_home);
         }
+        flatpak_roots.push(PathBuf::from(SYSTEM_FLATPAK));
         for dir in data_dirs
             .split(':')
             .filter(|s| !s.is_empty())
@@ -196,14 +193,6 @@ impl Env {
                 dirs.push(dir);
             }
         }
-        let flatpak_roots = if home.is_absolute() {
-            vec![
-                home.join(".local/share/flatpak"),
-                PathBuf::from("/var/lib/flatpak"),
-            ]
-        } else {
-            vec![PathBuf::from("/var/lib/flatpak")]
-        };
         // Flatpak puts the desktop files of installed apps into exports/share.
         // A session's XDG_DATA_DIRS usually lists these already; the duplicate
         // is dropped.
@@ -2986,6 +2975,41 @@ mod tests {
         )
         .unwrap();
         assert!(resolve("org.example.App", &env).unwrap().paths.is_empty());
+    }
+
+    #[test]
+    fn flatpak_user_deployments_follow_the_xdg_data_home() {
+        let fx = fixture("flatpak-xdg-data-home");
+        let id = "org.example.App";
+        flatpak_deployment(&fx, id, "example");
+        let data_home = fx.dir.join("custom-data");
+        fs::create_dir(&data_home).unwrap();
+        fs::rename(
+            fx.dir.join("home/.local/share/flatpak"),
+            data_home.join("flatpak"),
+        )
+        .unwrap();
+        binary(&fx, "flatpak");
+        fs::rename(fx.dir.join("flatpak"), fx.env.path[0].join("flatpak")).unwrap();
+        let exports = data_home.join("flatpak/exports/share/applications");
+        fs::create_dir_all(&exports).unwrap();
+        fs::write(
+            exports.join(format!("{id}.desktop")),
+            format!("[Desktop Entry]\nName=Example\nExec=flatpak run --user {id}\n"),
+        )
+        .unwrap();
+        let env = Env::from_dirs(
+            data_home.clone(),
+            "",
+            fx.env.path[0].to_str().unwrap(),
+            fx.env.config_home.clone(),
+        );
+        let resolved = resolve(id, &env).unwrap();
+        assert_eq!(
+            resolved.paths,
+            vec![data_home.join(format!("flatpak/app/{id}/current/active/files/bin/example"))]
+        );
+        assert!(resolved.notes.is_empty());
     }
 
     #[test]

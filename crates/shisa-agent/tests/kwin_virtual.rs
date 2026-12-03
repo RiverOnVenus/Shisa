@@ -837,7 +837,32 @@ impl Harness {
         })?;
         self.wait_journal_empty()?;
         self.wait_unrelated(&original.unrelated)?;
-        Ok(())
+
+        // A lost compositor removes the script even though the policy has
+        // not changed. Keep the agent running and refresh the same lock.
+        self.lock()?;
+        let before = self.wait_pair("the windows before losing KWin", |p, d| {
+            concealed(p) && concealed(d)
+        })?;
+        let mut kwin = self.kwin.take().ok_or("missing KWin process")?;
+        kwin.kill().map_err(|e| e.to_string())?;
+        kwin.wait().map_err(|e| e.to_string())?;
+        if let Some(mut client) = self.client.take() {
+            let _ = client.kill();
+            client.wait().map_err(|e| e.to_string())?;
+        }
+        self.reports.lock().unwrap().clear();
+        self.start_kwin()?;
+        self.start_client()?;
+        self.load_probe()?;
+        self.lock()?;
+        self.wait_pair("the new windows after losing KWin", |p, d| {
+            p.id != before.0.id && d.id != before.1.id && concealed(p) && concealed(d)
+        })?;
+        self.wait_hidden("test.parent", 2)?;
+        self.allow("test.parent")?;
+        self.wait_hidden_empty()?;
+        self.wait_journal_empty()
     }
 }
 

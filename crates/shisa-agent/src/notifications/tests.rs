@@ -50,6 +50,38 @@ impl Fixture {
     }
 }
 
+proptest! {
+    #[test]
+    fn only_the_latest_window_read_can_change_notifications(
+        reads in prop::collection::vec((any::<u16>(), 0usize..4, any::<bool>()), 2..24),
+    ) {
+        let coverages = [Coverage::Disabled, Coverage::Partial, Coverage::Complete, Coverage::Unconfirmed];
+        let mut deliveries: Vec<_> = reads.iter().enumerate().collect();
+        deliveries.sort_by_key(|(_, (delivery, _, _))| *delivery);
+        let mut concealer = Concealer::default();
+        let mut applied = Vec::new();
+
+        for (delivered, &(index, &(_, coverage, failed))) in deliveries.iter().enumerate() {
+            let read = index as u64 + 1;
+            concealer.sync(read, || {
+                applied.push(index);
+                if failed {
+                    Err(io::Error::other("notification write failed"))
+                } else {
+                    Ok(coverages[coverage])
+                }
+            });
+
+            let newest = deliveries[..=delivered].iter().map(|(index, _)| *index).max().unwrap();
+            prop_assert_eq!(applied.last().copied(), Some(newest));
+            let (_, coverage, failed) = reads[newest];
+            let expected = if failed { Coverage::Unconfirmed } else { coverages[coverage] };
+            prop_assert_eq!(concealer.coverage, expected);
+        }
+        prop_assert!(applied.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+}
+
 #[test]
 fn status_names_the_config_file_even_before_it_exists() {
     let fixture = Fixture::new();
