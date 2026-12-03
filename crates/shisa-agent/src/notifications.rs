@@ -40,7 +40,7 @@ pub fn sync(
     CONCEALER
         .lock()
         .unwrap()
-        .sync(read, protected, allowed, manager);
+        .sync(read, || apply(protected, allowed, manager));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,48 +78,43 @@ struct Concealer {
 }
 
 impl Concealer {
-    fn sync(
-        &mut self,
-        read: u64,
-        protected: &[String],
-        allowed: &[String],
-        manager: &ManagerProxyBlocking<'_>,
-    ) {
+    fn sync(&mut self, read: u64, apply: impl FnOnce() -> io::Result<Coverage>) {
         if read < self.read {
             debug!(read, last = self.read, "dropping an older window state");
             return;
         }
         self.read = read;
-        self.coverage = Coverage::Unconfirmed;
-        if let Err(error) = self.apply(protected, allowed, manager) {
-            warn!("notification settings: {error}");
-        }
+        self.coverage = match apply() {
+            Ok(coverage) => coverage,
+            Err(error) => {
+                warn!("notification settings: {error}");
+                Coverage::Unconfirmed
+            }
+        };
     }
+}
 
-    fn apply(
-        &mut self,
-        protected: &[String],
-        allowed: &[String],
-        manager: &ManagerProxyBlocking<'_>,
-    ) -> io::Result<()> {
-        let recovery = Recovery::for_user()?;
-        let journal = Journal::open(&recovery.dir)?;
-        // Read policy after taking the journal lock. A queued refresh with
-        // an older policy must not hide notifications again after reset.
-        let enabled: HashSet<_> = manager
-            .hide_notifications()
-            .map_err(io::Error::other)?
-            .into_iter()
-            .collect();
-        let hidden: HashSet<_> = protected
-            .iter()
-            .filter(|app| enabled.contains(*app) && !allowed.contains(app))
-            .cloned()
-            .collect();
-        let applied = recovery.sync(journal, &hidden)?;
-        self.coverage = Coverage::confirmed(protected, &enabled, applied);
-        Ok(())
-    }
+fn apply(
+    protected: &[String],
+    allowed: &[String],
+    manager: &ManagerProxyBlocking<'_>,
+) -> io::Result<Coverage> {
+    let recovery = Recovery::for_user()?;
+    let journal = Journal::open(&recovery.dir)?;
+    // Read policy after taking the journal lock. A queued refresh with
+    // an older policy must not hide notifications again after reset.
+    let enabled: HashSet<_> = manager
+        .hide_notifications()
+        .map_err(io::Error::other)?
+        .into_iter()
+        .collect();
+    let hidden: HashSet<_> = protected
+        .iter()
+        .filter(|app| enabled.contains(*app) && !allowed.contains(app))
+        .cloned()
+        .collect();
+    let applied = recovery.sync(journal, &hidden)?;
+    Ok(Coverage::confirmed(protected, &enabled, applied))
 }
 
 struct Recovery {
