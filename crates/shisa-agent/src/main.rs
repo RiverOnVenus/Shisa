@@ -1405,12 +1405,9 @@ fn check_lock(gate: &Mutex<Option<window::Gate>>) -> LockReport {
 fn notify_lock_result(handle: &Handle<TrayState>, dnd_hinted: &AtomicBool, report: &LockReport) {
     let language = i18n::current();
     let concealed = report.3 > 0;
-    // When every protected app hides its own notifications, the reminder has
-    // nothing left to cover. Do Not Disturb would even work against it:
-    // Plasma lists notifications that arrive during Do Not Disturb in the
-    // history regardless of the per-app setting.
-    let hint = concealed && !notifications::covers() && should_hint_dnd(dnd_hinted);
-    let text = lock_notification(report, language, hint);
+    let text = lock_notification(report, language, notifications::coverage(), || {
+        should_hint_dnd(dnd_hinted)
+    });
     let timeout = if report.0 == LOCK_CONFIRMED {
         NOTIFY_TIMEOUT_MS
     } else {
@@ -1455,19 +1452,32 @@ struct LockNotification {
     hint: Option<&'static str>,
 }
 
-fn lock_notification(report: &LockReport, language: Language, hint: bool) -> LockNotification {
-    // Only a lock that actually concealed something raises the notification
-    // concern. The hint tells the owner what the lock does not cover, so it
-    // belongs next to the result rather than only in the documentation.
-    let hint = if hint && report.3 > 0 {
-        Some(match language {
-            Language::ZhCn => "建议开启勿扰：受保护应用的通知仍会弹出，通知历史也能打开。",
-            Language::En => {
-                "Consider Do Not Disturb: protected apps' notifications still appear and their history stays accessible."
-            }
-        })
-    } else {
-        None
+fn lock_notification(
+    report: &LockReport,
+    language: Language,
+    coverage: notifications::Coverage,
+    should_hint_dnd: impl FnOnce() -> bool,
+) -> LockNotification {
+    use notifications::Coverage::{Complete, Disabled, Partial, Unconfirmed};
+    let hint = match (report.3, coverage, language) {
+        (0, _, _) | (_, Complete, _) => None,
+        (_, Disabled, _) if !should_hint_dnd() => None,
+        (_, Disabled, Language::ZhCn) => Some("可开启勿扰以减少通知弹窗。新通知仍会进入通知历史。"),
+        (_, Disabled, Language::En) => Some(
+            "Consider Do Not Disturb to silence popups. New notifications still appear in history.",
+        ),
+        (_, Partial, Language::ZhCn) => {
+            Some("仅部分受保护应用开启了隐藏通知。勿扰期间，这些应用的新通知仍会出现在通知历史中。")
+        }
+        (_, Partial, Language::En) => Some(
+            "Only some protected apps have notification hiding enabled. During Do Not Disturb, their new notifications still appear in history.",
+        ),
+        (_, Unconfirmed, Language::ZhCn) => {
+            Some("未能确认通知隐藏状态。受保护应用的通知可能仍然可见。")
+        }
+        (_, Unconfirmed, Language::En) => Some(
+            "Notification hiding could not be confirmed. Protected apps’ notifications may still be visible.",
+        ),
     };
     LockNotification {
         summary: lock_report_text(report, language),
@@ -2570,16 +2580,29 @@ mod tests {
         ];
         for report in &reports {
             for language in [Language::ZhCn, Language::En] {
-                let notification = lock_notification(report, language, true);
+                let notification =
+                    lock_notification(report, language, notifications::Coverage::Disabled, || true);
                 assert_eq!(notification.summary, lock_report_text(report, language));
             }
         }
         assert_eq!(
-            lock_notification(&reports[1], Language::ZhCn, false).summary,
+            lock_notification(
+                &reports[1],
+                Language::ZhCn,
+                notifications::Coverage::Complete,
+                || true
+            )
+            .summary,
             "启动已上锁，已收起 2/2 个受保护窗口"
         );
         assert_eq!(
-            lock_notification(&reports[1], Language::En, false).summary,
+            lock_notification(
+                &reports[1],
+                Language::En,
+                notifications::Coverage::Complete,
+                || true
+            )
+            .summary,
             "Lock applied. Hid 2 of 2 protected windows"
         );
     }
@@ -2611,22 +2634,23 @@ mod tests {
 
     #[test]
     fn the_dnd_hint_follows_a_lock_that_hid_something() {
+        use notifications::Coverage::*;
         let full = lock_report(1, Ok(report(2, 2, &[])));
-        let hinted = lock_notification(&full, Language::ZhCn, true);
-        // The hint rides on the notification only. The tooltip keeps the
-        // summary, which is what `notify_lock` stores in `last_lock`.
-        assert!(hinted.summary.contains("已收起 2"));
-        assert!(hinted.hint.is_some_and(|hint| hint.contains("勿扰")));
+        let text = |coverage| lock_notification(&full, Language::ZhCn, coverage, || true);
+        assert!(text(Disabled).summary.contains("已收起 2"));
+        assert!(text(Disabled).hint.unwrap().contains("可开启勿扰"));
+        assert!(text(Partial).hint.unwrap().contains("通知历史"));
+        assert!(text(Unconfirmed).hint.unwrap().contains("可能仍然可见"));
+        assert!(text(Complete).hint.is_none());
         assert!(
-            lock_notification(&full, Language::ZhCn, false)
+            lock_notification(&full, Language::En, Disabled, || false)
                 .hint
                 .is_none()
         );
-        // Nothing was hidden, so notifications from hidden apps are not the
-        // concern this hint addresses.
+
         let none = lock_report(2, Ok(report(0, 0, &[])));
         assert!(
-            lock_notification(&none, Language::ZhCn, true)
+            lock_notification(&none, Language::ZhCn, Disabled, || unreachable!())
                 .hint
                 .is_none()
         );

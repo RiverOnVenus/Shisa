@@ -103,6 +103,7 @@ the [policy catalog](invariants.md) does.
 | BP-45 | 2026-11-30: a tray restore could publish its older window state after a lock and show the locked app's notifications.                                   | gap: the race is covered by review and the private-bus tests, not a property.                                     |
 | BP-46 | 2026-11-30: a tray restore that won the race dropped a refresh's newer protected-app list.                                                              | gap: same race, no property harness.                                                                              |
 | BP-47 | 2026-11-29: a lock result dropped the Do Not Disturb reminder when a setting was missing or a write failed.                                             | table `the_dnd_hint_follows_a_lock_that_hid_something`                                                            |
+| BP-57 | 2026-12-03: a lock result suggested Do Not Disturb when only some protected apps hid notifications, making their new notifications appear in history. | table `mixed_notification_settings_report_partial_coverage`, `the_dnd_hint_follows_a_lock_that_hid_something` |
 
 ## Settings and packaging
 
