@@ -80,6 +80,13 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-03 — 0.1.13 release
+
+- Tag `v0.1.13` points to `d1cefec`. [Packages workflow run 47091550078](https://github.com/RiverOnVenus/Shisa/actions/runs/47091550078) passed all five jobs: frontend, Arch, Debian, Fedora, and upload.
+- The release includes `shisa-0.1.13-1-x86_64.pkg.tar.zst` (sha256 `8931bb1ea81e522aab4eb17f7d76899ccd225e8b5d6193cab1df38c631d2b583`), `shisa-0.1.13-1.x86_64.rpm` (`b101af132fd35e24cde3ecdef37b4abae1818bb12eb5041bea26b9b75f422a21`), `shisa_0.1.13-1_amd64.deb` (`a079b630a42565cc42b64195074c6bd34486fc048e67ec1b5b21b93109cbf1d7`), `SHA256SUMS` (`6e30ce44d4afba5531764cd526d5029146aee7c28e9c71aa5bd09dc8c3a2a59e`), and `shisa-0.1.13.tar.gz` (`5a3cfa49d591fb846757c817cfa8ca2bb35cbdb30598e8e7a70a9be2dd7a655f`).
+- All three downloads passed `sha256sum -c SHA256SUMS`. The downloaded source archive matched the PKGBUILD checksum merged in [PR #89](https://github.com/RiverOnVenus/Shisa/pull/89). Live installation checks remain pending for this release. AUR RPC reported `0.1.12-1`.
+- The tagged `model/Cargo.lock` still listed the workspace crates at 0.1.12, so Cargo refused to run the policy model with `--locked`. After updating the two lockfile entries on the main branch, the locked model check visited 2,011,934 states and all three refinement tests passed. The published archive retains the lockfile from the tag.
+
 ### 2026-12-03 — Mixed notification policy and Portable private-layer identity
 
 - A lock result now distinguishes unconfirmed, no hiding, partial hiding, and complete hiding. Do Not Disturb is suggested only when no protected app hides notifications. Mixed settings warn that notifications arriving during Do Not Disturb still appear in history. A failed or unconfirmed notification-policy pass warns that protected apps' notifications may still be visible.
