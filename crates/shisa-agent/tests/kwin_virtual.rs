@@ -893,7 +893,40 @@ impl Harness {
         self.wait_hidden("test.parent", 2)?;
         self.allow("test.parent")?;
         self.wait_hidden_empty()?;
-        self.wait_journal_empty()
+        self.wait_journal_empty()?;
+
+        let minimize = self.root.join("minimize.js");
+        fs::write(
+            &minimize,
+            r#"
+const parent = workspace.windowList().find(w => w.resourceClass === "test.parent");
+for (const w of workspace.windowList()) {
+  if (w === parent || w.transientFor === parent) w.minimized = true;
+}
+"#,
+        )
+        .map_err(|e| e.to_string())?;
+        self.load_script(&minimize, "shisa-test-minimize")?;
+        self.wait_pair("both windows minimized", |p, d| p.minimized && d.minimized)?;
+        self.lock()?;
+        self.wait_hidden("test.parent", 2)?;
+        self.allow("test.parent")?;
+        self.wait_journal_empty()?;
+        self.wait_pair("both windows restored to minimized", |p, d| {
+            p.opacity == 1.0 && d.opacity == 1.0 && p.minimized && d.minimized
+        })?;
+        Proxy::new(
+            &self.session,
+            WINDOW_BUS_NAME,
+            WINDOW_PATH,
+            WINDOW_INTERFACE,
+        )
+        .and_then(|proxy| proxy.call::<_, _, ()>("RestoreWindow", &("test.parent",)))
+        .map_err(|e| e.to_string())?;
+        self.wait_pair("the main window opened by explicit restore", |p, _| {
+            !p.minimized
+        })?;
+        Ok(())
     }
 }
 
