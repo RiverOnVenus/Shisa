@@ -20,12 +20,12 @@ an agent deciding what to run.
 
 ## Automatic checks
 
-| Workflow       | When                                 | What                                                                                                  |
-| -------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `test.yml`     | Every push and pull request          | Formatting, Clippy, workspace tests, `tests/docs.sh`, `tests/meta.sh`, frontend and KWin script tests |
-| `quality.yml`  | Monday 04:00 UTC and manual dispatch | Model check and refinement                                                                            |
-| `fuzz.yml`     | Monday 03:00 UTC and manual dispatch | 120 seconds per fuzz target                                                                           |
-| `packages.yml` | Release and manual dispatch          | Arch, Fedora, and Debian package builds and package checks                                            |
+| Workflow       | When                                 | What                                                                                                                        |
+| -------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| `test.yml`     | Every push and pull request          | Formatting, Clippy, workspace tests, `tests/docs.sh`, `tests/meta.sh`, frontend and KWin script tests, and Qt script syntax |
+| `quality.yml`  | Monday 04:00 UTC and manual dispatch | Model check and refinement                                                                                                  |
+| `fuzz.yml`     | Monday 03:00 UTC and manual dispatch | 120 seconds per fuzz target                                                                                                 |
+| `packages.yml` | Release and manual dispatch          | Arch, Fedora, and Debian package builds and package checks                                                                  |
 
 `test.yml` covers the code that every change can affect. `quality.yml` keeps
 the model and refinement current without adding the stateright build to every
@@ -42,7 +42,7 @@ sensitive to the runner.
 | `docs/invariants.md` or `docs/bug-properties.md`                                                                  | Run `tests/docs.sh`                                                                                                          |
 | Scripts, workflows, packaging metadata, service units, desktop entries, or documentation links                    | Run `tests/meta.sh`                                                                                                          |
 | fanotify, D-Bus, polkit, PAM, session handling, or configuration reload                                           | Run `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`. Run `tests/portable-gate.sh` when Portable 20.2 is installed. |
-| Window layer or notification hiding                                                                               | Run the KWin virtual test and follow the live procedure in [testing.md](testing.md#live-desktop-procedure)                   |
+| Window layer or notification hiding                                                                               | Run the virtual KWin test below and follow the live procedure in [testing.md](testing.md#live-desktop-procedure)             |
 | Release                                                                                                           | Run every manual check above                                                                                                 |
 
 Every pull request already gets the automatic suite. Run the manual checks for
@@ -52,6 +52,7 @@ the rows that match the change, not for every commit.
 
 ```sh
 cargo test --workspace --locked --offline
+cargo test -p shisa-agent --test kwin_virtual --locked --offline -- --ignored --show-output
 cargo run --manifest-path model/Cargo.toml --release --locked
 cargo test --manifest-path model/Cargo.toml --test refinement --locked
 cargo bench -p shisad -p shisa-core --locked

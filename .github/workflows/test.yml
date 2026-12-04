@@ -92,6 +92,15 @@ jobs:
         run: npm ci
       - name: Settings window tests
         run: npm test
+      - name: Install Qt script compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-declarative-dev-tools
+      - name: Check KWin script syntax with Qt
+        working-directory: .
+        run: |
+          compiler=$(dpkg-query --listfiles qt6-declarative-dev-tools | grep '/qmlcachegen$')
+          "$compiler" -o "$RUNNER_TEMP/shisa-gate-script.jsc" crates/shisa-agent/src/gate-script.js
       - name: KWin script tests
         working-directory: .
         run: node --test crates/shisa-agent/tests/*.test.mjs
