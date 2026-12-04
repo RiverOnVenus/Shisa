@@ -26,8 +26,8 @@ const PROBE_SCRIPT: &str = r#"
 const SERVICE = "__SERVICE__";
 const PATH = "/TestProbe";
 const IFACE = "__IFACE__";
-let parentSetup = false;
-let unrelatedSetup = false;
+let parentSetup = !__INITIALIZE_WINDOWS__;
+let unrelatedSetup = !__INITIALIZE_WINDOWS__;
 function snapshot() {
   for (const w of workspace.windowList()) {
     const id = w.desktopFileName || w.resourceClass;
@@ -311,7 +311,7 @@ impl Harness {
         harness.agent_log = harness.root.join("agent.log");
         harness.start_kwin()?;
         harness.start_client()?;
-        harness.load_probe()?;
+        harness.load_probe(true)?;
         harness.original = Some(harness.wait_original()?);
         Ok(Some(harness))
     }
@@ -351,10 +351,11 @@ impl Harness {
         Ok(())
     }
 
-    fn load_probe(&mut self) -> Result<(), String> {
+    fn load_probe(&self, initialize_windows: bool) -> Result<(), String> {
         let script = PROBE_SCRIPT
             .replace("__SERVICE__", &self.probe_name)
-            .replace("__IFACE__", "io.github.RiverOnVenus.Shisa.TestProbe");
+            .replace("__IFACE__", "io.github.RiverOnVenus.Shisa.TestProbe")
+            .replace("__INITIALIZE_WINDOWS__", &initialize_windows.to_string());
         let path = self.root.join("probe.js");
         fs::write(&path, script).map_err(|e| e.to_string())?;
         self.load_script(&path, "shisa-test-probe")
@@ -854,7 +855,9 @@ impl Harness {
         self.reports.lock().unwrap().clear();
         self.start_kwin()?;
         self.start_client()?;
-        self.load_probe()?;
+        // The agent can already be concealing windows in the new session.
+        // Observe them without overwriting the properties it set.
+        self.load_probe(false)?;
         self.lock()?;
         self.wait_pair("the new windows after losing KWin", |p, d| {
             p.id != before.0.id && d.id != before.1.id && concealed(p) && concealed(d)
