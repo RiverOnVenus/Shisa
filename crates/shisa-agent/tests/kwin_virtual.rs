@@ -953,6 +953,7 @@ fn notification_command(args: &[&str]) -> Result<toml::Table, String> {
 }
 
 #[test]
+#[ignore = "starts a private KWin Wayland compositor and requires KDE and Wayland tools"]
 fn a_virtual_kwin_session_keeps_the_window_journal() {
     let Some(mut harness) = Harness::new().unwrap_or_else(|e| panic!("{e}")) else {
         return;

@@ -46,6 +46,7 @@ check() {
     cd "$pkgname-$pkgver" || return 1
     export RUSTUP_TOOLCHAIN=stable
     cargo test --workspace --release --frozen
+    cargo test -p shisa-agent --test kwin_virtual --release --frozen -- --ignored --show-output
     # The settings window is outside the workspace, and its frontend rules are
     # plain JavaScript. Both suites run here so a release cannot skip them.
     ( cd gui/shisa-settings && npm test )
