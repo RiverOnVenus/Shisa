@@ -88,6 +88,7 @@ systemctl --user enable --now shisa-agent.service
 |   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | 绿色   | 没有隐藏窗口，也没有免密时长内的应用 |
 |   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | 蓝色   | 有隐藏窗口，且没有免密时长内的应用   |
 | <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | 琥珀色 | 至少有一个受保护应用可免密启动或还原 |
+|   <img src="docs/images/tray-mixed.svg" width="24" height="24" alt="">    | 蓝加琥珀 | 两种情况同时存在，两段弧长按各自应用数的比例分 |
 |  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | 红色   | shisad 离线                          |
 
 ## 保护范围

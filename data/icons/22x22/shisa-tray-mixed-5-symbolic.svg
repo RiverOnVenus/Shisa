@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 16 16">
+  <title>Shisa</title>
+  <style id="current-color-scheme">.ColorScheme-Text { color: #212320; }</style>
+  <g fill="none" stroke-width="1.5">
+    <path d="M8.000 1.950 A6.05 6.05 0 1 1 3.722 12.278" stroke="#e5a50a"/>
+    <path d="M3.722 12.278 A6.05 6.05 0 0 1 8.000 1.950" stroke="#3b82f6"/>
+  </g>
+  <g class="ColorScheme-Text" fill="currentColor" stroke-linejoin="round">
+    <circle cx="8" cy="7" r="1.9"/>
+    <path d="M7.45 8.254L8.55 8.254L8.725 11.6L7.275 11.6Z"/>
+  </g>
+</svg>

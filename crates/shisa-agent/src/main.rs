@@ -110,6 +110,27 @@ const LOCKED_ICON: &str = "shisa-tray-locked-symbolic";
 /// Used while a protected app can appear without the app-lock password
 /// within its grace period, whether its window is concealed or not.
 const RESTORABLE_ICON: &str = "shisa-tray-restorable-symbolic";
+/// The split ring has an amber arc of N of these steps. The icons come from
+/// `data/icons/generate-mixed-rings.sh`, which must use the same count.
+const MIXED_RING_STEPS: usize = 8;
+
+/// The amber share of a split ring, in steps of `MIXED_RING_STEPS`, for
+/// `locked` concealed apps that need the password and `free` apps that are
+/// password-free. Both arcs keep at least one step, so the smaller group
+/// never disappears from the ring. `None` means one color covers it all.
+fn mixed_ring_step(locked: usize, free: usize) -> Option<usize> {
+    if locked == 0 || free == 0 {
+        return None;
+    }
+    let total = locked + free;
+    // Round half up to the nearest step without floating point.
+    let step = (free * MIXED_RING_STEPS * 2 + total) / (total * 2);
+    Some(step.clamp(1, MIXED_RING_STEPS - 1))
+}
+
+fn mixed_ring_icon(step: usize) -> String {
+    format!("shisa-tray-mixed-{step}-symbolic")
+}
 const NOTIFY_SERVICE: &str = "org.freedesktop.Notifications";
 /// How long one read of the daemon may take on the action thread, which also
 /// serves the tray menu and the restore panel. A hung shisad must not hold
@@ -168,6 +189,12 @@ impl TrayState {
             .values()
             .map(|&count| u64::from(count))
             .sum()
+    }
+
+    /// Concealed apps whose restore would ask for the app-lock password.
+    fn locked_app_count(&self, counts: TicketCounts) -> usize {
+        let hidden_apps = self.hidden_windows.1.values().filter(|&&n| n > 0).count();
+        hidden_apps.saturating_sub(counts.hidden)
     }
 }
 
@@ -435,6 +462,11 @@ impl Tray for TrayState {
     fn icon_name(&self) -> String {
         if self.offline {
             return OFFLINE_ICON.into();
+        }
+        if let Some(counts) = self.ticketed
+            && let Some(step) = mixed_ring_step(self.locked_app_count(counts), counts.total)
+        {
+            return mixed_ring_icon(step);
         }
         match self.ticketed {
             Some(counts) if counts.total > 0 => RESTORABLE_ICON,
@@ -2183,11 +2215,13 @@ mod tests {
         assert_eq!(tray.icon_name(), LOCKED_ICON);
         tray.ticketed = Some(TicketCounts::default());
         assert_eq!(tray.icon_name(), LOCKED_ICON);
+        // Kate still needs the password while another app is password-free,
+        // so the ring splits half blue and half amber.
         tray.ticketed = Some(TicketCounts {
             hidden: 0,
             total: 1,
         });
-        assert_eq!(tray.icon_name(), RESTORABLE_ICON);
+        assert_eq!(tray.icon_name(), "shisa-tray-mixed-4-symbolic");
         tray.ticketed = Some(TicketCounts {
             hidden: 1,
             total: 1,
@@ -2447,7 +2481,7 @@ mod tests {
             }),
         );
         assert_eq!(tray.icon_name(), LOCKED_ICON);
-        // Once Motrix returns, its ticket keeps the ring amber while Okular
+        // Once Motrix returns, its ticket turns half the ring amber while Okular
         // stays hidden and requires authentication.
         apply_hidden_windows(
             &mut tray,
@@ -2459,7 +2493,7 @@ mod tests {
             }),
         );
         assert!(tray.ticket_grants.is_empty());
-        assert_eq!(tray.icon_name(), RESTORABLE_ICON);
+        assert_eq!(tray.icon_name(), "shisa-tray-mixed-4-symbolic");
         apply_ticket_poll(&mut tray, TicketPoll::Confirmed(TicketCounts::default()));
         assert_eq!(tray.icon_name(), LOCKED_ICON);
     }
@@ -2506,7 +2540,7 @@ mod tests {
                 total: 2,
             }),
         );
-        assert_eq!(tray.icon_name(), RESTORABLE_ICON);
+        assert_eq!(tray.icon_name(), "shisa-tray-mixed-5-symbolic");
         hold_ticket_grant(&mut tray, "org.kde.motrix", Instant::now());
         // The grant's own read is held back.
         apply_ticket_poll(
@@ -2516,7 +2550,7 @@ mod tests {
                 total: 2,
             }),
         );
-        assert_eq!(tray.icon_name(), RESTORABLE_ICON);
+        assert_eq!(tray.icon_name(), "shisa-tray-mixed-5-symbolic");
         // A lock revokes every ticket before the granted window returns. The
         // confirmed drop must reach the ring at once, not after the hold.
         apply_ticket_poll(
