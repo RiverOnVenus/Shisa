@@ -540,6 +540,31 @@ test("explicit restore activates a visible window and preserves its minimized si
   assert.equal(env.workspace.activeWindow, visible);
 });
 
+test("explicit restore opens one minimized main window when none is visible", () => {
+  const hidden = makeWindow("app", "app");
+  hidden.hidden = true;
+  const dialog = makeWindow("app", "app");
+  const main = makeWindow("app", "app");
+  const sibling = makeWindow("app", "app");
+  dialog.transientFor = main;
+  for (const window of [hidden, main, sibling]) window.normalWindow = true;
+  const windows = [hidden, dialog, main, sibling];
+  for (const window of windows) window.minimized = true;
+
+  const env = boot({ locked: ["app"], windows });
+  // Authentication can restore the snapshot before the activation arrives.
+  env.options.state = [1, 2, ["app"], ["app"], [], ""];
+  env.timers[0].onTimeout();
+  assert.equal(main.opacity, 1);
+  assert.equal(main.minimized, true);
+
+  env.options.state = [1, 3, ["app"], ["app"], [], "app"];
+  env.timers[0].onTimeout();
+  assert.equal(env.workspace.activeWindow, main);
+  assert.equal(main.minimized, false);
+  assert.deepEqual([hidden, dialog, sibling].map((window) => window.minimized), [true, true, true]);
+});
+
 test("a concealed known window missing from the journal is restored, an unrelated one is not", () => {
   const app = makeWindow("app", "app");
   const unrelated = makeWindow("unrelated", "unrelated");

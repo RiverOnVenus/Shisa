@@ -81,6 +81,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-05 — Restoring a minimized main window
+
+- A read-only probe of the installed 0.1.13-1.1 build on KWin 6.8.3 found the reported WeChat window allowed, visible in the taskbar, and still minimized after the restore. The new Node regression reached the same state with the old script and failed because it had no activation target. With the fix, all 41 script tests passed.
+- The isolated KWin test restored both windows to their saved minimized state, then used the agent's `RestoreWindow` method. The installed binary timed out waiting for the main window to open. The worktree agent opened it and passed the test. Rust formatting and agent Clippy passed. The Arch worktree package `0.1.13-1.3` passed `makepkg check()` in offline Bubblewrap. The sandbox had no pacman database for the `.BUILDINFO` dependency inventory and `gdb-add-index` reported missing debug symbols. The package checksum was `bc3a2a373d947438dcffa635c0d8bc590dcb3291a83588a0b83b17eae6bfd865`. `pacman -U` upgraded the installed `0.1.13-1.1`, `pacman -Qkk shisa` reported 55 files and 0 altered, and both Shisa services restarted active. The running agent uses the new executable and generated the corrected KWin script.
+- After installation, the user confirmed the WeChat main window opened through the live restore panel. The window journal was empty after the restore, `WindowStates` listed WeChat, and `HiddenApps` was empty. The agent, daemon, and KWin logs contained no restore error in the checked interval. The logs did not establish which authorization path was used.
+
 ### 2026-12-04 — Per-app notification hiding modes
 
 - Workspace tests passed 333 checks. The settings frontend passed 10 Node and 49 Vitest tests and built successfully. The settings shell passed 9 tests, and the KWin script passed 40 tests. Formatting, Clippy with warnings denied, `tests/docs.sh`, and `tests/meta.sh` passed.

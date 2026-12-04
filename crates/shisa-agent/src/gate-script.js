@@ -351,17 +351,21 @@ function reconcile(foreground) {
   restoreAttempts = 0;
   foreground = requestedForeground;
   requestedForeground = "";
-  if (
-    foreground &&
-    (ALLOWED.indexOf(foreground) >= 0 || PROTECTED.indexOf(foreground) < 0)
-  ) {
-    const window = Array.from(workspace.windowList()).find(
-      (window) =>
-        (window.desktopFileName === foreground ||
-          window.resourceClass === foreground ||
-          appOf(window) === foreground) &&
-        (!window.minimized || !PROTECTED.includes(foreground)),
-    );
+  const protectedApp = PROTECTED.includes(foreground);
+  if (foreground && (isAllowed(foreground) || !protectedApp)) {
+    const candidates = Array.from(workspace.windowList()).filter((window) => {
+      const app = appOf(window);
+      return app
+        ? app === foreground
+        : window.desktopFileName === foreground ||
+            window.resourceClass === foreground;
+    });
+    // An explicit restore should open one main window even if the saved
+    // state left every window minimized. Prefer an already open window.
+    const window = protectedApp
+      ? candidates.find((w) => !w.hidden && !w.minimized) ||
+        candidates.find((w) => !w.hidden && w.normalWindow)
+      : candidates[0];
     if (window) {
       window.desktops = [workspace.currentDesktop];
       window.minimized = false;
