@@ -9,7 +9,7 @@ use shisad::bus::{self, Msg};
 use shisad::diag::Diag;
 use shisad::events::{Event, Events};
 use shisad::policy::Change;
-use shisad::policy::{AppPolicy, Policy, State, UserPolicy};
+use shisad::policy::{AppPolicy, NotificationHidingMode, Policy, State, UserPolicy};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -95,6 +95,7 @@ fn state() -> Arc<Mutex<State>> {
         autostart: false,
         relock: Duration::ZERO,
         hide_notifications: false,
+        mute_notifications: false,
         paths: vec!["/usr/bin/app".into()],
         effective: vec!["/usr/bin/app".into()],
         files: Vec::new(),
@@ -212,21 +213,24 @@ fn interface_and_settings_changes() {
             .is_ok()
     );
 
-    // The notification option is a boolean of one app and reaches the event
-    // loop as its own change.
+    // The notification option is a three-mode string of one app and reaches
+    // the event loop as one change carrying the mode.
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();
     std::thread::spawn(move || {
         let manager = ManagerProxyBlocking::new(&caller).unwrap();
         let _ = result_tx.send(manager.set_option(
             "app",
-            "hide_notifications",
-            zbus::zvariant::Value::from(true),
+            "notification_hiding",
+            zbus::zvariant::Value::from("with_windows"),
         ));
     });
     let (id, _, app, change) = wait_change(&events);
     assert_eq!(app, "app");
-    assert_eq!(change, Change::HideNotifications(true));
+    assert_eq!(
+        change,
+        Change::NotificationHiding(NotificationHidingMode::WithWindows)
+    );
     tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
     assert!(
         result_rx
@@ -234,6 +238,32 @@ fn interface_and_settings_changes() {
             .unwrap()
             .is_ok()
     );
+
+    for (mode, expected) in [
+        ("always", NotificationHidingMode::Always),
+        ("off", NotificationHidingMode::Off),
+    ] {
+        let (result_tx, result_rx) = mpsc::channel();
+        let caller = conn.clone();
+        std::thread::spawn(move || {
+            let manager = ManagerProxyBlocking::new(&caller).unwrap();
+            let _ = result_tx.send(manager.set_option(
+                "app",
+                "notification_hiding",
+                zbus::zvariant::Value::from(mode),
+            ));
+        });
+        let (id, _, app, change) = wait_change(&events);
+        assert_eq!(app, "app");
+        assert_eq!(change, Change::NotificationHiding(expected));
+        tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
+        assert!(
+            result_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_ok()
+        );
+    }
 
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();
@@ -288,12 +318,22 @@ fn interface_and_settings_changes() {
     assert!(bad.is_err());
     let bad = manager.set_option("", "autostart", zbus::zvariant::Value::from(true));
     assert!(bad.is_err());
-    let bad = manager.set_option("", "hide_notifications", zbus::zvariant::Value::from(true));
+    let bad = manager.set_option(
+        "",
+        "notification_hiding",
+        zbus::zvariant::Value::from("off"),
+    );
     assert!(bad.is_err());
     let bad = manager.set_option(
         "app",
-        "hide_notifications",
+        "notification_hiding",
         zbus::zvariant::Value::from(1u64),
+    );
+    assert!(bad.is_err());
+    let bad = manager.set_option(
+        "app",
+        "notification_hiding",
+        zbus::zvariant::Value::from("nonsense"),
     );
     assert!(bad.is_err());
     // Values the daemon would not use as written never reach the event loop.
@@ -403,24 +443,46 @@ fn window_states_and_relock_seconds_follow_the_policy() {
 }
 
 #[test]
-fn hide_notifications_lists_the_apps_with_the_option_on() {
+fn notification_hiding_lists_each_mode() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
     let _bus = PrivateBus::start("notifications");
     let state = state();
     let (_events, _tx) = start_daemon(state.clone());
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
-    assert!(manager.hide_notifications().unwrap().is_empty());
-    {
+    assert!(manager.notification_hiding().unwrap().is_empty());
+
+    let set = |hide: bool, mute: bool| {
         let mut state = state.lock().unwrap();
         let mut policy = state.policy().clone();
-        policy.users.get_mut(&uid()).unwrap().apps[0].hide_notifications = true;
+        let app = &mut policy.users.get_mut(&uid()).unwrap().apps[0];
+        app.hide_notifications = hide;
+        app.mute_notifications = mute;
         state.set_policy(policy);
-    }
-    assert_eq!(manager.hide_notifications().unwrap(), vec!["app"]);
+    };
+    set(true, false);
+    assert_eq!(
+        manager.notification_hiding().unwrap(),
+        vec![("app".to_string(), false)]
+    );
+    set(false, true);
+    assert_eq!(
+        manager.notification_hiding().unwrap(),
+        vec![("app".to_string(), true)]
+    );
+    set(true, true);
+    assert_eq!(
+        manager.notification_hiding().unwrap(),
+        vec![("app".to_string(), true)]
+    );
     // The option is a setting, so a lock leaves it in place.
     manager.lock("").unwrap();
-    assert_eq!(manager.hide_notifications().unwrap(), vec!["app"]);
+    assert_eq!(
+        manager.notification_hiding().unwrap(),
+        vec![("app".to_string(), true)]
+    );
+    set(false, false);
+    assert!(manager.notification_hiding().unwrap().is_empty());
 }
 
 #[test]

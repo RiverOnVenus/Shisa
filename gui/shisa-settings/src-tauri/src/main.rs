@@ -64,7 +64,7 @@ async fn notification_status(links: State<'_, Links>) -> R<NotificationStatus> {
     if !status.undo_pending {
         let conn = links.system().await?;
         let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-        status.undo_pending = !manager.hide_notifications().await.map_err(err)?.is_empty();
+        status.undo_pending = !manager.notification_hiding().await.map_err(err)?.is_empty();
     }
     Ok(status)
 }
@@ -351,13 +351,18 @@ async fn app_config(links: State<'_, Links>, app_id: String) -> R<(u64, bool, bo
     manager.app_config(&app_id).await.map_err(err)
 }
 
-/// Whether the app's notifications follow its hidden windows.
+/// The app's notification mode: off, with_windows, or always.
 #[tauri::command]
-async fn hide_notifications(links: State<'_, Links>, app_id: String) -> R<Option<bool>> {
+async fn notification_mode(links: State<'_, Links>, app_id: String) -> R<Option<String>> {
     let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-    let apps = manager.hide_notifications().await.map_err(err)?;
-    Ok(Some(apps.contains(&app_id)))
+    let apps = manager.notification_hiding().await.map_err(err)?;
+    let mode = apps
+        .iter()
+        .find(|(id, _)| id == &app_id)
+        .map(|(_, always)| if *always { "always" } else { "with_windows" })
+        .unwrap_or("off");
+    Ok(Some(mode.to_owned()))
 }
 
 #[tauri::command]
@@ -444,13 +449,16 @@ async fn set_relock(bus: State<'_, Bus>, app_id: String, seconds: u64) -> R<()> 
 }
 
 #[tauri::command]
-async fn set_hide_notifications(bus: State<'_, Bus>, app_id: String, on: bool) -> R<()> {
+async fn set_notification_mode(bus: State<'_, Bus>, app_id: String, mode: String) -> R<()> {
+    if !matches!(mode.as_str(), "off" | "with_windows" | "always") {
+        return Err(format!("invalid notification mode {mode:?}"));
+    }
     let manager = bus.settings_manager().await?;
     manager
         .set_option(
             &app_id,
-            "hide_notifications",
-            zbus::zvariant::Value::from(on),
+            "notification_hiding",
+            zbus::zvariant::Value::from(mode),
         )
         .await
         .map_err(err)
@@ -1202,8 +1210,8 @@ fn main() {
             set_grace,
             set_autostart,
             set_relock,
-            hide_notifications,
-            set_hide_notifications,
+            notification_mode,
+            set_notification_mode,
             notification_status,
             undo_file_changes,
             set_paths,

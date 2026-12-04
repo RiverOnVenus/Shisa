@@ -81,6 +81,7 @@ fn app_policy(id: &str, grace: Duration, files: &[FileId], autostart: bool) -> A
         autostart,
         relock: Duration::ZERO,
         hide_notifications: false,
+        mute_notifications: false,
         paths: Vec::new(),
         effective: Vec::new(),
         files: files.to_vec(),

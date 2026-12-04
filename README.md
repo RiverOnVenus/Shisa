@@ -77,7 +77,7 @@ Off by default. With **Hide when focus is lost** on, a protected window hides wh
 
 ### Notification hiding
 
-Off by default. With **Hide notifications with windows** on, a hidden app's popups, history entries, and task manager unread badges hide with its windows. It uses Plasma's per-app notification settings and needs the optional `kconfig` package on Arch (`kf6-kconfig` on Fedora, `libkf6config-bin` on Debian). Only notifications Plasma can match to the app are covered.
+Off by default. Each app's **Notification hiding** control has three modes: **Off**, **With windows**, and **Always**. With windows hides the app's popups, history entries, and task manager unread badges while its windows are hidden and restores them when the windows return. Always keeps them hidden even while the window is visible. It uses Plasma's per-app notification settings and needs the optional `kconfig` package on Arch (`kf6-kconfig` on Fedora, `libkf6config-bin` on Debian). Only notifications Plasma can match to the app are covered.
 
 ### Tray states
 
@@ -96,7 +96,7 @@ Shisa leaves desktop entries, app binaries, processes, and app data untouched. I
 
 - A copied binary, a direct call to the sandbox runtime, or a configuration the resolver cannot read can escape launch protection.
 - App data is not encrypted. Programs under the same account can read it and can interfere with window hiding.
-- Notifications stay visible unless **Hide notifications with windows** is on. Notifications that arrive during Do Not Disturb still enter the history.
+- Notifications stay visible unless an app's **Notification hiding** is set to **With windows** or **Always**. Notifications that arrive during Do Not Disturb still enter the history.
 
 See the [threat model](docs/architecture.md#threat-model) for the full list.
 

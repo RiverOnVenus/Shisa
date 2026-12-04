@@ -80,6 +80,7 @@ pub fn policy() -> Policy {
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
+            mute_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: (0..PATHS).map(|path| file(app, path)).collect(),

@@ -12,7 +12,7 @@
 use crate::activity;
 use crate::diag::{self, Diag};
 use crate::events::{Event, Events};
-use crate::policy::{Change, State};
+use crate::policy::{Change, NotificationHidingMode, State};
 use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{AppRow, BUS_NAME, DiagRow, INTERFACE, LaunchRow, OBJECT_PATH};
@@ -694,15 +694,15 @@ impl ManagerIface {
         Ok(self.state.lock().unwrap().relock_seconds(uid))
     }
 
-    /// Apps whose notifications the session agent hides while their windows
-    /// are hidden. Apps with the option off are left out.
-    async fn hide_notifications(
+    /// Apps whose notifications the session agent hides, with `true` when the
+    /// hiding ignores window visibility. Apps with hiding off are left out.
+    async fn notification_hiding(
         &self,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
-    ) -> zbus::fdo::Result<Vec<String>> {
+    ) -> zbus::fdo::Result<Vec<(String, bool)>> {
         let uid = caller_uid(conn, &hdr).await?;
-        Ok(self.state.lock().unwrap().hide_notifications(uid))
+        Ok(self.state.lock().unwrap().notification_hiding(uid))
     }
 
     async fn disable_notification_hiding(
@@ -767,8 +767,9 @@ impl ManagerIface {
 
     /// Change one option. An empty app id addresses the user's global
     /// settings. Supported keys: grace_seconds, autostart, paths,
-    /// relock_after_unfocus_seconds, hide_notifications,
-    /// clear_on_screen_lock, prompt_timeout_seconds.
+    /// relock_after_unfocus_seconds, notification_hiding,
+    /// clear_on_screen_lock, prompt_timeout_seconds. `notification_hiding`
+    /// takes "off", "with_windows", or "always" and writes both stored flags.
     async fn set_option(
         &self,
         app_id: &str,
@@ -789,7 +790,7 @@ impl ManagerIface {
         let global_only = matches!(key, "clear_on_screen_lock" | "prompt_timeout_seconds");
         let app_only = matches!(
             key,
-            "autostart" | "paths" | "relock_after_unfocus_seconds" | "hide_notifications"
+            "autostart" | "paths" | "relock_after_unfocus_seconds" | "notification_hiding"
         );
         if (app_id.is_empty() && app_only) || (!app_id.is_empty() && global_only) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
@@ -989,8 +990,15 @@ fn parse_option(key: &str, value: &zbus::zvariant::Value<'_>) -> zbus::fdo::Resu
             Value::Bool(on) => Ok(Change::ClearOnLock(*on)),
             _ => Err(invalid()),
         },
-        "hide_notifications" => match value {
-            Value::Bool(on) => Ok(Change::HideNotifications(*on)),
+        "notification_hiding" => match value {
+            Value::Str(mode) => match mode.as_str() {
+                "off" => Ok(Change::NotificationHiding(NotificationHidingMode::Off)),
+                "with_windows" => Ok(Change::NotificationHiding(
+                    NotificationHidingMode::WithWindows,
+                )),
+                "always" => Ok(Change::NotificationHiding(NotificationHidingMode::Always)),
+                _ => Err(invalid()),
+            },
             _ => Err(invalid()),
         },
         "paths" => {

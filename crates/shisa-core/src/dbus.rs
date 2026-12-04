@@ -126,8 +126,9 @@ pub trait Manager {
     fn window_states(&self) -> zbus::Result<Vec<String>>;
     /// Per-app unfocus relock delays, apps with the feature off left out.
     fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
-    /// Apps whose notifications are hidden while their windows are hidden.
-    fn hide_notifications(&self) -> zbus::Result<Vec<String>>;
+    /// Apps whose notifications are hidden, with `true` when the hiding
+    /// ignores window visibility. Apps with hiding off are left out.
+    fn notification_hiding(&self) -> zbus::Result<Vec<(String, bool)>>;
     /// Disable notification hiding for all of the caller's apps in one policy change.
     fn disable_notification_hiding(&self) -> zbus::Result<()>;
     /// Change one option. An empty app id addresses the global settings.

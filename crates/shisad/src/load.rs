@@ -1,7 +1,7 @@
 //! Turn the per-user config files into a [`Policy`] and inode marks.
 
 use crate::gate::Gate;
-use crate::policy::{AppPolicy, Change, Policy, UserPolicy};
+use crate::policy::{AppPolicy, Change, NotificationHidingMode, Policy, UserPolicy};
 use crate::procfs::FileId;
 use shisa_core::config::{
     App, Autostart, MAX_GRACE, MAX_PROMPT_TIMEOUT, MAX_PROTECTED_PATHS, MAX_RELOCK_SECONDS,
@@ -307,6 +307,7 @@ pub fn apply(
                 autostart: Autostart::Prompt,
                 relock_after_unfocus_seconds: 0,
                 hide_notifications: false,
+                mute_notifications: false,
             });
         }
         Change::Protected(false) => config.apps.retain(|a| a.id != app),
@@ -330,10 +331,15 @@ pub fn apply(
         Change::Relock(seconds) => {
             entry(config, app)?.relock_after_unfocus_seconds = *seconds;
         }
-        Change::HideNotifications(on) => entry(config, app)?.hide_notifications = *on,
+        Change::NotificationHiding(mode) => {
+            let entry = entry(config, app)?;
+            entry.hide_notifications = *mode == NotificationHidingMode::WithWindows;
+            entry.mute_notifications = *mode == NotificationHidingMode::Always;
+        }
         Change::DisableNotificationHiding => {
             for entry in &mut config.apps {
                 entry.hide_notifications = false;
+                entry.mute_notifications = false;
             }
         }
     }
@@ -496,6 +502,7 @@ fn load_with(
                     app.relock_after_unfocus_seconds.min(MAX_RELOCK_SECONDS),
                 ),
                 hide_notifications: app.hide_notifications,
+                mute_notifications: app.mute_notifications,
                 paths: app.paths.clone(),
                 effective,
                 files,
@@ -653,6 +660,7 @@ mod tests {
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
+            mute_notifications: false,
             paths: vec![bin.clone()],
             effective: vec![bin.clone()],
             files: vec![id],
@@ -709,6 +717,7 @@ mod tests {
                         autostart: false,
                         relock: Duration::ZERO,
                         hide_notifications: false,
+                        mute_notifications: false,
                         paths: vec![path],
                         effective,
                         files,
@@ -778,6 +787,7 @@ mod tests {
                         autostart: false,
                         relock: Duration::ZERO,
                         hide_notifications: false,
+                        mute_notifications: false,
                         effective: paths.clone(),
                         paths,
                         files,
@@ -872,24 +882,35 @@ mod tests {
         apply(
             &mut config,
             "app",
-            &Change::HideNotifications(true),
+            &Change::NotificationHiding(NotificationHidingMode::WithWindows),
             |_| unreachable!(),
         )
         .unwrap();
         assert!(config.apps[0].hide_notifications);
+        assert!(!config.apps[0].mute_notifications);
         apply(
             &mut config,
             "app",
-            &Change::HideNotifications(false),
+            &Change::NotificationHiding(NotificationHidingMode::Always),
             |_| unreachable!(),
         )
         .unwrap();
         assert!(!config.apps[0].hide_notifications);
+        assert!(config.apps[0].mute_notifications);
+        apply(
+            &mut config,
+            "app",
+            &Change::NotificationHiding(NotificationHidingMode::Off),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(!config.apps[0].hide_notifications);
+        assert!(!config.apps[0].mute_notifications);
         assert!(
             apply(
                 &mut config,
                 "other",
-                &Change::HideNotifications(true),
+                &Change::NotificationHiding(NotificationHidingMode::WithWindows),
                 |_| unreachable!()
             )
             .is_err()
@@ -949,13 +970,17 @@ mod tests {
     fn disabling_notification_hiding_for_all_apps_preserves_their_policy() {
         let mut config = sample();
         config.apps[0].hide_notifications = true;
+        config.apps[0].mute_notifications = true;
         let mut other = config.apps[0].clone();
         other.id = "other".into();
         other.relock_after_unfocus_seconds = 5;
+        other.hide_notifications = false;
+        other.mute_notifications = true;
         config.apps.push(other);
         let mut expected = config.clone();
         for entry in &mut expected.apps {
             entry.hide_notifications = false;
+            entry.mute_notifications = false;
         }
         apply(
             &mut config,
@@ -965,6 +990,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.to_toml().unwrap(), expected.to_toml().unwrap());
+    }
+
+    #[test]
+    fn notification_flags_reach_the_policy() {
+        let (dir, name, uid) = config_dir("notification-flags");
+        let mut files = Vec::new();
+        for id in ["windows", "always", "both"] {
+            let bin = dir.join(id);
+            fs::write(&bin, "x").unwrap();
+            files.push(bin);
+        }
+        fs::write(
+            dir.join(format!("{name}.toml")),
+            format!(
+                "[[apps]]\nid = \"windows\"\npaths = [\"{}\"]\nhide_notifications = true\n\
+                 [[apps]]\nid = \"always\"\npaths = [\"{}\"]\nmute_notifications = true\n\
+                 [[apps]]\nid = \"both\"\npaths = [\"{}\"]\nhide_notifications = true\nmute_notifications = true\n",
+                files[0].display(),
+                files[1].display(),
+                files[2].display()
+            ),
+        )
+        .unwrap();
+        let (policy, failed) = load_with(
+            &FakeMarker::new(false),
+            &dir,
+            &Policy::default(),
+            &mut Marks::new(),
+            permissive,
+        );
+        assert!(!failed.any());
+        let apps = &policy.users[&uid].apps;
+        let find = |id: &str| apps.iter().find(|app| app.id == id).unwrap();
+        assert!(find("windows").hide_notifications);
+        assert!(!find("windows").mute_notifications);
+        assert!(!find("always").hide_notifications);
+        assert!(find("always").mute_notifications);
+        assert!(find("both").hide_notifications);
+        assert!(find("both").mute_notifications);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1395,6 +1460,7 @@ mod tests {
                 autostart: false,
                 relock: Duration::ZERO,
                 hide_notifications: false,
+                mute_notifications: false,
                 paths: vec![bin.clone()],
                 effective: vec![bin.clone()],
                 files: vec![inode(&bin)],

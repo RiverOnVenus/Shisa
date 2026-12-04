@@ -62,9 +62,9 @@
 
   // App page. `ready` keeps the controls hidden until the daemon answered, so
   // they never show defaults and then jump.
-  // hideNotifications is null when the daemon predates the option or the
-  // read failed, and the page then leaves the switch out.
-  let config = $state({ grace: 300, autostart: false, relock: 0, hideNotifications: null, protected: false, ready: false });
+  // notificationHiding is null when the daemon predates the option or the
+  // read failed, and the page then leaves the control out.
+  let config = $state({ grace: 300, autostart: false, relock: 0, notificationHiding: null, protected: false, ready: false });
   let resolved = $state([]);
   let notes = $state([]);
   // Null while the resolve request is in flight, true on a successful read,
@@ -514,21 +514,21 @@
     newPath = "";
     rememberApp(id);
     const row = apps.find((a) => a.id === id);
-    config = { grace: 0, autostart: false, relock: 0, hideNotifications: null, protected: row?.protected === true, ready: false };
+    config = { grace: 0, autostart: false, relock: 0, notificationHiding: null, protected: row?.protected === true, ready: false };
     resolved = [];
     notes = [];
     resolveOk = null;
     // Asking both at once avoids a half-loaded page. A failed resolve is
     // kept as an unknown, not as "this app cannot be protected".
     try {
-      const [cfg, res, hideNotifications] = await Promise.all([
+      const [cfg, res, notificationHiding] = await Promise.all([
         invoke("app_config", { appId: id }),
         invoke("resolve_app", { appId: id }).then(
           (value) => ({ ok: true, value }),
           (reason) => ({ ok: false, reason }),
         ),
-        // An unknown answer hides the switch rather than showing a guess.
-        invoke("hide_notifications", { appId: id }).catch(() => null),
+        // An unknown answer hides the control rather than showing a guess.
+        invoke("notification_mode", { appId: id }).catch(() => null),
       ]);
       // The user may have moved on while the daemon was answering. The
       // generation orders two reads of the same app in an A → B → A switch.
@@ -537,7 +537,7 @@
         grace: cfg[0],
         autostart: cfg[1],
         relock: cfg[3],
-        hideNotifications: typeof hideNotifications === "boolean" ? hideNotifications : null,
+        notificationHiding: typeof notificationHiding === "string" ? notificationHiding : null,
         protected: cfg[2],
         ready: true,
       };
@@ -775,11 +775,11 @@
     );
   }
 
-  function setHideNotifications(on) {
-    if (on === config.hideNotifications) return;
+  function setNotificationMode(mode) {
+    if (mode === config.notificationHiding) return;
     const id = currentId;
     change(
-      () => invoke("set_hide_notifications", { appId: id, on }),
+      () => invoke("set_notification_mode", { appId: id, mode }),
       async () => {
         if (currentId === id) await select(id);
       },
@@ -1672,28 +1672,32 @@
                     {#if relockApp}<span class="unit">{config.relock} {t("common.seconds")}</span>{/if}
                   </div>
                 </div>
-                {#if config.hideNotifications !== null}
+                {#if config.notificationHiding !== null}
                   <div class="prefrow notification-pref" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
                     <div class="who">
                       <div class="name-line">
                         <div class="name">{t("app.notifications.name")}</div>
-                        {#if config.hideNotifications}
+                        {#if config.notificationHiding !== "off"}
                           {@render help("notifications", t("app.notifications.name"), [
                             t("app.notifications.help"),
-                            t("app.notifications.note"),
+                            t(config.notificationHiding === "always"
+                              ? "app.notifications.note.always"
+                              : "app.notifications.note.withWindows"),
                             t("app.notifications.warn"),
                           ])}
                         {/if}
                       </div>
                     </div>
-                    <button
-                      class="lib-switch"
-                      class:on={config.hideNotifications}
-                      role="switch"
-                      aria-checked={config.hideNotifications}
-                      aria-label={t("app.notifications.name")}
-                      onclick={() => setHideNotifications(!config.hideNotifications)}
-                    ><i></i></button>
+                    <div class="segs">
+                      {#each [["off", "app.notifications.mode.off"], ["with_windows", "app.notifications.mode.withWindows"], ["always", "app.notifications.mode.always"]] as [mode, key]}
+                        <button
+                          class="opt"
+                          class:on={config.notificationHiding === mode}
+                          aria-pressed={config.notificationHiding === mode}
+                          onclick={() => setNotificationMode(mode)}
+                        >{t(key)}</button>
+                      {/each}
+                    </div>
                   </div>
                 {/if}
               {/if}

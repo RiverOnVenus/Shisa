@@ -1466,17 +1466,17 @@ fn lock_notification(
         (_, Disabled, Language::En) => Some(
             "Consider Do Not Disturb to silence popups. New notifications still appear in history.",
         ),
-        (_, Partial, Language::ZhCn) => {
-            Some("仅部分受保护应用开启了隐藏通知。勿扰期间，这些应用的新通知仍会出现在通知历史中。")
-        }
+        (_, Partial, Language::ZhCn) => Some(
+            "仅部分受保护应用开启了通知隐藏或静音。勿扰期间，这些应用的新通知仍会出现在通知历史中。",
+        ),
         (_, Partial, Language::En) => Some(
-            "Only some protected apps have notification hiding enabled. During Do Not Disturb, their new notifications still appear in history.",
+            "Only some protected apps have notification hiding or muting enabled. During Do Not Disturb, their new notifications still appear in history.",
         ),
         (_, Unconfirmed, Language::ZhCn) => {
-            Some("未能确认通知隐藏状态。受保护应用的通知可能仍然可见。")
+            Some("未能确认通知隐藏或静音状态。受保护应用的通知可能仍然可见。")
         }
         (_, Unconfirmed, Language::En) => Some(
-            "Notification hiding could not be confirmed. Protected apps’ notifications may still be visible.",
+            "Notification hiding or muting could not be confirmed. Protected apps’ notifications may still be visible.",
         ),
     };
     LockNotification {
