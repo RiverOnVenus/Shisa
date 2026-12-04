@@ -34,16 +34,16 @@ sensitive to the runner.
 
 ## When to run what
 
-| Change                                                                                                            | Run                                                                                                          |
-| ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `crates/shisad/src/policy.rs` state machine, actions, or state fields                                             | Update `model/src/lib.rs` in the same change, then run the model check and refinement                        |
-| A new invariant, property, or table test                                                                          | Run mutation on the affected file and `tests/docs.sh`                                                        |
-| `decide`, `prune`, `list_apps`, config parse or write, related data structures, or a dependency that affects them | Run `cargo bench` and the latency example, then compare with the budgets in [performance.md](performance.md) |
-| `docs/invariants.md` or `docs/bug-properties.md`                                                                  | Run `tests/docs.sh`                                                                                          |
-| Scripts, workflows, packaging metadata, service units, desktop entries, or documentation links                    | Run `tests/meta.sh`                                                                                          |
-| fanotify, D-Bus, polkit, PAM, session handling, or configuration reload                                           | Run `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`                                                |
-| Window layer or notification hiding                                                                               | Run the KWin virtual test and follow the live procedure in [testing.md](testing.md#live-desktop-procedure)   |
-| Release                                                                                                           | Run every manual check above                                                                                 |
+| Change                                                                                                            | Run                                                                                                                          |
+| ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `crates/shisad/src/policy.rs` state machine, actions, or state fields                                             | Update `model/src/lib.rs` in the same change, then run the model check and refinement                                        |
+| A new invariant, property, or table test                                                                          | Run mutation on the affected file and `tests/docs.sh`                                                                        |
+| `decide`, `prune`, `list_apps`, config parse or write, related data structures, or a dependency that affects them | Run `cargo bench` and the latency example, then compare with the budgets in [performance.md](performance.md)                 |
+| `docs/invariants.md` or `docs/bug-properties.md`                                                                  | Run `tests/docs.sh`                                                                                                          |
+| Scripts, workflows, packaging metadata, service units, desktop entries, or documentation links                    | Run `tests/meta.sh`                                                                                                          |
+| fanotify, D-Bus, polkit, PAM, session handling, or configuration reload                                           | Run `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`. Run `tests/portable-gate.sh` when Portable 20.2 is installed. |
+| Window layer or notification hiding                                                                               | Run the KWin virtual test and follow the live procedure in [testing.md](testing.md#live-desktop-procedure)                   |
+| Release                                                                                                           | Run every manual check above                                                                                                 |
 
 Every pull request already gets the automatic suite. Run the manual checks for
 the rows that match the change, not for every commit.
