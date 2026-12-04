@@ -46,8 +46,12 @@ proptest! {
         });
         let tray = tray(hidden, ticketed, offline);
         let icon = tray.icon_name();
+        // The fixture conceals one app, so at most one app needs the password.
+        let locked = usize::from(hidden > 0).saturating_sub(ticketed_hidden as usize);
         if offline {
             prop_assert_eq!(icon, OFFLINE_ICON);
+        } else if total > 0 && locked > 0 {
+            prop_assert!(icon.starts_with("shisa-tray-mixed-"));
         } else if total > 0 {
             prop_assert_eq!(icon, RESTORABLE_ICON);
         } else if hidden > 0 {
@@ -142,5 +146,35 @@ proptest! {
         } else {
             prop_assert_eq!(tray.ticketed, None);
         }
+    }
+
+    /// A split ring keeps both colors visible, its amber arc never shrinks
+    /// when a password-free app is added, and every step has an icon file.
+    #[test]
+    fn a_split_ring_shows_both_groups_in_proportion(
+        locked in 1usize..40,
+        free in 1usize..40,
+    ) {
+        let step = mixed_ring_step(locked, free).unwrap();
+        prop_assert!((1..MIXED_RING_STEPS).contains(&step));
+        prop_assert!(mixed_ring_step(locked, free + 1).unwrap() >= step);
+        prop_assert!(mixed_ring_step(locked + 1, free).unwrap() <= step);
+        let best = (0..=MIXED_RING_STEPS)
+            .map(|s| (s * (locked + free)).abs_diff(free * MIXED_RING_STEPS))
+            .min()
+            .unwrap();
+        let error = (step * (locked + free)).abs_diff(free * MIXED_RING_STEPS);
+        // Off the nearest step only when the one-step floor or cap applies.
+        prop_assert!(error <= best || step == 1 || step == MIXED_RING_STEPS - 1);
+        for size in ["16x16", "22x22"] {
+            let path = format!(
+                "{}/../../data/icons/{size}/{}.svg",
+                env!("CARGO_MANIFEST_DIR"),
+                mixed_ring_icon(step)
+            );
+            prop_assert!(std::path::Path::new(&path).exists(), "missing {}", path);
+        }
+        prop_assert_eq!(mixed_ring_step(0, free), None);
+        prop_assert_eq!(mixed_ring_step(locked, 0), None);
     }
 }

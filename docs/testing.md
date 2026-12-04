@@ -81,6 +81,10 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-05 — Split tray ring
+
+- When concealed apps that need the password and apps with a valid ticket exist together, the tray ring splits into an amber and a blue arc in proportion to the two app counts, rounded to eighths with at least one eighth each. `data/icons/generate-mixed-rings.sh` writes the seven icons for each size. The property `a_split_ring_shows_both_groups_in_proportion` checks the floor and cap, monotonic steps, nearest rounding, and that every step has an icon file. Hand mutations that removed the floor, truncated instead of rounding, or dropped the locked-count check each failed it. `cargo test -p shisa-agent` (79 passed), `cargo clippy -p shisa-agent --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `tests/docs.sh` passed. The split ring has no live Plasma check yet.
+
 ### 2026-12-05 — Headless checks and opt-in virtual KWin
 
 - The offline workspace suite completed with one ignored test, `a_virtual_kwin_session_keeps_the_window_journal`. The explicit `--ignored --show-output` invocation ran that test in its private KWin session and passed in 14.66 seconds. Rust formatting and workspace Clippy with warnings denied passed.
