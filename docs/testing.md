@@ -80,6 +80,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-04 — AyuGram and GIO URL handlers
+
+- The packaged AyuGram entry and two generated link handlers for the same executable made the old resolver report a shared runtime. The regression reproduced an empty path list on the old resolver and resolved the executable after the fix. The mismatch table covers separate hidden apps, unrelated environment assignments, link commands with different arguments, and desktop actions.
+- With the system daemon out of reach on a private D-Bus, the worktree CLI resolved the installed AyuGram entry to `/usr/bin/AyuGram`. Dolphin, WeChat, Discord, QQ, and Steam produced the same output as the installed CLI on that bus.
+- Workspace tests passed 325 checks. Formatting, Clippy with warnings denied, `tests/docs.sh`, and `tests/meta.sh` passed. Mutation testing on the changed resolver lines caught 46 changes and marked two unviable.
+
 ### 2026-12-04 — Live Plasma Wayland checks on the main worktree package
 
 - A package built from `b7acca3` with the virtual KWin restart fix installed over `0.1.12-1` as `0.1.13-1.1`. `pacman -Qkk` reported 0 altered files out of 55, both services restarted active, and diagnostics reported 0.1.13. The 0.1.13 release archive itself was not installed.
