@@ -103,6 +103,8 @@ The extracted Arch agent passed the virtual KWin and file-reset checks, includin
 
 The repository-audit package's isolated KWin session verified the same path with a GTK client: lock concealed the window, the restore panel brought it back through a new authentication request, the notification switches followed both locks, and the file-changes action restored the original notification file byte for byte. The actions were dispatched through AT-SPI rather than a physical pointer.
 
+The 0.1.13-1.1 worktree package passed the live Plasma Wayland checks on 2026-12-04. The tray showed green, blue, amber, and red, and the offline and recovered icon names were read from StatusNotifierItem. The restore panel brought WeChat back through the real KDE polkit agent. The settings language and help popovers worked, a screen lock closed the settings window, and a portal file chooser stayed visible and selectable after its caller was locked. The configured one-second relock hid the restored window again when focus moved, and the notification switches stayed false while it was hidden.
+
 The agent test `a_ticket_grant_holds_the_previous_color_until_its_window_returns` in [main.rs](../../crates/shisa-agent/src/main.rs) covers restoring one of two concealed apps, showing amber while the other app stays hidden, and returning to blue after the ticket expires. The mixed state still needs an installed Plasma Wayland check.
 
 See [Tests and verification](../testing.md#coverage-matrix) for coverage of real windows, missing acknowledgements, focus-loss relocking, and the live record.
