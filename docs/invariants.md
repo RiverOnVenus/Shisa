@@ -142,8 +142,8 @@ prove them.
   handling, and the live-check budgets that keep a stuck bus from growing the
   daemon's thread table. See [Authentication](subsystems/authentication.md) and
   `tests/bus.rs`.
-- **Window layer.** KWin concealment, notification hiding, journal recovery,
-  and the settings window exit on a lock. See
+- **Window layer.** KWin concealment, notification hiding and muting, journal
+  recovery, and the settings window exit on a lock. See
   [Window management](subsystems/window-management.md) and the agent tests.
 
 ## Using the catalog

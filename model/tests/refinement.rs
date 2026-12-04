@@ -161,6 +161,7 @@ fn real_policy(present: &[[bool; APPS]; USERS], users_present: &[bool; USERS]) -
                 autostart: AUTOSTART[app],
                 relock: Duration::ZERO,
                 hide_notifications: false,
+                mute_notifications: false,
                 paths: Vec::new(),
                 effective: Vec::new(),
                 files: vec![FILES[user][app]],

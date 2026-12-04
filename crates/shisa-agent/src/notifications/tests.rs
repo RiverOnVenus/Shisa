@@ -478,3 +478,63 @@ fn mixed_notification_settings_report_partial_coverage() {
         Coverage::Complete
     );
 }
+
+#[test]
+fn a_muted_app_stays_hidden_while_its_window_is_allowed() {
+    let protected = vec!["chat".to_owned()];
+    let allowed = vec!["chat".to_owned()];
+    let modes = [("chat".to_owned(), true)];
+    let (hidden, enabled) = hidden_apps(&protected, &allowed, &modes);
+    assert_eq!(hidden, HashSet::from(["chat".to_owned()]));
+    assert_eq!(enabled, HashSet::from(["chat".to_owned()]));
+    let (hidden, _) = hidden_apps(&protected, &[], &modes);
+    assert_eq!(hidden, HashSet::from(["chat".to_owned()]));
+}
+
+#[test]
+fn with_windows_hides_only_while_the_window_is_not_allowed() {
+    let protected = vec!["chat".to_owned()];
+    let modes = [("chat".to_owned(), false)];
+    let (hidden, enabled) = hidden_apps(&protected, &["chat".to_owned()], &modes);
+    assert!(hidden.is_empty());
+    assert_eq!(enabled, HashSet::from(["chat".to_owned()]));
+    let (hidden, _) = hidden_apps(&protected, &[], &modes);
+    assert_eq!(hidden, HashSet::from(["chat".to_owned()]));
+}
+
+#[test]
+fn both_flags_mean_always_and_an_unprotected_app_is_ignored() {
+    let protected = vec!["chat".to_owned()];
+    let allowed = vec!["chat".to_owned()];
+    let modes = [("chat".to_owned(), true), ("other".to_owned(), true)];
+    let (hidden, enabled) = hidden_apps(&protected, &allowed, &modes);
+    assert_eq!(hidden, HashSet::from(["chat".to_owned()]));
+    assert_eq!(
+        enabled,
+        HashSet::from(["chat".to_owned(), "other".to_owned()])
+    );
+}
+
+#[test]
+fn turning_mute_off_restores_an_allowed_window() {
+    let protected = vec!["chat".to_owned()];
+    let allowed = vec!["chat".to_owned()];
+    let (hidden, enabled) = hidden_apps(&protected, &allowed, &[("chat".to_owned(), false)]);
+    assert!(hidden.is_empty());
+    assert_eq!(enabled, HashSet::from(["chat".to_owned()]));
+}
+
+#[test]
+fn always_hiding_counts_as_enabled_coverage() {
+    let protected = vec!["chat".to_owned()];
+    let (hidden, enabled) = hidden_apps(
+        &protected,
+        &["chat".to_owned()],
+        &[("chat".to_owned(), true)],
+    );
+    assert_eq!(hidden, HashSet::from(["chat".to_owned()]));
+    assert_eq!(
+        Coverage::confirmed(&protected, &enabled, true),
+        Coverage::Complete
+    );
+}

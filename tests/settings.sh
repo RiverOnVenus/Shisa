@@ -148,29 +148,41 @@ gcall GlobalConfig > "$W/global.txt" 2>&1
 grep -q 'uint64 42,' "$W/global.txt" && say "  ok    grace still 42" \
   || { say "  FAIL  the refused value landed: $(cat "$W/global.txt")"; FAILED=$((FAILED + 1)); }
 
-say "== T6 hiding notifications is a per-app option =="
+say "== T6 notification hiding has three per-app modes =="
 control allow
 expect 0 "protect $APP again" timeout 30 "$CLI" protect "$APP"
-expect 0 "turn on hide_notifications" gcall SetOption "$APP" hide_notifications "<true>"
-gcall HideNotifications > "$W/hide.txt" 2>&1
-grep -q "'$APP'" "$W/hide.txt" && say "  ok    the app is listed" \
+expect 0 "select with_windows" gcall SetOption "$APP" notification_hiding '<"with_windows">'
+gcall NotificationHiding > "$W/hide.txt" 2>&1
+grep -q "('$APP', false)" "$W/hide.txt" && say "  ok    the app hides with its windows" \
   || { say "  FAIL  unexpected answer: $(cat "$W/hide.txt")"; FAILED=$((FAILED + 1)); }
-sudo grep -q '^hide_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the option is in the file" \
-  || { say "  FAIL  option missing from the file"; sudo cat "$W/etc/$ME.toml" | tee -a "$OUT"; FAILED=$((FAILED + 1)); }
+sudo grep -q '^hide_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the mode is in the file" \
+  || { say "  FAIL  mode missing from the file"; sudo cat "$W/etc/$ME.toml" | tee -a "$OUT"; FAILED=$((FAILED + 1)); }
+sudo grep -q '^mute_notifications' "$W/etc/$ME.toml" \
+  && { say "  FAIL  the other mode is also written"; FAILED=$((FAILED + 1)); } \
+  || say "  ok    the other mode is left out"
 control deny
-gcall SetOption "$APP" hide_notifications "<false>" >>"$OUT" 2>&1 \
-  && { say "  FAIL  a refused option was written"; FAILED=$((FAILED + 1)); } \
-  || say "  ok    refused option rejected"
-sudo grep -q '^hide_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the option is still on" \
-  || { say "  FAIL  the refused value landed"; FAILED=$((FAILED + 1)); }
+gcall SetOption "$APP" notification_hiding '<"always">' >>"$OUT" 2>&1 \
+  && { say "  FAIL  a refused mode was written"; FAILED=$((FAILED + 1)); } \
+  || say "  ok    refused mode rejected"
+sudo grep -q '^hide_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the mode is still with_windows" \
+  || { say "  FAIL  the refused mode landed"; FAILED=$((FAILED + 1)); }
 control allow
-expect 0 "turn off hide_notifications" gcall SetOption "$APP" hide_notifications "<false>"
-gcall HideNotifications > "$W/hide.txt" 2>&1
-grep -q '(@as \[\],)' "$W/hide.txt" && say "  ok    no app is listed" \
+expect 0 "select always" gcall SetOption "$APP" notification_hiding '<"always">'
+gcall NotificationHiding > "$W/hide.txt" 2>&1
+grep -q "('$APP', true)" "$W/hide.txt" && say "  ok    the app hides while visible" \
   || { say "  FAIL  unexpected answer: $(cat "$W/hide.txt")"; FAILED=$((FAILED + 1)); }
-sudo grep -q 'hide_notifications' "$W/etc/$ME.toml" \
-  && { say "  FAIL  the default is still written"; FAILED=$((FAILED + 1)); } \
-  || say "  ok    the default is left out of the file"
+sudo grep -q '^mute_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the always mode is in the file" \
+  || { say "  FAIL  always mode missing from the file"; sudo cat "$W/etc/$ME.toml" | tee -a "$OUT"; FAILED=$((FAILED + 1)); }
+sudo grep -q '^hide_notifications' "$W/etc/$ME.toml" \
+  && { say "  FAIL  the window mode is also written"; FAILED=$((FAILED + 1)); } \
+  || say "  ok    the window mode is left out"
+expect 0 "select off" gcall SetOption "$APP" notification_hiding '<"off">'
+gcall NotificationHiding > "$W/hide.txt" 2>&1
+grep -q '(@a(sb) \[\],)' "$W/hide.txt" && say "  ok    no app is listed" \
+  || { say "  FAIL  unexpected answer: $(cat "$W/hide.txt")"; FAILED=$((FAILED + 1)); }
+sudo grep -qE '^(hide|mute)_notifications' "$W/etc/$ME.toml" \
+  && { say "  FAIL  a default mode is still written"; FAILED=$((FAILED + 1)); } \
+  || say "  ok    the default modes are left out of the file"
 expect 0 "unprotect $APP" timeout 30 "$CLI" unprotect "$APP"
 
 say "== T7 a config the daemon cannot parse is reported by status =="

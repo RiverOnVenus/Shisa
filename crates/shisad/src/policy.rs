@@ -31,6 +31,9 @@ pub struct AppPolicy {
     /// Hide the app's desktop notifications while its windows are hidden.
     /// The session agent applies it (docs/subsystems/window-management.md).
     pub hide_notifications: bool,
+    /// Hide the app's desktop notifications regardless of window visibility.
+    /// Both flags set is read as Always.
+    pub mute_notifications: bool,
     /// Paths from the config, including ones that could not be marked.
     pub paths: Vec<PathBuf>,
     /// The subset of `paths` that was marked at the last load. What the
@@ -51,6 +54,16 @@ pub struct UserPolicy {
     pub apps: Vec<AppPolicy>,
 }
 
+/// The three notification-hiding choices of one app. Off is stored as both
+/// flags false, With windows as `hide_notifications`, and Always as
+/// `mute_notifications`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationHidingMode {
+    Off,
+    WithWindows,
+    Always,
+}
+
 /// A settings change, authenticated before it is written (docs/subsystems/configuration.md).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -63,8 +76,8 @@ pub enum Change {
     PromptTimeout(u64),
     /// Unfocus relock delay of one app, zero turns it off.
     Relock(u64),
-    /// Whether one app's notifications follow its hidden windows.
-    HideNotifications(bool),
+    /// One app's notification-hiding mode.
+    NotificationHiding(NotificationHidingMode),
     DisableNotificationHiding,
 }
 
@@ -356,16 +369,17 @@ impl State {
             .collect()
     }
 
-    /// Apps whose notifications the window layer hides while their windows
-    /// are hidden.
-    pub fn hide_notifications(&self, uid: u32) -> Vec<String> {
+    /// Apps whose notifications the window layer hides, with `true` when the
+    /// hiding ignores window visibility. Apps with neither flag are omitted.
+    /// A hand-edited both-true entry is reported as Always.
+    pub fn notification_hiding(&self, uid: u32) -> Vec<(String, bool)> {
         let Some(user) = self.policy.users.get(&uid) else {
             return Vec::new();
         };
         user.apps
             .iter()
-            .filter(|a| a.hide_notifications)
-            .map(|a| a.id.clone())
+            .filter(|a| a.hide_notifications || a.mute_notifications)
+            .map(|a| (a.id.clone(), a.mute_notifications))
             .collect()
     }
 
@@ -866,6 +880,7 @@ mod tests {
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
+            mute_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: files.to_vec(),
@@ -1421,14 +1436,27 @@ mod tests {
     }
 
     #[test]
-    fn hide_notifications_lists_only_apps_with_the_option_on() {
+    fn notification_hiding_reports_each_mode() {
         let mut s = state();
-        assert!(s.hide_notifications(UID).is_empty());
+        assert!(s.notification_hiding(UID).is_empty());
+
         let mut policy = s.policy().clone();
-        policy.users.get_mut(&UID).unwrap().apps[0].hide_notifications = true;
+        let apps = &mut policy.users.get_mut(&UID).unwrap().apps;
+        apps[0].hide_notifications = true;
+        apps[1].mute_notifications = true;
+        apps[2].hide_notifications = true;
+        apps[2].mute_notifications = true;
         s.set_policy(policy);
-        assert_eq!(s.hide_notifications(UID), vec!["app".to_string()]);
-        assert!(s.hide_notifications(1001).is_empty());
+
+        assert_eq!(
+            s.notification_hiding(UID),
+            vec![
+                ("app".to_string(), false),
+                ("once".to_string(), true),
+                ("twin-a".to_string(), true),
+            ]
+        );
+        assert!(s.notification_hiding(1001).is_empty());
     }
 
     #[test]
@@ -1551,6 +1579,7 @@ mod tests {
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
+            mute_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: vec![SHARED, b_only],
@@ -1561,6 +1590,7 @@ mod tests {
             autostart: true,
             relock: Duration::ZERO,
             hide_notifications: false,
+            mute_notifications: false,
             paths: Vec::new(),
             effective: Vec::new(),
             files: vec![SHARED, a_only],

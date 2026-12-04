@@ -53,11 +53,11 @@ rs() {
     --object-path /io/github/RiverOnVenus/Shisa/Manager \
     --method io.github.RiverOnVenus.Shisa.Manager.RelockSeconds
 }
-hn() {
+nh() {
   gdbus call --address "$DBUS_SYSTEM_BUS_ADDRESS" \
     --dest io.github.RiverOnVenus.Shisa \
     --object-path /io/github/RiverOnVenus/Shisa/Manager \
-    --method io.github.RiverOnVenus.Shisa.Manager.HideNotifications
+    --method io.github.RiverOnVenus.Shisa.Manager.NotificationHiding
 }
 recent() {
   gdbus call --address "$DBUS_SYSTEM_BUS_ADDRESS" \
@@ -182,7 +182,7 @@ ws | grep -q 'auth-app' && say "  ok    the window is allowed" \
   || { say "  FAIL  the window state is missing"; FAILED=$((FAILED + 1)); }
 rs | grep -q 'auth-app' && say "  ok    the unfocus delay is reported" \
   || { say "  FAIL  the unfocus delay is missing"; FAILED=$((FAILED + 1)); }
-hn | grep -q "'auth-app'" && ! hn | grep -q 'auth-other' \
+nh | grep -q "'auth-app', false" && ! nh | grep -q 'auth-other' \
   && say "  ok    only auth-app hides its notifications" \
   || { say "  FAIL  the notification option is not reported as configured"; FAILED=$((FAILED + 1)); }
 expect 0 "launch uses the ticket" "$W/target-bin" 0.1

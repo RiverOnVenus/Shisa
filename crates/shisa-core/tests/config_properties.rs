@@ -41,19 +41,23 @@ fn app() -> impl Strategy<Value = App> {
         any::<bool>(),
         any::<u64>(),
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(id, paths, grace_seconds, allow, relock, hide_notifications)| App {
-                id,
-                paths,
-                grace_seconds,
-                autostart: if allow {
-                    Autostart::Allow
-                } else {
-                    Autostart::Prompt
-                },
-                relock_after_unfocus_seconds: relock,
-                hide_notifications,
+            |(id, paths, grace_seconds, allow, relock, hide_notifications, mute_notifications)| {
+                App {
+                    id,
+                    paths,
+                    grace_seconds,
+                    autostart: if allow {
+                        Autostart::Allow
+                    } else {
+                        Autostart::Prompt
+                    },
+                    relock_after_unfocus_seconds: relock,
+                    hide_notifications,
+                    mute_notifications,
+                }
             },
         )
 }
@@ -97,6 +101,7 @@ proptest! {
                 autostart: Autostart::Prompt,
                 relock_after_unfocus_seconds: 0,
                 hide_notifications: false,
+                mute_notifications: false,
             }],
         };
         prop_assert!(UserConfig::parse(&config.to_toml().unwrap()).is_err());
@@ -111,6 +116,7 @@ proptest! {
             autostart: Autostart::Prompt,
             relock_after_unfocus_seconds: 0,
             hide_notifications: false,
+            mute_notifications: false,
         };
         let config = UserConfig {
             global: Global::default(),

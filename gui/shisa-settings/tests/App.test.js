@@ -16,7 +16,7 @@ const { calls, languageWrites, state } = vi.hoisted(() => ({
     agentReads: [],
     listReads: [],
     configReads: [],
-    hideNotifications: false,
+    notificationMode: "off",
     notificationStatus: null,
     notificationRestoreError: null,
     schemeRead: null,
@@ -44,7 +44,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         "list_installed",
         "list_apps",
         "app_config",
-        "hide_notifications",
+        "notification_mode",
         "resolve_app",
         "global_config",
         "recent_launches",
@@ -67,22 +67,22 @@ vi.mock("@tauri-apps/api/core", () => ({
         return args.appId === "org.kde.dolphin"
           ? [300, false, false, 0]
           : [300, false, true, 0];
-      case "hide_notifications":
-        return state.hideNotifications;
-      case "set_hide_notifications":
-        state.hideNotifications = args.on;
+      case "notification_mode":
+        return state.notificationMode;
+      case "set_notification_mode":
+        state.notificationMode = args.mode;
         return null;
       case "notification_status":
         return (
           state.notificationStatus ?? {
-            undoPending: state.hideNotifications,
+            undoPending: state.notificationMode !== "off",
             restorePhase: "none",
           }
         );
       case "undo_file_changes":
         if (state.notificationRestoreError)
           throw state.notificationRestoreError;
-        state.hideNotifications = false;
+        state.notificationMode = "off";
         // The agent drops its saved fields, so the next status read is the
         // post-undo one rather than the snapshot from before the click.
         if (state.notificationStatus) {
@@ -153,7 +153,7 @@ beforeEach(() => {
   state.agentReads = [];
   state.listReads = [];
   state.configReads = [];
-  state.hideNotifications = false;
+  state.notificationMode = "off";
   state.notificationStatus = null;
   state.notificationRestoreError = null;
   state.schemeRead = null;
@@ -423,7 +423,7 @@ test("the diagnostics card is folded and the search opens the fold it matches", 
 });
 
 test("undo confirms once and can be retried after a failure", async () => {
-  state.hideNotifications = true;
+  state.notificationMode = "with_windows";
   state.notificationStatus = { undoPending: true, restorePhase: "none" };
   await render();
   state.agentOnline = false;
@@ -439,7 +439,7 @@ test("undo confirms once and can be retried after a failure", async () => {
     expect(document.body.textContent).toContain(`${undoChanges}?`),
   );
   expect(document.body.textContent).toContain(
-    "Turns off notification hiding for all apps and restores the notification settings still managed by Shisa.",
+    "Turns off notification hiding and muting for all apps and restores the notification settings still managed by Shisa.",
   );
   expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
     false,
@@ -463,7 +463,7 @@ test("undo confirms once and can be retried after a failure", async () => {
       "Shisa's changes have been undone.",
     ),
   );
-  expect(state.hideNotifications).toBe(false);
+  expect(state.notificationMode).toBe("off");
   expect(calls.filter(([command]) => command === "undo_file_changes")).toEqual([
     ["undo_file_changes", undefined],
     ["undo_file_changes", undefined],
@@ -481,8 +481,10 @@ test("the undo action is disabled when hiding is off and there are no changes", 
     (element) => element.textContent.trim() === "撤销改动",
   );
   expect(button.disabled).toBe(true);
-  expect(document.querySelector('[aria-labelledby="file-changes-title"] code')?.textContent)
-    .toBe("$XDG_CONFIG_HOME/plasmanotifyrc");
+  expect(
+    document.querySelector('[aria-labelledby="file-changes-title"] code')
+      ?.textContent,
+  ).toBe("$XDG_CONFIG_HOME/plasmanotifyrc");
 });
 
 test("the file row shows the affected app count separately", async () => {
@@ -494,12 +496,14 @@ test("the file row shows the affected app count separately", async () => {
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
   await vi.waitFor(() =>
-    expect(document.querySelector(".change-count")?.textContent).toBe("涉及 3 个应用"),
+    expect(document.querySelector(".change-count")?.textContent).toBe(
+      "涉及 3 个应用",
+    ),
   );
 });
 
 test("Escape closes the undo confirmation without restoring", async () => {
-  state.hideNotifications = true;
+  state.notificationMode = "with_windows";
   state.notificationStatus = { undoPending: true, restorePhase: "none" };
   await render();
   document.querySelector(".side-foot button.row").click();
@@ -524,7 +528,7 @@ test("Escape closes the undo confirmation without restoring", async () => {
 });
 
 test("undo can turn off notification hiding before it has written any fields", async () => {
-  state.hideNotifications = true;
+  state.notificationMode = "with_windows";
   await render();
   document.querySelector(".side-foot button.row").click();
   const button = (text) =>
@@ -537,7 +541,7 @@ test("undo can turn off notification hiding before it has written any fields", a
   await vi.waitFor(() => expect(button("Undo")?.disabled).toBe(false));
   button("Undo").click();
   await vi.waitFor(() => expect(button(undoChanges)?.disabled).toBe(true));
-  expect(state.hideNotifications).toBe(false);
+  expect(state.notificationMode).toBe("off");
 });
 
 test.each([
@@ -555,12 +559,16 @@ test.each([
     await render(locale);
     document.querySelector(".side-foot button.row").click();
     await vi.waitFor(() => {
-      const section = document.querySelector('[aria-labelledby="file-changes-title"]');
+      const section = document.querySelector(
+        '[aria-labelledby="file-changes-title"]',
+      );
       const row = section?.querySelector("li");
       expect(section?.querySelector("h2")?.textContent).toBe(title);
       expect(row?.querySelector("code")?.textContent).toBe(configPath);
       expect(row.textContent).toContain(feature);
-      expect(section.querySelector("header button.action")?.textContent.trim()).toBe(action);
+      expect(
+        section.querySelector("header button.action")?.textContent.trim(),
+      ).toBe(action);
     });
   },
 );
@@ -577,9 +585,13 @@ test("file changes help explains undo even when there are no changes", async () 
   trigger.click();
   await vi.waitFor(() => expect(help.hidden).toBe(false));
   expect(help.textContent).toContain("撤销会关闭相关功能");
-  trigger.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }));
+  trigger.dispatchEvent(
+    new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }),
+  );
   await vi.waitFor(() => expect(help.hidden).toBe(true));
-  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(false);
+  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
+    false,
+  );
 });
 
 test("a marking failure shows without opening the diagnostics fold", async () => {
@@ -717,45 +729,72 @@ test("an app with no launch entry cannot be protected", async () => {
   expect(card.textContent).toContain("No launch entry can be gated");
 });
 
-test("the notification switch turns the option on for the selected app", async () => {
+test("the notification control selects Off, With windows, or Always", async () => {
   await render();
-  const toggle = () =>
-    document.querySelector(
-      'button[role="switch"][aria-label="Hide notifications with windows"]',
-    );
+  const buttons = () => [
+    ...document.querySelectorAll(".notification-pref .segs button"),
+  ];
+  const button = (label) =>
+    buttons().find((entry) => entry.textContent.trim() === label);
+  const pressed = (label) => button(label)?.getAttribute("aria-pressed");
   const helpButton = () =>
     document.querySelector('button[aria-controls="help-notifications"]');
-  const help = () => document.getElementById("help-notifications");
   await vi.waitFor(() =>
-    expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
-  );
-  expect(document.body.textContent).not.toContain("during Do Not Disturb");
-  expect(helpButton()).toBeNull();
-  toggle().click();
-  await vi.waitFor(() =>
-    expect(calls).toContainEqual([
-      "set_hide_notifications",
-      { appId: "org.kde.kate", on: true },
+    expect(buttons().map((entry) => entry.textContent.trim())).toEqual([
+      "Off",
+      "With windows",
+      "Always",
     ]),
   );
-  // The page reads the option back from the daemon after the change.
+  expect(pressed("Off")).toBe("true");
+  expect(helpButton()).toBeNull();
+  expect(document.body.textContent).not.toContain("during Do Not Disturb");
+
+  button("With windows").click();
   await vi.waitFor(() =>
-    expect(toggle()?.getAttribute("aria-checked")).toBe("true"),
+    expect(calls).toContainEqual([
+      "set_notification_mode",
+      { appId: "org.kde.kate", mode: "with_windows" },
+    ]),
   );
+  await vi.waitFor(() => expect(pressed("With windows")).toBe("true"));
   await vi.waitFor(() => expect(helpButton()).not.toBeNull());
-  expect(help().hidden).toBe(true);
-  expect(document.body.textContent).toContain("during Do Not Disturb");
-  helpButton().click();
-  await vi.waitFor(() => expect(help().hidden).toBe(false));
+  expect(document.body.textContent).toContain(
+    "Hidden only while the windows are hidden",
+  );
+
+  button("Always").click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      "set_notification_mode",
+      { appId: "org.kde.kate", mode: "always" },
+    ]),
+  );
+  await vi.waitFor(() => expect(pressed("Always")).toBe("true"));
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "Hidden even while the windows are visible",
+    ),
+  );
+
+  button("Off").click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual([
+      "set_notification_mode",
+      { appId: "org.kde.kate", mode: "off" },
+    ]),
+  );
+  await vi.waitFor(() => expect(pressed("Off")).toBe("true"));
+  await vi.waitFor(() => expect(helpButton()).toBeNull());
 });
 
-test("an older daemon without the option shows no notification switch", async () => {
-  state.hideNotifications = null;
+test("an older daemon without the option shows no notification control", async () => {
+  state.notificationMode = null;
   await render();
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain("Hide when focus is lost"),
   );
-  expect(document.body.textContent).not.toContain("Hide notifications");
+  expect(document.body.textContent).not.toContain("Notification hiding");
 });
 
 test("app help symbols appear only for enabled features", async () => {
@@ -871,7 +910,7 @@ test("timeout rules open on hover or click and dismiss outside or with Escape", 
 });
 
 test("app help symbols show one popup and close on an outside click", async () => {
-  state.hideNotifications = true;
+  state.notificationMode = "with_windows";
   state.configReads.push([300, false, true, 60]);
   await render();
   const relock = await vi.waitFor(() => {

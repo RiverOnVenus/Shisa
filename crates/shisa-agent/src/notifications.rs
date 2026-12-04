@@ -103,18 +103,45 @@ fn apply(
     let journal = Journal::open(&recovery.dir)?;
     // Read policy after taking the journal lock. A queued refresh with
     // an older policy must not hide notifications again after reset.
-    let enabled: HashSet<_> = manager
-        .hide_notifications()
-        .map_err(io::Error::other)?
-        .into_iter()
-        .collect();
-    let hidden: HashSet<_> = protected
-        .iter()
-        .filter(|app| enabled.contains(*app) && !allowed.contains(app))
-        .cloned()
-        .collect();
+    let modes = manager.notification_hiding().map_err(io::Error::other)?;
+    let (hidden, enabled) = hidden_apps(protected, allowed, &modes);
     let applied = recovery.sync(journal, &hidden)?;
     Ok(Coverage::confirmed(protected, &enabled, applied))
+}
+
+/// Split the daemon's notification policy into the apps to hide now and the
+/// apps whose hiding is enabled at all. The hidden set is filtered through
+/// `protected` because the window state and the policy are separate reads, so
+/// an app that just gained protection must not be written from this pass.
+/// The `bool` of each mode is `true` for hiding that ignores window state.
+fn hidden_apps(
+    protected: &[String],
+    allowed: &[String],
+    modes: &[(String, bool)],
+) -> (HashSet<String>, HashSet<String>) {
+    let always: HashSet<&str> = modes
+        .iter()
+        .filter(|(_, always)| *always)
+        .map(|(app, _)| app.as_str())
+        .collect();
+    let with_windows: HashSet<&str> = modes
+        .iter()
+        .filter(|(_, always)| !*always)
+        .map(|(app, _)| app.as_str())
+        .collect();
+    let enabled: HashSet<String> = always
+        .union(&with_windows)
+        .map(|app| (*app).to_owned())
+        .collect();
+    let hidden = protected
+        .iter()
+        .filter(|app| {
+            always.contains(app.as_str())
+                || (with_windows.contains(app.as_str()) && !allowed.contains(app))
+        })
+        .cloned()
+        .collect();
+    (hidden, enabled)
 }
 
 struct Recovery {
@@ -306,12 +333,12 @@ fn notification_hiding_disabled() -> io::Result<()> {
     let connection = zbus::blocking::Connection::system().map_err(io::Error::other)?;
     let manager = ManagerProxyBlocking::new(&connection).map_err(io::Error::other)?;
     if !manager
-        .hide_notifications()
+        .notification_hiding()
         .map_err(io::Error::other)?
         .is_empty()
     {
         return Err(invalid(
-            "turn off Shisa notification hiding before resetting its file changes",
+            "turn off Shisa notification hiding or muting before resetting its file changes",
         ));
     }
     Ok(())

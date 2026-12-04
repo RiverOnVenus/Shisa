@@ -70,7 +70,7 @@ timer.start();
 struct ManagerState {
     apps: Vec<AppRow>,
     allowed: Vec<String>,
-    hide_notifications: Vec<String>,
+    notification_hiding: Vec<(String, bool)>,
 }
 
 struct FakeManager {
@@ -91,8 +91,8 @@ impl FakeManager {
         Vec::new()
     }
 
-    fn hide_notifications(&self) -> Vec<String> {
-        self.state.lock().unwrap().hide_notifications.clone()
+    fn notification_hiding(&self) -> Vec<(String, bool)> {
+        self.state.lock().unwrap().notification_hiding.clone()
     }
 
     fn register_agent(&self) {}
@@ -232,7 +232,7 @@ impl Harness {
         let manager = Arc::new(Mutex::new(ManagerState {
             apps: vec![("test.parent".to_string(), false, Vec::new(), Vec::new())],
             allowed: Vec::new(),
-            hide_notifications: vec!["test.parent".to_string()],
+            notification_hiding: vec![("test.parent".to_string(), false)],
         }));
         let reports: Arc<Mutex<Vec<ProbeReport>>> = Arc::new(Mutex::new(Vec::new()));
         let probe_name = format!("{BUS_NAME}.TestProbe");
@@ -469,6 +469,22 @@ impl Harness {
         self.set_allowed(&[app], true)
     }
 
+    fn set_notification_hiding(&self, modes: &[(&str, bool)]) -> Result<(), String> {
+        self.manager.lock().unwrap().notification_hiding = modes
+            .iter()
+            .map(|(app, always)| ((*app).to_string(), *always))
+            .collect();
+        self.system
+            .emit_signal(
+                None::<&str>,
+                OBJECT_PATH,
+                INTERFACE,
+                "StateChanged",
+                &("test.parent", true),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     fn hidden(&self) -> HashMap<String, u32> {
         let Ok(proxy) = Proxy::new(
             &self.session,
@@ -654,7 +670,7 @@ impl Harness {
                 let _ = send.send(body);
             }
         });
-        self.manager.lock().unwrap().hide_notifications.clear();
+        self.manager.lock().unwrap().notification_hiding.clear();
         let changes = notification_command(&["reset", "--apply"]).and_then(|_| {
             receive
                 .recv_timeout(Duration::from_secs(5))
@@ -734,6 +750,18 @@ impl Harness {
             *p == original.parent && *d == original.dialog
         })?;
         self.wait_journal_empty()?;
+
+        // Always mode keeps notifications hidden while the window is allowed,
+        // and reset refuses until the mode is off.
+        self.set_notification_hiding(&[("test.parent", true)])?;
+        self.wait_notifications(true)?;
+        self.allow("test.parent")?;
+        self.wait_notifications(true)?;
+        if notification_command(&["reset", "--apply"]).is_ok() {
+            return Err("reset succeeded with the always mode enabled".into());
+        }
+        self.set_notification_hiding(&[("test.parent", false)])?;
+        self.wait_notifications(false)?;
 
         // A failed journal write still conceals, and the in-memory originals
         // restore when the app is allowed again.

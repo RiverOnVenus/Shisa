@@ -88,11 +88,10 @@ const zh = {
   "fileChanges.notifications.name": "隐藏通知",
   "fileChanges.notifications.count": "涉及 {count} 个应用",
   "fileChanges.notifications.effects":
-    "关闭所有应用的通知隐藏，并恢复仍由 Shisa 管理的通知设置。",
+    "关闭所有应用的通知隐藏和静音，并恢复仍由 Shisa 管理的通知设置。",
   "fileChanges.action": "撤销改动",
   "fileChanges.empty": "没有需要撤销的改动。",
-  "fileChanges.conflict":
-    "上次撤销中断后文件又发生了变化。当前文件已保留。",
+  "fileChanges.conflict": "上次撤销中断后文件又发生了变化。当前文件已保留。",
   "fileChanges.restored": "已撤销 Shisa 的改动。",
   "fileChanges.error": "未能完成撤销。请稍后重试。",
   "fileChanges.confirmTitle": "撤销改动？",
@@ -141,10 +140,15 @@ const zh = {
   "app.relock.warn": "免密时长内可直接恢复。借出前请先锁定受保护应用。",
   "app.relock.note": "可从恢复面板或应用自己的托盘图标恢复窗口。",
   "app.relock.authOnly": "免密时长为「每次认证」时，恢复窗口需要重新认证。",
-  "app.notifications.name": "窗口隐藏时也隐藏通知",
-  "app.notifications.help":
-    "窗口隐藏期间，通知弹窗、通知历史和任务栏徽标也隐藏。",
-  "app.notifications.note": "窗口恢复后，隐藏的通知会重新出现在通知历史里。",
+  "app.notifications.name": "隐藏通知",
+  "app.notifications.mode.off": "不隐藏",
+  "app.notifications.mode.withWindows": "随窗口",
+  "app.notifications.mode.always": "始终",
+  "app.notifications.help": "控制这个应用的通知弹窗、通知历史和任务栏角标。",
+  "app.notifications.note.withWindows":
+    "只在窗口被隐藏时隐藏，窗口恢复后通知会重新出现。",
+  "app.notifications.note.always":
+    "窗口可见时也隐藏，通知不会弹出、不会进入历史，也不显示角标。",
   "app.notifications.warn": "勿扰模式下，新通知仍会进入通知历史。",
   "app.advanced": "高级设置与保护范围",
   "app.customRelock": "自定义失焦时长",
@@ -313,14 +317,13 @@ const en = {
   "fileChanges.notifications.name": "Notification hiding",
   "fileChanges.notifications.count": "Affects {count} app|Affects {count} apps",
   "fileChanges.notifications.effects":
-    "Turns off notification hiding for all apps and restores the notification settings still managed by Shisa.",
+    "Turns off notification hiding and muting for all apps and restores the notification settings still managed by Shisa.",
   "fileChanges.action": "Undo changes",
   "fileChanges.empty": "There are no changes to undo.",
   "fileChanges.conflict":
     "The file changed after an interrupted restore. The current file was kept.",
   "fileChanges.restored": "Shisa's changes have been undone.",
-  "fileChanges.error":
-    "Could not finish undoing the changes. Try again later.",
+  "fileChanges.error": "Could not finish undoing the changes. Try again later.",
   "fileChanges.confirmTitle": "Undo changes?",
   "fileChanges.cancel": "Cancel",
   "fileChanges.confirm": "Undo",
@@ -377,11 +380,16 @@ const en = {
     "Restore from the restore panel or the app’s own tray icon.",
   "app.relock.authOnly":
     "With an Every time grace period, restoring the window asks for authentication.",
-  "app.notifications.name": "Hide notifications with windows",
+  "app.notifications.name": "Notification hiding",
+  "app.notifications.mode.off": "Off",
+  "app.notifications.mode.withWindows": "With windows",
+  "app.notifications.mode.always": "Always",
   "app.notifications.help":
-    "While the windows are hidden, notifications, history entries and taskbar badges are hidden too.",
-  "app.notifications.note":
-    "Hidden notifications reappear in the history when the windows are restored.",
+    "Controls this app's notification popups, history entries and taskbar badges.",
+  "app.notifications.note.withWindows":
+    "Hidden only while the windows are hidden. They reappear when the windows are restored.",
+  "app.notifications.note.always":
+    "Hidden even while the windows are visible. No popup, no history entry and no badge.",
   "app.notifications.warn":
     "Notifications that arrive during Do Not Disturb still appear in the history.",
   "app.advanced": "Advanced settings and coverage",

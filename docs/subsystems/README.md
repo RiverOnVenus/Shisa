@@ -8,7 +8,7 @@ then follow its source links to verify the implementation.
 | ------------------------------------------------------------------- | ------------------------------------------------ |
 | Launch gating, path resolution, and fanotify marks                  | [Launch gating](launch-gate.md)                  |
 | polkit checks, the app-lock account, and PAM                        | [Authentication](authentication.md)              |
-| KWin concealment, the journal, and notification hiding              | [Window management](window-management.md)        |
+| KWin concealment, the journal, and notification hiding and muting   | [Window management](window-management.md)        |
 | Policy files, the D-Bus interface, the CLI, and the settings window | [Configuration and interfaces](configuration.md) |
 
 A subsystem can span several crates. Its reference describes the behavior those
