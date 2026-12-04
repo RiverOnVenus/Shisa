@@ -1693,6 +1693,8 @@ fn file_id(path: &Path) -> io::Result<(u64, u64)> {
 /// launcher gets different `env` assignments, so those differ.
 fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, PortableEntries) {
     let mut targets: HashMap<Inode, HashMap<&str, HashSet<String>>> = HashMap::new();
+    let mut packaged_handlers = HashSet::new();
+    let mut generated_handlers = Vec::new();
     let mut portable = PortableEntries::default();
     let mut seen = HashSet::new();
     let mut bytes = 0usize;
@@ -1708,12 +1710,14 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
         if is_hidden(&text) {
             continue;
         }
-        for exec in exec_lines(&text) {
+        let execs = exec_lines(&text);
+        let handler = desktop_url_handler(id, &text, execs.len());
+        for exec in execs {
             let all = split_exec(&exec);
             let args = skip_env(&all);
-            if args.is_empty() {
+            let Some(command) = args.first() else {
                 continue;
-            }
+            };
             // Resolve the Portable config once for the whole scan. A command
             // that reaches `portable` through a symlink has a different
             // Exec word, so collect from the assignment rather than the
@@ -1728,6 +1732,16 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
                 | Command::PortableEntryMissing(_) => continue,
             };
             if let Ok(inode) = file_id(&file) {
+                if let Some((name, main_exec, generated)) = &handler
+                    && *main_exec == exec
+                {
+                    let key = (inode, name.to_string(), command.clone());
+                    if *generated {
+                        generated_handlers.push((key, id.as_str()));
+                    } else {
+                        packaged_handlers.insert(key);
+                    }
+                }
                 targets
                     .entry(inode)
                     .or_default()
@@ -1735,6 +1749,15 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
                     .or_default()
                     .insert(target_of(&all, args));
             }
+        }
+    }
+    // An alias can appear before its packaged entry in the XDG search order.
+    // Exclude it only after we have seen both sides of the match.
+    for (key, id) in generated_handlers {
+        if packaged_handlers.contains(&key)
+            && let Some(apps) = targets.get_mut(&key.0)
+        {
+            apps.remove(id);
         }
     }
     let shared = targets
@@ -1749,6 +1772,74 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
         .map(|(inode, _)| inode)
         .collect();
     (shared, portable)
+}
+
+/// GIO can generate a hidden `userapp-` desktop entry when a packaged URL
+/// handler wraps its command with `DESKTOPINTEGRATION=1`. That variable
+/// disables self-installation of desktop files in Telegram-derived clients.
+/// The generated entry opens URLs in the same executable. Require the
+/// matching URL command shape so other environment settings and actions still
+/// participate in shared-runtime detection.
+fn desktop_url_handler<'a>(
+    id: &str,
+    text: &'a str,
+    exec_count: usize,
+) -> Option<(&'a str, &'a str, bool)> {
+    let generated = id.starts_with("userapp-");
+    if (generated && exec_count != 1) || (!generated && !text.contains("DESKTOPINTEGRATION=1")) {
+        return None;
+    }
+
+    let (mut name, mut exec, mut kind, mut no_display, mut mime) = ("", "", "", false, "");
+    for (key, value) in text
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+    {
+        let value = value.trim();
+        match key.trim() {
+            "Name" => name = value,
+            "Exec" => exec = value,
+            "Type" => kind = value,
+            "NoDisplay" => no_display = value == "true",
+            "MimeType" => mime = value,
+            _ => {}
+        }
+    }
+    let (command, field) = exec.rsplit_once(char::is_whitespace)?;
+    if kind != "Application"
+        || name.is_empty()
+        || !matches!(field, "%u" | "%U")
+        || command.contains('%')
+    {
+        return None;
+    }
+    let args = split_exec(command);
+    if generated {
+        let (file_name, suffix) = id.strip_prefix("userapp-")?.rsplit_once('-')?;
+        if !no_display
+            || !mime.is_empty()
+            || file_name != name
+            || suffix.len() != 6
+            || !suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+            || !matches!(args.as_slice(), [_, separator] if separator == "--")
+        {
+            return None;
+        }
+    } else if no_display
+        || !mime
+            .split(';')
+            .any(|mime| mime.starts_with("x-scheme-handler/"))
+        || !matches!(args.as_slice(), [env, assignment, _, separator]
+            if matches!(env.as_str(), "env" | "/usr/bin/env")
+                && assignment == "DESKTOPINTEGRATION=1" && separator == "--")
+    {
+        return None;
+    }
+    Some((name, exec, generated))
 }
 
 /// What an Exec line makes its command run: the `env` assignments in front of
@@ -2249,6 +2340,118 @@ mod tests {
         let resolved = resolve("tool", &env).unwrap();
         assert_eq!(resolved.paths, vec![fs::canonicalize(&bin).unwrap()]);
         assert!(resolved.notes.is_empty());
+    }
+
+    #[test]
+    fn gio_url_handlers_share_the_packaged_apps_path() {
+        let fx = fixture("gio-url-handlers");
+        let bin = fx.env.path[0].join("Chat");
+        executable_at(&bin);
+        app(
+            &fx,
+            "org.example.Chat",
+            "[Desktop Entry]\nType=Application\nName=Chat Client\nExec=env DESKTOPINTEGRATION=1 Chat -- %U\nMimeType=x-scheme-handler/chat;x-scheme-handler/room;\n[Desktop Action quit]\nExec=Chat -quit\n",
+        );
+        for id in ["userapp-Chat Client-ABC123", "userapp-Chat Client-DEF456"] {
+            app(
+                &fx,
+                id,
+                "[Desktop Entry]\nEncoding=UTF-8\nVersion=1.0\nType=Application\nNoDisplay=true\nExec=Chat -- %u\nName=Chat Client\n",
+            );
+        }
+        let resolved = resolve("org.example.Chat", &fx.env).unwrap();
+        assert_eq!(resolved.paths, vec![bin]);
+        assert!(resolved.notes.is_empty());
+
+        app(
+            &fx,
+            "org.example.Other",
+            "[Desktop Entry]\nType=Application\nNoDisplay=true\nName=Other\nExec=env PROFILE=other Chat -- %u\n",
+        );
+        let resolved = resolve("org.example.Chat", &fx.env).unwrap();
+        assert!(resolved.paths.is_empty());
+        assert!(matches!(&resolved.notes[..], [Note::SharedRuntime(_)]));
+    }
+
+    #[test]
+    fn gio_url_handler_exemption_requires_matching_entries() {
+        let fx = fixture("gio-url-handler-mismatch");
+        executable_at(&fx.env.path[0].join("Chat"));
+        fs::hard_link(fx.env.path[0].join("Chat"), fx.env.path[0].join("Other")).unwrap();
+        let packaged = "[Desktop Entry]\nType=Application\nName=Chat Client\nExec=env DESKTOPINTEGRATION=1 Chat -- %U\nMimeType=x-scheme-handler/chat;\n";
+        let handler = "[Desktop Entry]\nType=Application\nName=Chat Client\nNoDisplay=true\nExec=Chat -- %u\n";
+        let handler_id = "userapp-Chat Client-ABC123";
+        for (id, packaged, handler) in [
+            (
+                "org.example.Handler",
+                packaged.to_owned(),
+                handler.to_owned(),
+            ),
+            (
+                "userapp-Chat Client-ABC12",
+                packaged.to_owned(),
+                handler.to_owned(),
+            ),
+            (
+                "userapp-Chat Client-ABC12_",
+                packaged.to_owned(),
+                handler.to_owned(),
+            ),
+            (
+                handler_id,
+                packaged.to_owned(),
+                handler.replace("Type=Application", "Type=Link"),
+            ),
+            (
+                handler_id,
+                packaged.to_owned(),
+                handler.replace("true", "false"),
+            ),
+            (
+                handler_id,
+                packaged.to_owned(),
+                handler.replace("Chat Client", "Other"),
+            ),
+            (
+                handler_id,
+                packaged.to_owned(),
+                handler.replace("Chat --", "Chat --profile other --"),
+            ),
+            (handler_id, packaged.to_owned(), handler.replace("%u", "%f")),
+            (
+                handler_id,
+                packaged.to_owned(),
+                handler.replace("Chat --", "Other --"),
+            ),
+            (
+                handler_id,
+                packaged.to_owned(),
+                format!("{handler}MimeType=x-scheme-handler/other;\n"),
+            ),
+            (
+                handler_id,
+                packaged.to_owned(),
+                format!("{handler}[Desktop Action other]\nExec=Chat other\n"),
+            ),
+            (
+                handler_id,
+                packaged.replace("DESKTOPINTEGRATION=1", "PROFILE=chat"),
+                handler.to_owned(),
+            ),
+            (
+                handler_id,
+                packaged.replace("x-scheme-handler/chat", "text/plain"),
+                handler.to_owned(),
+            ),
+        ] {
+            app(&fx, "org.example.Chat", &packaged);
+            app(&fx, id, &handler);
+            let resolved = resolve("org.example.Chat", &fx.env).unwrap();
+            assert!(resolved.paths.is_empty(), "{id}\n{packaged}\n{handler}");
+            assert!(matches!(&resolved.notes[..], [Note::SharedRuntime(_)]));
+            fs::remove_file(fx.env.data_dirs[0].join(format!("applications/{id}.desktop")))
+                .unwrap();
+        }
     }
 
     #[test]
