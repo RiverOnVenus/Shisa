@@ -18,7 +18,7 @@ use shisa_core::dbus::{
     LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH,
 };
 use shisa_core::i18n::{self, Language, lock_report_text};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::env;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -32,8 +32,11 @@ use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::message::Type;
 
 mod notifications;
+mod portable;
 mod window;
 
+#[cfg(test)]
+mod races;
 #[cfg(test)]
 mod tray_properties;
 
@@ -198,6 +201,60 @@ impl TrayState {
     }
 }
 
+/// Where the tray state lives. The agent uses the ksni handle. Tests use a
+/// plain mutex, so the ticket-lock paths below run on real threads without a
+/// StatusNotifier host.
+trait TrayCell {
+    /// Run `f` on the tray state. `None` means the tray has shut down.
+    fn update<R>(&self, f: impl FnOnce(&mut TrayState) -> R) -> Option<R>;
+}
+
+impl TrayCell for Handle<TrayState> {
+    fn update<R>(&self, f: impl FnOnce(&mut TrayState) -> R) -> Option<R> {
+        Handle::update(self, f)
+    }
+}
+
+/// The daemon reads a refresh and a restore make. Tests answer them from a
+/// fake daemon that can pause between calls.
+trait DaemonReads {
+    fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
+    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
+    fn window_states(&self) -> zbus::Result<Vec<String>>;
+}
+
+impl DaemonReads for ManagerProxyBlocking<'_> {
+    fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
+        ManagerProxyBlocking::list_apps(self)
+    }
+
+    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>> {
+        ManagerProxyBlocking::relock_seconds(self)
+    }
+
+    fn window_states(&self) -> zbus::Result<Vec<String>> {
+        ManagerProxyBlocking::window_states(self)
+    }
+}
+
+/// The window-layer calls a refresh and a restore make on the KWin gate.
+trait WindowLayer {
+    fn sync(&mut self, protected: &[String], allowed: &[String]);
+    fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool;
+}
+
+impl WindowLayer for window::Gate {
+    fn sync(&mut self, protected: &[String], allowed: &[String]) {
+        // The refresh path ignores the report: only a lock verification
+        // waits for one.
+        let _ = window::Gate::sync(self, protected, allowed, false);
+    }
+
+    fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool {
+        window::Gate::restore(self, protected, allowed, app)
+    }
+}
+
 /// Pick between the two texts for the interface language.
 fn text(language: Language, zh: &'static str, en: &'static str) -> &'static str {
     match language {
@@ -241,7 +298,7 @@ fn ticketed_counts(apps: &[AppRow], hidden: &HashMap<String, u32>) -> TicketCoun
 /// What one ticket poll should show. `Skip` keeps the last value because
 /// shisad is offline, `Confirmed` replaces it with the daemon's ticket
 /// counts, and `Unconfirmed` is a read that did not come back.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TicketPoll {
     Skip,
     Confirmed(TicketCounts),
@@ -324,6 +381,31 @@ fn apply_hidden_windows(
     true
 }
 
+/// Apply a script's hidden-window report with the ticket counts `read` takes
+/// for it. An older or repeated report is dropped before the read.
+///
+/// The ticket lock covers the read and the update, so a concurrent refresh or
+/// poll cannot interleave a count taken from older daemon state (BP-16 in
+/// docs/bug-properties.md). The read stays outside the tray update because
+/// that closure holds the tray's state lock.
+fn report_hidden_windows(
+    tray: &impl TrayCell,
+    ticket_sync: &Mutex<()>,
+    version: (u64, u64),
+    counts: HashMap<String, u32>,
+    read: impl FnOnce(&HashMap<String, u32>) -> Option<TicketCounts>,
+) {
+    let _sync = ticket_sync.lock().unwrap();
+    let fresh = tray
+        .update(|tray| version > tray.hidden_windows.0)
+        .unwrap_or(false);
+    if !fresh {
+        return;
+    }
+    let ticketed = read(&counts);
+    let _ = tray.update(|tray| apply_hidden_windows(tray, version, counts, ticketed));
+}
+
 /// How long a ticket grant may take to show its window. One revision load can
 /// wait up to `SCRIPT_START_TIMEOUT` (3 seconds) for the script
 /// acknowledgement, and the script polls every 250 milliseconds. The hold must
@@ -399,43 +481,48 @@ fn watch_ticket_state(handle: Handle<TrayState>, ticket_sync: &Mutex<()>) {
     let mut connection: Option<Connection> = None;
     loop {
         thread::sleep(Duration::from_secs(2));
-        // The read and the update happen under the same lock the refresh and
-        // the hidden report use, so a count taken before a lock or unlock
-        // cannot land after a fresher one.
-        let _sync = ticket_sync.lock().unwrap();
-        let Some((hidden, offline, ticketed)) =
-            handle.update(|tray| (tray.hidden_windows.1.clone(), tray.offline, tray.ticketed))
-        else {
-            return;
-        };
-        // A missing count is unconfirmed, not zero, so it also needs a read.
-        if !needs_ticket_poll(&hidden, ticketed) {
-            continue;
-        }
-        let read = if offline {
-            None
-        } else {
+        let poll = poll_tickets(&handle, ticket_sync, || {
             if connection.is_none() {
                 connection = Connection::system().ok();
             }
             connection
                 .as_ref()
                 .map(|conn| ManagerProxyBlocking::new(conn).and_then(|manager| manager.list_apps()))
-        };
-        match ticket_poll(&hidden, offline, read) {
-            TicketPoll::Skip => {}
-            TicketPoll::Confirmed(ticketed) => {
-                let _ =
-                    handle.update(|tray| apply_ticket_poll(tray, TicketPoll::Confirmed(ticketed)));
-            }
-            TicketPoll::Unconfirmed => {
-                // A failed read is not proof that a ticket is still valid.
-                // Drop to the unconfirmed state and reconnect on the next tick.
-                connection = None;
-                let _ = handle.update(|tray| apply_ticket_poll(tray, TicketPoll::Unconfirmed));
-            }
+        });
+        match poll {
+            None => return,
+            // A failed read is not proof that a ticket is still valid. The
+            // tray dropped to the unconfirmed state, so reconnect next tick.
+            Some(TicketPoll::Unconfirmed) => connection = None,
+            Some(_) => {}
         }
     }
+}
+
+/// One background ticket poll. `read` asks the daemon and runs only when a
+/// read is needed and shisad is online. `None` means the tray shut down.
+///
+/// The read and the update happen under the same lock the refresh and the
+/// hidden report use, so a count taken before a lock or unlock cannot land
+/// after a fresher one (BP-16 in docs/bug-properties.md).
+fn poll_tickets(
+    tray: &impl TrayCell,
+    ticket_sync: &Mutex<()>,
+    read: impl FnOnce() -> Option<zbus::Result<Vec<AppRow>>>,
+) -> Option<TicketPoll> {
+    let _sync = ticket_sync.lock().unwrap();
+    let (hidden, offline, ticketed) =
+        tray.update(|tray| (tray.hidden_windows.1.clone(), tray.offline, tray.ticketed))?;
+    // A missing count is unconfirmed, not zero, so it also needs a read.
+    if !needs_ticket_poll(&hidden, ticketed) {
+        return Some(TicketPoll::Skip);
+    }
+    let read = if offline { None } else { read() };
+    let poll = ticket_poll(&hidden, offline, read);
+    if poll != TicketPoll::Skip {
+        tray.update(|tray| apply_ticket_poll(tray, poll))?;
+    }
+    Some(poll)
 }
 
 impl Tray for TrayState {
@@ -984,7 +1071,7 @@ fn signal_loop(
 ) {
     // One worker for the whole life of the process. The thread that receives
     // the signals must not scan the desktop files itself.
-    let portable = PortableStops::start();
+    let portable = portable::PortableStops::start();
     let rule = match MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(BUS_NAME)
@@ -1090,149 +1177,6 @@ fn signal_loop(
     std::process::exit(1);
 }
 
-/// How long a resolved Portable sandbox id is reused for a refused launch.
-/// The desktop files and Portable configs are re-read after this, so a
-/// renamed entry or a repaired configuration is picked up without a restart.
-const PORTABLE_LOOKUP_TTL: Duration = Duration::from_secs(60);
-
-/// How long a Portable controller has to answer `Stop`. One worker serves
-/// every refused launch, so a controller that keeps its connection open but
-/// never answers would hold the queue: later sandboxes would stay alive and a
-/// retry would connect to the empty one instead of executing the target.
-const PORTABLE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// App ids waiting for a Portable cleanup, with the sender that queues them.
-type PortableQueue = (mpsc::Sender<String>, Arc<Mutex<HashSet<String>>>);
-
-/// Stops the Portable sandboxes left behind by refused launches.
-///
-/// Portable keeps the controller and an empty sandbox alive after a denied
-/// exec, so a later launch connects to that sandbox without executing the
-/// target again. The controller is named by the Portable config's sandbox
-/// id, which can differ from the desktop id.
-///
-/// A refused launch is often retried in a loop and the daemon sends one
-/// signal per refusal. Each signal used to start its own thread and walk
-/// every desktop file, so a burst multiplied both. One worker serializes the
-/// work, the queued set collapses repeats of an app that is still waiting,
-/// and a resolved id is reused for [`PORTABLE_LOOKUP_TTL`].
-struct PortableStops {
-    queue: Option<PortableQueue>,
-}
-
-impl PortableStops {
-    fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<String>();
-        let queued: Arc<Mutex<HashSet<String>>> = Arc::default();
-        let taken = queued.clone();
-        let spawned = thread::Builder::new()
-            .name("portable".into())
-            .spawn(move || {
-                let mut cache = PortableCache::default();
-                for app in rx {
-                    taken.lock().unwrap().remove(&app);
-                    cache.stop(&app);
-                }
-            });
-        match spawned {
-            Ok(_) => PortableStops {
-                queue: Some((tx, queued)),
-            },
-            Err(e) => {
-                // Without the worker the caller stops the sandbox itself on
-                // the receiving thread, as it did before.
-                warn!("portable cleanup: {e}");
-                PortableStops { queue: None }
-            }
-        }
-    }
-
-    fn stop(&self, app: &str) {
-        let Some((tx, queued)) = &self.queue else {
-            stop_portable(app);
-            return;
-        };
-        {
-            let mut queued = queued.lock().unwrap();
-            if !queued.insert(app.to_string()) {
-                return;
-            }
-        }
-        if tx.send(app.to_string()).is_err() {
-            queued.lock().unwrap().remove(app);
-        }
-    }
-}
-
-/// Sandbox ids resolved recently, keyed by app id. A resolution walks the
-/// desktop files and the Portable configs, so a burst of refusals for one
-/// app must not repeat it.
-#[derive(Default)]
-struct PortableCache {
-    ids: HashMap<String, (Instant, Option<String>)>,
-}
-
-impl PortableCache {
-    fn stop(&mut self, app: &str) {
-        let now = Instant::now();
-        self.ids
-            .retain(|_, (at, _)| now.saturating_duration_since(*at) < PORTABLE_LOOKUP_TTL);
-        let sandbox = match self.ids.get(app) {
-            Some((_, id)) => id.clone(),
-            None => {
-                // A renamed entry or a changed Portable config is picked up
-                // after the TTL. A stale id only means one Stop call is
-                // missed, which is the same result as a failed resolution.
-                let id = shisa_core::desktop::portable_sandbox_id(
-                    app,
-                    &shisa_core::desktop::Env::current(),
-                );
-                self.ids.insert(app.to_string(), (now, id.clone()));
-                id
-            }
-        };
-        if let Some(sandbox) = sandbox {
-            stop_portable_sandbox(&sandbox);
-        }
-    }
-}
-
-/// Stop the Portable sandbox of `app_id` on the calling thread. This is the
-/// fallback for a process that could not start the cleanup worker. See
-/// [`PortableStops`] for the normal path and why the sandbox has to go.
-fn stop_portable(app_id: &str) {
-    let Some(sandbox) =
-        shisa_core::desktop::portable_sandbox_id(app_id, &shisa_core::desktop::Env::current())
-    else {
-        return;
-    };
-    stop_portable_sandbox(&sandbox);
-}
-
-fn stop_portable_sandbox(sandbox: &str) {
-    // The timeout is set on the connection because the blocking proxy call
-    // below takes it from there. Without one, a stalled controller would hold
-    // the only worker for as long as it stays connected.
-    let Ok(conn) = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.method_timeout(PORTABLE_STOP_TIMEOUT).build())
-    else {
-        debug!("portable stop for {sandbox}: no session bus");
-        return;
-    };
-    let name = format!("top.kimiblock.portable.{sandbox}");
-    let Ok(proxy) = Proxy::new(
-        &conn,
-        name.as_str(),
-        "/top/kimiblock/portable/daemon",
-        "top.kimiblock.Portable.Controller",
-    ) else {
-        return;
-    };
-    if let Err(error) = proxy.call::<_, _, ()>("Stop", &()) {
-        debug!("portable stop for {sandbox}: {error}");
-    }
-}
-
 fn refresh(
     handle: &Handle<TrayState>,
     manager: &ManagerProxyBlocking<'_>,
@@ -1240,6 +1184,28 @@ fn refresh(
     tracker: &Arc<Mutex<window::Tracker>>,
     ticket_sync: &Mutex<()>,
     refresh_sync: &Mutex<()>,
+) {
+    refresh_with(
+        handle,
+        manager,
+        gate,
+        tracker,
+        (ticket_sync, refresh_sync),
+        |read, protected, allowed| notifications::sync(read, protected, allowed, manager),
+    );
+}
+
+/// Read the daemon and apply its state to the tray, the window layer, and the
+/// notifications. `publish` hands the window state to the notification layer.
+/// The agent passes `notifications::sync`. Tests pass a recorder so the lock
+/// and read-number ordering can run against a fake daemon.
+fn refresh_with<W: WindowLayer>(
+    tray: &impl TrayCell,
+    manager: &impl DaemonReads,
+    gate: &Mutex<Option<W>>,
+    tracker: &Mutex<window::Tracker>,
+    (ticket_sync, refresh_sync): (&Mutex<()>, &Mutex<()>),
+    publish: impl FnOnce(u64, &[String], &[String]),
 ) {
     // Two refreshes must read and publish in the same order. Serialize the
     // whole sequence, and keep ticket_sync only around the count publication
@@ -1256,7 +1222,7 @@ fn refresh(
         let Ok(apps) = manager.list_apps() else {
             return;
         };
-        let _ = handle.update(|tray| {
+        let _ = tray.update(|tray| {
             let ticketed = ticketed_counts(&apps, &tray.hidden_windows.1);
             tray.protected_count = apps.len();
             publish_ticket_state(tray, Some(ticketed));
@@ -1289,7 +1255,7 @@ fn refresh(
             // the window again shortly after the user unlocks and shows it.
             tracker.lock().unwrap().retain_allowed(&allowed);
             if let Some(gate) = gate.as_mut() {
-                let _ = gate.sync(&protected, &allowed, false);
+                gate.sync(&protected, &allowed);
             }
             (read, allowed)
         }
@@ -1303,7 +1269,7 @@ fn refresh(
     // outside the gate lock, because each write starts kwriteconfig6. The
     // read number keeps a restore that read earlier from undoing it.
     let (read, allowed) = allowed;
-    notifications::sync(read, &protected, &allowed, manager);
+    publish(read, &protected, &allowed);
 }
 
 fn action_loop(
@@ -1343,19 +1309,9 @@ fn action_loop(
             Action::RestoreIfTicketed(app) => restore_if_ticketed(&app, gate),
             Action::AppWindowClosed(app) => hide_after_window_close(&app),
             Action::HiddenWindows(version, counts) => {
-                // Hold the ticket lock across the read and the update so a
-                // concurrent refresh cannot interleave a count taken from
-                // older daemon state. The read stays outside the tray update
-                // because that closure holds the tray's state lock.
-                let _sync = ticket_sync.lock().unwrap();
-                let fresh = handle
-                    .update(|tray| version > tray.hidden_windows.0)
-                    .unwrap_or(false);
-                if !fresh {
-                    continue;
-                }
-                let ticketed = tickets.read(&counts);
-                let _ = handle.update(|tray| apply_hidden_windows(tray, version, counts, ticketed));
+                report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
+                    tickets.read(hidden)
+                });
             }
             Action::OpenSettings => open_settings(gate, false),
             Action::OpenRestore => open_settings(gate, true),
@@ -1714,25 +1670,9 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
     let confirmed = (|| -> Option<bool> {
         let conn = Connection::system().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        let (read, protected, allowed, shown) = {
-            let mut gate = gate.lock().unwrap();
-            let gate = gate.as_mut()?;
-            let protected = manager
-                .list_apps()
-                .ok()?
-                .into_iter()
-                .map(|row| row.0)
-                .collect::<Vec<_>>();
-            let allowed = manager.window_states().ok()?;
-            let read = notifications::next_read();
-            let shown =
-                allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
-            (read, protected, allowed, shown)
-        };
-        // Unhide sends no StateChanged. Apply its window state outside the
-        // gate lock with the policy read under the notification journal lock.
-        notifications::sync(read, &protected, &allowed, &manager);
-        Some(shown)
+        restore_with(app, &manager, gate, |read, protected, allowed| {
+            notifications::sync(read, protected, allowed, &manager)
+        })
     })();
     if confirmed != Some(true) {
         notify(
@@ -1745,6 +1685,41 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
             "shisa-tray-symbolic",
         );
     }
+}
+
+/// Read the protected apps and the window state under the gate lock, bring
+/// `app`'s window back, and hand both reads to `publish`. `None` means a read
+/// failed or there is no window layer.
+///
+/// The restore publishes the protected apps it read together with the
+/// allowance. A newer read number replaces an older one whole, so a refresh
+/// that found a newly protected app and lost the race to this restore cannot
+/// leave that app out (BP-46 in docs/bug-properties.md). Unhide sends no
+/// StateChanged, so no later refresh would repair it.
+fn restore_with<W: WindowLayer>(
+    app: &str,
+    manager: &impl DaemonReads,
+    gate: &Mutex<Option<W>>,
+    publish: impl FnOnce(u64, &[String], &[String]),
+) -> Option<bool> {
+    let (read, protected, allowed, shown) = {
+        let mut gate = gate.lock().unwrap();
+        let gate = gate.as_mut()?;
+        let protected = manager
+            .list_apps()
+            .ok()?
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        let allowed = manager.window_states().ok()?;
+        let read = notifications::next_read();
+        let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
+        (read, protected, allowed, shown)
+    };
+    // Publish outside the gate lock: the notification writes start
+    // kwriteconfig6. The policy is read under the notification journal lock.
+    publish(read, &protected, &allowed);
+    Some(shown)
 }
 
 /// Hide an app whose window sat unfocused longer than its configured delay.
@@ -1922,133 +1897,6 @@ mod tests {
             OsString::from_vec(vec![0xff]),
         ];
         assert!(parse_mode(args.into_iter()).is_err());
-    }
-
-    /// Only one test may change `DBUS_SESSION_BUS_ADDRESS`.
-    static PORTABLE_TEST: Mutex<()> = Mutex::new(());
-
-    struct FakePortable {
-        stopped: Arc<AtomicBool>,
-    }
-
-    #[zbus::interface(name = "top.kimiblock.Portable.Controller")]
-    impl FakePortable {
-        fn stop(&self) {
-            self.stopped.store(true, Ordering::SeqCst);
-        }
-    }
-
-    struct TestBus {
-        child: std::process::Child,
-        dir: std::path::PathBuf,
-    }
-
-    impl Drop for TestBus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    /// A private session bus, or None when `dbus-daemon` is unavailable.
-    fn test_bus(name: &str) -> Option<TestBus> {
-        let dir = std::env::temp_dir().join(format!(
-            "shisa-agent-portable-{}-{name}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).ok()?;
-        let socket = dir.join("bus.sock");
-        let config = dir.join("bus.conf");
-        let xml = format!(
-            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
- "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
-<busconfig>
-  <type>session</type>
-  <listen>unix:path={}</listen>
-  <auth>EXTERNAL</auth>
-  <policy context="default">
-    <allow user="*"/>
-    <allow send_destination="*" eavesdrop="true"/>
-    <allow eavesdrop="true"/>
-    <allow own="*"/>
-  </policy>
-</busconfig>
-"#,
-            socket.display()
-        );
-        std::fs::write(&config, xml).ok()?;
-        let child = std::process::Command::new("dbus-daemon")
-            .args(["--config-file", config.to_str()?, "--nofork"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !socket.exists() {
-            if Instant::now() >= deadline {
-                let mut child = child;
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&dir);
-                return None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Some(TestBus { child, dir })
-    }
-
-    /// Restore the session address after the test, including on panic.
-    struct SessionAddress(Option<std::ffi::OsString>);
-
-    impl SessionAddress {
-        fn set(address: &str) -> Self {
-            let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
-            unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address) };
-            Self(previous)
-        }
-    }
-
-    impl Drop for SessionAddress {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", value) },
-                None => unsafe { std::env::remove_var("DBUS_SESSION_BUS_ADDRESS") },
-            }
-        }
-    }
-
-    #[test]
-    fn a_refused_launch_stops_the_portable_controller_on_the_session_bus() {
-        let _serial = PORTABLE_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(bus) = test_bus("stop") else {
-            eprintln!("skip portable stop: no dbus-daemon");
-            return;
-        };
-        let address = format!("unix:path={}", bus.dir.join("bus.sock").display());
-        let _env = SessionAddress::set(&address);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let service = zbus::blocking::connection::Builder::address(address.as_str())
-            .unwrap()
-            .name("top.kimiblock.portable.com.example.app")
-            .unwrap()
-            .serve_at(
-                "/top/kimiblock/portable/daemon",
-                FakePortable {
-                    stopped: stopped.clone(),
-                },
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-
-        stop_portable_sandbox("com.example.app");
-        assert!(stopped.load(Ordering::SeqCst), "Stop was not called");
-
-        // A missing controller is ignored, not a panic.
-        stop_portable_sandbox("com.example.missing");
-        drop(service);
     }
 
     fn tray_action_channel() -> (ActionSender, Receiver<Action>) {

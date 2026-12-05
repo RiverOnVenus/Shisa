@@ -26,7 +26,7 @@ pub enum Language {
 impl Language {
     /// The language for a POSIX locale. Only Chinese locales select Chinese,
     /// so an unset or unknown locale still gets a readable interface.
-    pub fn from_locale(locale: Option<&str>) -> Self {
+    fn from_locale(locale: Option<&str>) -> Self {
         let Some(locale) = locale else {
             return Self::En;
         };
@@ -87,7 +87,7 @@ pub fn saved(config_home: &Path) -> Option<Language> {
 /// The saved choice when root reads it for an account. `owner` is the
 /// account's uid: the opened file must then belong to it, so a link to a
 /// root-only file is not read on the account's behalf.
-pub fn saved_as(config_home: &Path, owner: Option<u32>) -> Option<Language> {
+fn saved_as(config_home: &Path, owner: Option<u32>) -> Option<Language> {
     // A relative directory would name a file under the process's working
     // directory, which is not the account's preference.
     if !config_home.is_absolute() {
@@ -123,12 +123,16 @@ fn read_preference(path: &Path, owner: Option<u32>) -> io::Result<String> {
 }
 
 /// The language for an account: its saved choice, else its session locale.
-pub fn for_account(config_home: &Path, locale: Option<&str>) -> Language {
+fn for_account(config_home: &Path, locale: Option<&str>) -> Language {
     for_account_as(config_home, locale, None)
 }
 
 /// The language for an account when root reads the preference on its behalf.
-pub fn for_account_as(config_home: &Path, locale: Option<&str>, owner: Option<u32>) -> Language {
+pub(crate) fn for_account_as(
+    config_home: &Path,
+    locale: Option<&str>,
+    owner: Option<u32>,
+) -> Language {
     saved_as(config_home, owner).unwrap_or_else(|| Language::from_locale(locale))
 }
 
@@ -173,7 +177,7 @@ pub fn save(language: Language) -> io::Result<()> {
 }
 
 /// Save a choice in an explicit config directory. Used by `save` and tests.
-pub fn save_to(config_home: &Path, language: Language) -> io::Result<()> {
+fn save_to(config_home: &Path, language: Language) -> io::Result<()> {
     if !config_home.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
