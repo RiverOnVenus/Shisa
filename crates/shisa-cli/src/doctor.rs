@@ -6,7 +6,7 @@
 //! The password flag only says a hash is set. It does not prove that PAM
 //! accepts it, and the CLI never reads the credential files to find out.
 
-use shisa_core::dbus::{DiagRow, WINDOW_BUS_NAME, service_absent};
+use shisa_core::dbus::{DiagRow, ManagerProxyBlocking, WINDOW_BUS_NAME, service_absent};
 use shisa_core::i18n::Language;
 use std::path::Path;
 use std::time::Duration;
@@ -33,28 +33,34 @@ pub(crate) enum DaemonError {
 }
 
 pub(crate) fn run(language: Language) -> i32 {
-    let findings = Findings {
-        daemon: read_daemon(language),
-        agent: agent_running(),
-        editor: Path::new(KWRITECONFIG).is_file(),
-    };
-    let (lines, healthy) = report(&findings, env!("CARGO_PKG_VERSION"), language);
+    let (lines, healthy) = report(&collect(language), env!("CARGO_PKG_VERSION"), language);
     for line in lines {
         println!("{line}");
     }
     if healthy { 0 } else { 1 }
 }
 
+pub(crate) fn collect(language: Language) -> Findings {
+    Findings {
+        daemon: read_daemon(language),
+        agent: agent_running(),
+        editor: Path::new(KWRITECONFIG).is_file(),
+    }
+}
+
 /// How long one check may wait. A hung shisad or session bus must not hold a
 /// command that exists to say what is wrong.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub(crate) fn connect() -> zbus::Result<ManagerProxyBlocking<'static>> {
+    let conn = zbus::blocking::connection::Builder::system()?
+        .method_timeout(READ_TIMEOUT)
+        .build()?;
+    ManagerProxyBlocking::new(&conn)
+}
+
 fn read_daemon(language: Language) -> Result<DiagRow, DaemonError> {
-    let conn = zbus::blocking::connection::Builder::system()
-        .and_then(|builder| builder.method_timeout(READ_TIMEOUT).build())
-        .map_err(|e| DaemonError::Other(shown(e, language)))?;
-    let manager = shisa_core::dbus::ManagerProxyBlocking::new(&conn)
-        .map_err(|e| DaemonError::Other(shown(e, language)))?;
+    let manager = connect().map_err(|e| DaemonError::Other(shown(e, language)))?;
     manager.diagnostics().map_err(|e| {
         if service_absent(&e) {
             DaemonError::Absent
@@ -84,7 +90,13 @@ fn agent_running() -> Option<bool> {
 
 /// One check's line: a status word, what was found, and a fix when there is
 /// one. The fixes are the same commands the settings window suggests.
-fn line(lines: &mut Vec<String>, ok: bool, what: String, fix: Option<&str>, language: Language) {
+pub(crate) fn line(
+    lines: &mut Vec<String>,
+    ok: bool,
+    what: String,
+    fix: Option<&str>,
+    language: Language,
+) {
     let status = match (ok, language) {
         (true, Language::ZhCn) => "正常",
         (false, Language::ZhCn) => "问题",
