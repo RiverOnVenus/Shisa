@@ -81,6 +81,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-05 — Flatpak module split
+
+- The `flatpak run` argument parser, deployment entry lookup, and confirmation rules moved from `desktop.rs` to `desktop/flatpak.rs`. The 285-line block is unchanged apart from `pub(super)` on the four entry points and `SYSTEM_FLATPAK`. `desktop.rs` dropped from 1961 to 1675 lines.
+- `cargo test --workspace --locked --offline --no-fail-fast` passed 339 tests in 23 suites, with 1 ignored. Ten consecutive workspace runs passed after the package was rebuilt. The opt-in virtual KWin test passed in 14.80 seconds, and the KWin script passed 41 Node tests. Formatting, workspace Clippy with warnings denied, `tests/docs.sh` (117 names), and `tests/meta.sh` (83 checks, 199 links, 44 anchors) passed. The frontend passed 10 Node and 49 Vitest tests and built 137 modules, and the Tauri shell passed 9 tests.
+- The first workspace run reused an agent test binary built in a temporary worktree through a shared target directory. `a_split_ring_shows_both_groups_in_proportion` then failed because the binary's compiled-in manifest directory had been deleted. Rebuilding the package cleared it, and the property passed in ten consecutive runs.
+
 ### 2026-12-05 — Review follow-ups: race harnesses, doctor, and module splits
 
 - `races.rs` pauses a ticket poll, a hidden report, a refresh, and a restore against a fake daemon and runs the agent's own coordination functions. `a_ticket_read_from_before_a_lock_cannot_override_the_ring` checks both ticket readers, and `a_restore_that_wins_the_race_keeps_the_refresh_protected_apps` checks that the restore carries a refresh's new protected app to the window layer and the notification layer. Six hand mutations in the first pass caught five. In a second pass, removing the lock from `poll_tickets`, removing it from `report_hidden_windows`, and publishing an empty protected list from `restore_with` each failed the matching test. The surviving mutation, moving the restore's read number before the app list, is equivalent because the read number is still taken under the window-layer lock.
