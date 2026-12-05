@@ -83,13 +83,31 @@ Off by default. Each app's **Notification hiding** control has three modes: **Of
 
 The tray icon is a keyhole inside a ring, and the ring carries the state:
 
-|                                   Icon                                    | Color | Meaning                                                               |
-| :-----------------------------------------------------------------------: | ----- | --------------------------------------------------------------------- |
-|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | Green | No hidden windows and no app in its grace period                      |
-|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | Blue  | There are hidden windows and no app in its grace period               |
-| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | Amber | At least one protected app can launch or restore without the password |
-|   <img src="docs/images/tray-mixed.svg" width="24" height="24" alt="">    | Blue and amber | Both exist, and each arc's length follows its app count |
-|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | Red   | shisad is offline                                                     |
+|                                   Icon                                    | Color          | Meaning                                                               |
+| :-----------------------------------------------------------------------: | -------------- | --------------------------------------------------------------------- |
+|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | Green          | No hidden windows and no app in its grace period                      |
+|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | Blue           | There are hidden windows and no app in its grace period               |
+| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | Amber          | At least one protected app can launch or restore without the password |
+|   <img src="docs/images/tray-mixed.svg" width="24" height="24" alt="">    | Blue and amber | Both exist, and each arc's length follows its app count               |
+|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | Red            | shisad is offline                                                     |
+
+## Command-line usage
+
+Run `shisa -h` to list the commands:
+
+```text
+usage:
+  shisa status             show protected apps and authorization
+  shisa doctor             check the services, password, and config, with fixes
+  shisa lock [<app-id>]    revoke every authorization, or one app's
+  shisa unlock <app-id>    authenticate now and skip the prompt inside the grace period
+  shisa protect <app-id>   protect an app (asks for the app-lock password)
+  shisa unprotect <app-id> stop protecting an app
+  shisa resolve <app-id>   show the launch entries a desktop file resolves to
+
+app-id is the desktop file name without .desktop, for example org.kde.dolphin.
+Use shisa status or Shisa Settings to see protected apps.
+```
 
 ## Protection scope
 

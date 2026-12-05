@@ -83,13 +83,31 @@ systemctl --user enable --now shisa-agent.service
 
 托盘图标是圆环包着锁孔，圆环表示状态：
 
-|                                   图标                                    | 颜色   | 状态                                 |
-| :-----------------------------------------------------------------------: | ------ | ------------------------------------ |
-|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | 绿色   | 没有隐藏窗口，也没有免密时长内的应用 |
-|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | 蓝色   | 有隐藏窗口，且没有免密时长内的应用   |
-| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | 琥珀色 | 至少有一个受保护应用可免密启动或还原 |
+|                                   图标                                    | 颜色     | 状态                                           |
+| :-----------------------------------------------------------------------: | -------- | ---------------------------------------------- |
+|   <img src="docs/images/tray-ready.svg" width="24" height="24" alt="">    | 绿色     | 没有隐藏窗口，也没有免密时长内的应用           |
+|   <img src="docs/images/tray-locked.svg" width="24" height="24" alt="">   | 蓝色     | 有隐藏窗口，且没有免密时长内的应用             |
+| <img src="docs/images/tray-restorable.svg" width="24" height="24" alt=""> | 琥珀色   | 至少有一个受保护应用可免密启动或还原           |
 |   <img src="docs/images/tray-mixed.svg" width="24" height="24" alt="">    | 蓝加琥珀 | 两种情况同时存在，两段弧长按各自应用数的比例分 |
-|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | 红色   | shisad 离线                          |
+|  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | 红色     | shisad 离线                                    |
+
+## 命令行用法
+
+运行 `shisa -h` 查看命令列表：
+
+```text
+用法：
+  shisa status             查看受保护的应用和认证状态
+  shisa doctor             检查服务、密码和配置，并给出修复命令
+  shisa lock [<app-id>]    收回全部或一个应用的认证
+  shisa unlock <app-id>    现在认证一个应用，宽限期内启动不再询问
+  shisa protect <app-id>   保护一个应用（需要应用锁密码）
+  shisa unprotect <app-id> 取消保护
+  shisa resolve <app-id>   查看 desktop 文件解析出的启动入口
+
+app-id 是 desktop 文件名去掉 .desktop，例如 org.kde.dolphin。
+用 shisa status 或设置窗口查看受保护的应用。
+```
 
 ## 保护范围
 
