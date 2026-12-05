@@ -1,60 +1,55 @@
 #!/usr/bin/env bash
-# Every test name in the invariant catalog and the defect register must still
-# have a definition.
-#
-# Both documents map a documented rule to a table test or a generated check.
-# Those names are prose, not links, so a rename or deletion would otherwise
-# leave the document pointing at nothing. This checks symbol existence, not
-# that the test still exercises the rule.
 set -euo pipefail
 
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-root=$(dirname -- "$here")
-missing=0
-checked=0
+cd "$here/.."
 
-# Print the names in the Check column of table rows matching the pattern, then
-# verify each has a `fn` definition under the given source roots.
-check_names() {
-    local doc=$1
-    local pattern=$2
-    shift 2
-    if [ ! -f "$doc" ]; then
-        echo "${doc#"$root"/}: missing" >&2
-        return 1
-    fi
-    local -a names
-    mapfile -t names < <(
-        awk -F'|' "$pattern"'{ print $4 }' "$doc" \
-            | grep -o '`[^`]*`' \
-            | tr -d '`' \
-            | sed 's/.*:://' \
-            | grep -E '^[a-z][a-z0-9_]+$' \
-            | sort -u || true
-    )
-    if [ "${#names[@]}" -eq 0 ]; then
-        echo "${doc#"$root"/}: no check names found" >&2
-        return 1
-    fi
-    local name
-    for name in "${names[@]}"; do
-        if ! grep -rq "fn ${name}(" "$@"; then
-            echo "${doc#"$root"/}: ${name} has no fn definition" >&2
-            missing=$((missing + 1))
-        fi
-    done
-    checked=$((checked + ${#names[@]}))
-}
+python3 - <<'PY'
+import csv
+import json
+from pathlib import Path
+import re
+import subprocess
 
-# The policy catalog is checked against shisad, the crate it describes.
-check_names "$root/docs/invariants.md" '/^\| [A-Z]+-[0-9]+ /' \
-    "$root/crates/shisad/src" "$root/crates/shisad/tests"
+listing = subprocess.check_output(
+    ["cargo", "test", "--workspace", "--tests", "--locked", "--", "--list"], text=True
+)
+registered = set(re.findall(r"^(?:\w+::)*(\w+): test$", listing, re.MULTILINE))
+seen = set()
 
-# The defect register spans the whole workspace.
-check_names "$root/docs/bug-properties.md" '/^\| BP-[0-9]+ /' "$root/crates"
+with Path("tests/coverage.tsv").open(encoding="utf-8") as catalog:
+    rows = csv.reader(catalog, delimiter="\t")
+    if next(rows, None) != ["id", "kind", "target"]:
+        raise SystemExit("coverage: expected id, kind and target columns")
+    for identifier, kind, target in rows:
+        if not re.fullmatch(r"(?:LG|TK|IN|AS|LK|WA|PL|BP)-\d+", identifier):
+            raise SystemExit(f"coverage: invalid ID {identifier!r}")
+        if identifier in seen:
+            raise SystemExit(f"coverage: duplicate ID {identifier}")
+        seen.add(identifier)
 
-if [ "$missing" -ne 0 ]; then
-    exit 1
-fi
+        if kind == "rust":
+            names = set(target.split())
+            missing = names - registered
+            if not names or missing:
+                raise SystemExit(f"coverage: {identifier}: unregistered Rust tests {sorted(missing)}")
+        elif kind in {"js", "source", "manual", "retired"}:
+            file, separator, detail = target.partition(":")
+            if kind in {"manual", "retired"}:
+                marker = identifier
+            elif not separator or not detail:
+                raise SystemExit(f"coverage: {identifier}: missing source marker")
+            elif kind == "js":
+                marker = f"test({json.dumps(detail, ensure_ascii=False)}"
+            else:
+                marker = detail
+            path = Path(file)
+            if not path.is_file() or marker not in path.read_text(encoding="utf-8"):
+                raise SystemExit(f"coverage: {identifier}: {marker!r} missing from {file!r}")
+        else:
+            raise SystemExit(f"coverage: {identifier}: unknown kind {kind!r}")
 
-echo "docs: ${checked} check names resolve"
+if not seen:
+    raise SystemExit("coverage: no check rows found")
+print(f"coverage: {len(seen)} rows resolve")
+PY

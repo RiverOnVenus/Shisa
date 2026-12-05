@@ -38,8 +38,8 @@ Close with a short reason a change that:
 - Follow the whole path from the entry point to the state and side effects it
   changes. Check the other callers of a changed operation.
 - Check that a new test fails on the old behavior and passes with the change.
-- Run the checks in the [quality plan](quality-plan.md) for the affected
-  subsystem. Record what was run and what was not.
+- Run the [manual checks](quality-plan.md) for the affected subsystem.
+  Record what was run and what was not.
 - Check that the affected [subsystem reference](subsystems/README.md) is
   updated when a contract changes.
 

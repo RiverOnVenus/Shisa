@@ -131,8 +131,10 @@ import sys
 
 root = sys.argv[1]
 files = subprocess.check_output(
-    ["git", "-C", root, "ls-files", "*.md"], text=True
-).splitlines()
+    ["git", "-C", root, "ls-files", "-z", "--cached", "--others",
+     "--exclude-standard", "*.md"], text=True
+).split("\0")
+files = sorted({file for file in files if os.path.isfile(os.path.join(root, file))})
 inline = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 html_href = re.compile(r'href="([^"]+)"')
 html_src = re.compile(r'src="([^"]+)"')

@@ -184,6 +184,98 @@ test("restoring the last window confirms before the panel closes", async () => {
   await vi.waitFor(() => expect(close).toHaveBeenCalled(), { timeout: 2000 });
 });
 
+test.each([
+  { failedReads: 1, keepsOtherApp: false },
+  { failedReads: 1, keepsOtherApp: true },
+  { failedReads: 20, keepsOtherApp: false },
+])("restore waits for inventory confirmation after $failedReads failed reads (other app: $keepsOtherApp)",
+  async ({ failedReads, keepsOtherApp }) => {
+    const editor = "org.example.editor";
+    const notes = "org.example.notes";
+    state.installed = [[editor, "Editor", ""], [notes, "Notes", ""]];
+    state.hidden = keepsOtherApp ? { [editor]: 1, [notes]: 1 } : { [editor]: 1 };
+    await render();
+
+    vi.useFakeTimers();
+    const original = invoke.getMockImplementation();
+    let reads = 0;
+    invoke.mockImplementation(async (command, args) => {
+      if (command === "hidden_apps" && ++reads <= failedReads) {
+        throw new Error("Inventory unavailable");
+      }
+      return original(command, args);
+    });
+    try {
+      document.querySelector(".row").click();
+      await vi.advanceTimersByTimeAsync(149);
+      expect(reads).toBe(1);
+      expect(document.body.textContent).toContain("Restoring…");
+      expect(close).not.toHaveBeenCalled();
+
+      if (failedReads === 20) {
+        await vi.advanceTimersByTimeAsync(3_000 - 149);
+        expect(reads).toBe(21);
+        expect(document.body.textContent).toContain("Could not restore");
+        await vi.advanceTimersByTimeAsync(560);
+        expect(close).not.toHaveBeenCalled();
+      } else {
+        await vi.advanceTimersByTimeAsync(1);
+        expect(reads).toBe(3);
+        expect(document.body.textContent).not.toContain("Could not restore");
+        if (keepsOtherApp) {
+          expect(rows().map(({ name }) => name)).toEqual(["Notes"]);
+          await vi.advanceTimersByTimeAsync(560);
+          expect(close).not.toHaveBeenCalled();
+        } else {
+          expect(document.body.textContent).toContain("Restored.");
+          await vi.advanceTimersByTimeAsync(560);
+          expect(close).toHaveBeenCalledTimes(1);
+        }
+      }
+    } finally {
+      invoke.mockImplementation(original);
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("a settings error during the restore refresh stays visible", async () => {
+  state.installed = [["org.example.editor", "Editor", ""]];
+  state.hidden = { "org.example.editor": 1 };
+  await render();
+
+  vi.useFakeTimers();
+  const original = invoke.getMockImplementation();
+  const refresh = Promise.withResolvers();
+  let reads = 0;
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "hidden_apps" && ++reads === 2) {
+      return refresh.promise;
+    }
+    if (command === "open_settings") throw "Settings unavailable";
+    return original(command, args);
+  });
+  try {
+    document.querySelector(".row").click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(2);
+
+    document.querySelector('button[aria-label="Settings"]').click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.body.textContent).toContain("Settings unavailable");
+
+    refresh.resolve({});
+    await vi.advanceTimersByTimeAsync(560);
+    expect(document.body.textContent).toContain("Settings unavailable");
+    expect(document.body.textContent).not.toContain("Restored.");
+    expect(close).not.toHaveBeenCalled();
+  } finally {
+    refresh.resolve({});
+    invoke.mockImplementation(original);
+    vi.useRealTimers();
+  }
+});
+
 test("locking during the last restore confirmation keeps the lock result visible", async () => {
   state.installed = [["org.example.editor", "Text Editor", ""]];
   state.hidden = { "org.example.editor": 1 };

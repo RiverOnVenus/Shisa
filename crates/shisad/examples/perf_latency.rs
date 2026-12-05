@@ -11,25 +11,36 @@ use fixture::*;
 use shisa_core::config::UserConfig;
 use shisad::procfs::FileId;
 use std::hint::black_box;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const ITERATIONS: usize = 10_000;
 const CONFIG_ITERATIONS: usize = 1_000;
 const WARMUP: usize = 100;
 
-fn report(name: &str, mut samples: Vec<Duration>) {
+const DECIDE_BUDGET_US: (f64, f64) = (8.0, 15.0);
+const PRUNE_BUDGET_US: (f64, f64) = (10.0, 20.0);
+const LIST_BUDGET_US: (f64, f64) = (600.0, 1500.0);
+const PARSE_BUDGET_US: (f64, f64) = (1000.0, 2000.0);
+const WRITE_BUDGET_US: (f64, f64) = (600.0, 1500.0);
+
+fn report(name: &str, mut samples: Vec<Duration>, budget_us: (f64, f64)) -> bool {
     samples.sort_unstable();
     let n = samples.len();
     let at = |percent: usize| {
         let index = (n * percent / 100).min(n - 1);
         samples[index].as_secs_f64() * 1e6
     };
-    println!(
-        "{name:<40} {n:>7} {:>10.3} {:>10.3} {:>10.3}",
-        at(50),
-        at(99),
-        samples[n - 1].as_secs_f64() * 1e6
-    );
+    let p50 = at(50);
+    let p99 = at(99);
+    let max = samples[n - 1].as_secs_f64() * 1e6;
+    let (p50_limit, p99_limit) = budget_us;
+    println!("{name:<40} {n:>7} {p50:>10.3} {p99:>10.3} {max:>10.3}");
+    let within_budget = p50 <= p50_limit && p99 <= p99_limit;
+    if !within_budget {
+        eprintln!("{name}: exceeds latency budget (p50 <= {p50_limit} µs, p99 <= {p99_limit} µs)");
+    }
+    within_budget
 }
 
 fn config_text() -> String {
@@ -47,7 +58,7 @@ fn config_text() -> String {
     text
 }
 
-fn main() {
+fn main() -> ExitCode {
     println!(
         "{:<40} {:>7} {:>10} {:>10} {:>10}",
         "benchmark", "calls", "p50_us", "p99_us", "max_us"
@@ -72,7 +83,7 @@ fn main() {
         black_box(state.decide(&procs, unprotected, 100, now).why);
         samples.push(start.elapsed());
     }
-    report("decide_unprotected_4096_files", samples);
+    let mut passed = report("decide_unprotected_4096_files", samples, DECIDE_BUDGET_US);
 
     let mut samples = Vec::with_capacity(ITERATIONS);
     for _ in 0..ITERATIONS {
@@ -82,7 +93,11 @@ fn main() {
         samples.push(start.elapsed());
         drop(state);
     }
-    report("decide_ticket_last_of_4096_files", samples);
+    passed &= report(
+        "decide_ticket_last_of_4096_files",
+        samples,
+        DECIDE_BUDGET_US,
+    );
 
     let mut samples = Vec::with_capacity(ITERATIONS);
     for _ in 0..ITERATIONS {
@@ -92,7 +107,7 @@ fn main() {
         samples.push(start.elapsed());
         drop(state);
     }
-    report("decide_instance_descendant", samples);
+    passed &= report("decide_instance_descendant", samples, DECIDE_BUDGET_US);
 
     let (live, expired) = prune_states(&base, now);
     let later = now + Duration::from_secs(3600);
@@ -106,7 +121,7 @@ fn main() {
         samples.push(start.elapsed());
         drop(state);
     }
-    report("prune_live_tickets_and_instances", samples);
+    passed &= report("prune_live_tickets_and_instances", samples, PRUNE_BUDGET_US);
 
     let mut samples = Vec::with_capacity(ITERATIONS);
     for _ in 0..ITERATIONS {
@@ -116,7 +131,11 @@ fn main() {
         samples.push(start.elapsed());
         drop(state);
     }
-    report("prune_expired_tickets_and_instances", samples);
+    passed &= report(
+        "prune_expired_tickets_and_instances",
+        samples,
+        PRUNE_BUDGET_US,
+    );
 
     let policy = list_apps_policy();
     let state = base_state(&policy);
@@ -132,7 +151,7 @@ fn main() {
         drop(rows);
         samples.push(elapsed);
     }
-    report("list_apps_64_apps_4096_paths", samples);
+    passed &= report("list_apps_64_apps_4096_paths", samples, LIST_BUDGET_US);
 
     let text = config_text();
     for _ in 0..10 {
@@ -147,7 +166,7 @@ fn main() {
         drop(parsed);
         samples.push(elapsed);
     }
-    report("parse_64_apps_4096_paths", samples);
+    passed &= report("parse_64_apps_4096_paths", samples, PARSE_BUDGET_US);
 
     let parsed = UserConfig::parse(&text).unwrap();
     let mut samples = Vec::with_capacity(CONFIG_ITERATIONS);
@@ -159,5 +178,11 @@ fn main() {
         drop(written);
         samples.push(elapsed);
     }
-    report("to_toml_64_apps_4096_paths", samples);
+    passed &= report("to_toml_64_apps_4096_paths", samples, WRITE_BUDGET_US);
+
+    if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

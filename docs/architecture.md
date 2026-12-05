@@ -20,19 +20,6 @@ Launch gating checks execution of protected inodes through menus, terminals, fil
 The rules these principles require from the policy core are named in
 [Policy invariants](invariants.md).
 
-## Terminology
-
-| Term                 | Meaning                                                                                   |
-| -------------------- | ----------------------------------------------------------------------------------------- |
-| App ID               | Desktop file ID without the `.desktop` suffix, such as `org.kde.dolphin`.                 |
-| Protected app        | App selected in settings and identified by its app ID.                                    |
-| Protected path       | Executable covered by an inode mark. An app can have several.                             |
-| Launch ticket        | A time-limited authorization for one user and app, called `Ticket` in the code.           |
-| Grace period         | A ticket's lifetime. Launches within it can reuse authorization.                          |
-| Instance             | A running app admitted by the launch gate. The record lasts until its root process exits. |
-| Authentication agent | The desktop polkit agent that displays the prompt and collects the password.              |
-| Session agent        | `shisa-agent`, which runs in the graphical session and handles the tray and KWin.         |
-
 ## Architecture
 
 ```mermaid
@@ -52,14 +39,6 @@ flowchart TB
   kwin -->|hide or restore| windows["Protected app windows"]
   kwin -->|focus and window reports| tray
 ```
-
-| Component        | Runtime identity | Responsibility                                                              |
-| ---------------- | ---------------- | --------------------------------------------------------------------------- |
-| `shisad`         | Root             | fanotify decisions, policy, tickets, instances, polkit, and system-bus API. |
-| `shisa-agent`    | User             | Tray, session state, and KWin script lifecycle.                             |
-| `shisa-settings` | User             | Tauri and Svelte UI for app coverage and configuration.                     |
-| `shisa`          | User             | CLI for status, locking, configuration, and terminal authentication.        |
-| `shisa-core`     | Library          | Configuration, desktop entry and path resolution, shared D-Bus types.       |
 
 ## Threat model
 

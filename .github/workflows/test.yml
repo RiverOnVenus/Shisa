@@ -37,15 +37,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
         run: cargo test --workspace --locked
-
-  docs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Documentation checks
+      - name: Coverage references
         run: tests/docs.sh
 
   meta:

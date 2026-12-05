@@ -50,23 +50,13 @@ p99, not at it.
 
 ## Budgets
 
-| Path                | p50    | p99    |
-| ------------------- | ------ | ------ |
-| `decide`, all cases | 8 µs   | 15 µs  |
-| `prune`, both cases | 10 µs  | 20 µs  |
-| `list_apps`         | 0.6 ms | 1.5 ms |
-| config parse        | 1 ms   | 2 ms   |
-| config write        | 0.6 ms | 1.5 ms |
+The [latency example](../crates/shisad/examples/perf_latency.rs) defines the
+limits and exits with status 1 if a measured p50 or p99 exceeds its limit.
 
 The budgets leave 2.5 to 5.0 times the baseline at p50 and 3.4 to 6.3 times at
 p99. They catch an order-of-magnitude regression without failing on a busy
 machine. A p50 that moves by more than a factor of two is worth investigating
 even while it stays under the budget.
-
-No path needed an optimization. The worst pure-policy p99 is 4.4 µs for the
-ticket decision, and config parsing is the slowest measured path at 0.38 ms.
-The launch decision scans 4096 files in under 4.4 µs, so the linear policy
-scan is not a measured bottleneck at the documented limits.
 
 ## What is not covered
 
