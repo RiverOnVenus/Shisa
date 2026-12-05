@@ -8,9 +8,11 @@
 //! (docs/subsystems/configuration.md).
 
 mod doctor;
+mod report;
 
 use shisa_core::dbus::{AppRow, LockReport, ManagerProxyBlocking, service_absent};
 use shisa_core::i18n::{self, Language, lock_report_text};
+use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, process};
 
@@ -23,6 +25,7 @@ fn help_lines(language: Language) -> Vec<String> {
             "用法：".into(),
             "  shisa status             查看受保护的应用和认证状态".into(),
             "  shisa doctor             检查服务、密码和配置，并给出修复命令".into(),
+            "  shisa report [-o <path>]  收集脱敏后的诊断信息、日志和最近启动记录".into(),
             "  shisa lock [<app-id>]    收回全部或一个应用的认证".into(),
             "  shisa unlock <app-id>    现在认证一个应用，宽限期内启动不再询问".into(),
             "  shisa protect <app-id>   保护一个应用（需要应用锁密码）".into(),
@@ -36,6 +39,7 @@ fn help_lines(language: Language) -> Vec<String> {
             "usage:".into(),
             "  shisa status             show protected apps and authorization".into(),
             "  shisa doctor             check the services, password, and config, with fixes".into(),
+            "  shisa report [-o <path>]  collect redacted diagnostics, logs, and recent launch decisions".into(),
             "  shisa lock [<app-id>]    revoke every authorization, or one app's".into(),
             "  shisa unlock <app-id>    authenticate now and skip the prompt inside the grace period".into(),
             "  shisa protect <app-id>   protect an app (asks for the app-lock password)".into(),
@@ -64,6 +68,7 @@ enum Command {
     Unlock(String),
     Status,
     Doctor,
+    Report(Option<PathBuf>),
     /// An empty app id locks every app of the caller.
     Lock(String),
     Resolve(String),
@@ -90,6 +95,13 @@ fn parse_command(args: &[std::ffi::OsString]) -> Option<Command> {
         "unlock" => Command::Unlock(one_arg(rest)?),
         "status" if rest.is_empty() => Command::Status,
         "doctor" if rest.is_empty() => Command::Doctor,
+        "report" => match rest {
+            [] => Command::Report(None),
+            [flag, path] if flag == "-o" && !path.is_empty() => {
+                Command::Report(Some(PathBuf::from(path)))
+            }
+            _ => return None,
+        },
         "lock" => match rest {
             [] => Command::Lock(String::new()),
             [_] => Command::Lock(one_arg(rest)?),
@@ -119,6 +131,7 @@ fn main() {
         Some(Command::Unlock(app)) => unlock_command(app, language),
         Some(Command::Status) => status(language),
         Some(Command::Doctor) => doctor::run(language),
+        Some(Command::Report(path)) => report::run(path, language),
         Some(Command::Lock(app)) => lock(app, language),
         Some(Command::Resolve(app)) => resolve(app, language),
         Some(Command::Protect { app, on }) => protect(app, on, language),
@@ -671,7 +684,7 @@ mod tests {
                     | Command::Protect { app, .. } => {
                         prop_assert!(!app.is_empty());
                     }
-                    Command::Help | Command::Status | Command::Doctor => {}
+                    Command::Help | Command::Status | Command::Doctor | Command::Report(_) => {}
                 }
             }
         }
@@ -729,6 +742,30 @@ mod tests {
 
         assert_eq!(parse_command(&args(&[])), None);
         assert_eq!(parse_command(&args(&["nonsense"])), None);
+    }
+
+    #[test]
+    fn report_accepts_only_an_optional_output_path() {
+        assert_eq!(
+            parse_command(&args(&["report"])),
+            Some(Command::Report(None))
+        );
+        assert_eq!(
+            parse_command(&args(&["report", "-o", "my report.txt"])),
+            Some(Command::Report(Some("my report.txt".into())))
+        );
+        let path = OsString::from_vec(vec![0xff]);
+        assert_eq!(
+            parse_command(&["report".into(), "-o".into(), path.clone()]),
+            Some(Command::Report(Some(path.into())))
+        );
+        assert_eq!(parse_command(&args(&["report", "-o"])), None);
+        assert_eq!(parse_command(&args(&["report", "-o", ""])), None);
+        assert_eq!(parse_command(&args(&["report", "report.txt"])), None);
+        assert_eq!(
+            parse_command(&args(&["report", "-o", "report.txt", "extra"])),
+            None
+        );
     }
 
     #[test]

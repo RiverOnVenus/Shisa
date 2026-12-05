@@ -99,6 +99,7 @@ Run `shisa -h` to list the commands:
 usage:
   shisa status             show protected apps and authorization
   shisa doctor             check the services, password, and config, with fixes
+  shisa report [-o <path>]  collect redacted diagnostics, logs, and recent launch decisions
   shisa lock [<app-id>]    revoke every authorization, or one app's
   shisa unlock <app-id>    authenticate now and skip the prompt inside the grace period
   shisa protect <app-id>   protect an app (asks for the app-lock password)

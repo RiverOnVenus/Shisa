@@ -99,6 +99,7 @@ systemctl --user enable --now shisa-agent.service
 用法：
   shisa status             查看受保护的应用和认证状态
   shisa doctor             检查服务、密码和配置，并给出修复命令
+  shisa report [-o <path>]  收集脱敏后的诊断信息、日志和最近启动记录
   shisa lock [<app-id>]    收回全部或一个应用的认证
   shisa unlock <app-id>    现在认证一个应用，宽限期内启动不再询问
   shisa protect <app-id>   保护一个应用（需要应用锁密码）
