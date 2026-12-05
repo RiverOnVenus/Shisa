@@ -3,7 +3,7 @@
 # shellcheck disable=SC2034
 # Maintainer: RiverOnVenus <aur@zhui.dev>
 pkgname=shisa
-pkgver=0.1.13
+pkgver=0.1.14
 pkgrel=1
 pkgdesc="App lock for KDE Plasma 6 on Wayland: hides private windows and gates launches via fanotify."
 arch=('x86_64')
