@@ -86,6 +86,11 @@ Left-clicking the tray opens the restore panel. Right-clicking offers Restore wi
 
 The restore panel reads `HiddenApps` and the daemon's ticket state, so each row says whether a click restores without a prompt or asks for the app-lock password. It reloads on focus and every two seconds while visible, because a focus-loss hide can fire just after the panel takes focus and the tray or the CLI can change the hidden set while it stays open. Overlapping panel reads share one outstanding installed-app scan. A quiet reload clears a read error once a read succeeds and keeps the last rows, names and ticket hints when a daemon read fails but the agent still answers. When two rows share a display name, each row also shows its app id. The panel stays open after a restore and closes when nothing remains hidden. Starting a lock during the last restore confirmation keeps the panel open to show the lock result. An empty panel offers Open settings and, when an app is protected, a Lock now action that hides every protected app's windows. A missing session agent is reported with the command that starts it instead of a generic read error.
 
+The panel treats a rejected inventory read during a restore as unknown and
+keeps polling within its normal confirmation limit. It closes only after
+confirming the selected app, refreshing the inventory, and finding no
+remaining windows or errors.
+
 ## Implementation and verification
 
 | Step                                    | Source and symbols                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |

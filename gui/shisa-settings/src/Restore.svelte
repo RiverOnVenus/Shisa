@@ -245,14 +245,15 @@
   }
 
   /// The agent answers RestoreWindow before KWin has applied it. Poll the
-  /// inventory so the panel reloads after the window is gone instead of
-  /// leaving a stale row that still looks hidden.
+  /// inventory until it reports that the window is gone. A failed read
+  /// leaves the outcome unknown.
   async function waitRestored(id) {
     for (let attempt = 0; attempt < 20; attempt++) {
       const counts = await invoke("hidden_apps").catch(() => null);
-      if (!counts || !(counts[id] > 0)) return;
+      if (counts && !(counts[id] > 0)) return true;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
+    return false;
   }
 
   async function restore(id) {
@@ -262,12 +263,12 @@
     error = "";
     try {
       await invoke("restore_hidden", { appId: id });
-      await waitRestored(id);
+      const confirmed = await waitRestored(id);
       // Keep the row disabled until the refreshed list is painted, so a
       // second click cannot race the first restore.
       await load(false);
       opening = "";
-      if (!agentMissing && !error && rows.some((row) => row.id === id)) {
+      if (!agentMissing && !error && (!confirmed || rows.some((row) => row.id === id))) {
         error = t("restore.error.restore");
       }
       // Keep the panel open for the remaining apps. When the last window is
