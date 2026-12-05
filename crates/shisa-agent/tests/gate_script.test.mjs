@@ -400,7 +400,7 @@ test("focus loss and gain are reported for protected apps", () => {
   assert.deepEqual(unfocused[0].slice(4, 7), ["org.kde.kate", "100", "unfocused"]);
 });
 
-test("activating a locked window hides it instead of reporting focus", () => {
+test("activating a locked window requests a restore after concealing it", () => {
   const kate = makeWindow("org.kde.kate", "kate");
   const env = boot({ locked: ["org.kde.kate"], windows: [kate] });
   const before = methodCalls(env, "WindowEvent").length;
@@ -409,12 +409,46 @@ test("activating a locked window hides it instead of reporting focus", () => {
   assert.equal(kate.opacity, 0);
   assert.equal(kate.minimized, true);
   assert.equal(methodCalls(env, "WindowEvent").length, before);
-  // An app's own tray icon activates its hidden window. The script keeps it
-  // hidden and leaves the ticket check to the agent, so the window cannot
-  // appear before that check.
-  const restore = methodCalls(env, "RestoreIfTicketed");
+  const restore = methodCalls(env, "RestoreActivatedWindow");
   assert.equal(restore.length, 1);
   assert.equal(restore[0][4], "org.kde.kate");
+});
+
+test("a focus change caused by concealing a window does not request a restore", () => {
+  const kate = makeWindow("org.kde.kate", "kate");
+  const terminal = makeWindow("org.kde.konsole", "konsole");
+  const env = boot({
+    windows: [kate, terminal],
+    active: kate,
+    state: [1, 2, ["org.kde.kate", "org.kde.konsole"], [], [], ""],
+  });
+  let minimized = false;
+  Object.defineProperty(kate, "minimized", {
+    get: () => minimized,
+    set: (value) => {
+      minimized = value;
+      env.workspace.activeWindow = terminal;
+      env.handlers.activated[0](terminal);
+    },
+  });
+  env.timers[0].onTimeout();
+  assert.equal(kate.minimized, true);
+  assert.equal(terminal.minimized, true);
+  assert.equal(methodCalls(env, "RestoreActivatedWindow").length, 0);
+});
+
+test("a reopened locked window waits for concealment before requesting a restore", () => {
+  const kate = makeWindow("org.kde.kate", "kate");
+  const defer = [];
+  const env = boot({ locked: ["org.kde.kate"], defer });
+  env.windows.push(kate);
+  env.handlers.added[0](kate);
+  env.handlers.activated[0](kate);
+  assert.equal(methodCalls(env, "RestoreActivatedWindow").length, 0);
+  defer.shift()();
+  assert.equal(kate.opacity, 0);
+  assert.equal(kate.minimized, true);
+  assert.equal(methodCalls(env, "RestoreActivatedWindow")[0][4], "org.kde.kate");
 });
 
 test("activating an allowed window asks for no restore", () => {
@@ -428,7 +462,7 @@ test("activating an allowed window asks for no restore", () => {
   env.handlers.activated[0](kate);
   assert.equal(kate.opacity, 1);
   assert.equal(kate.minimized, false);
-  assert.equal(methodCalls(env, "RestoreIfTicketed").length, 0);
+  assert.equal(methodCalls(env, "RestoreActivatedWindow").length, 0);
 });
 
 test("a state revision applies a new protection list", () => {
@@ -471,7 +505,7 @@ test("a transient follows its protected ancestor for concealment and inventory",
   assert.deepEqual(methodCalls(env, "WindowsChecked")[0].slice(5, 7), ["3", "3"]);
   assert.equal(methodCalls(env, "HiddenWindows")[0][6], "3\tapp");
   env.handlers.activated[0](dialog);
-  assert.equal(methodCalls(env, "RestoreIfTicketed").at(-1)[4], "app");
+  assert.equal(methodCalls(env, "RestoreActivatedWindow").at(-1)[4], "app");
 });
 
 test("a separately identified application keeps its own window policy", () => {

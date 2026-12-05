@@ -13,7 +13,7 @@ use futures_channel::oneshot;
 use shisa_core::dbus::{LockReport, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH};
 use shisa_core::desktop::{self, Env};
 use shisa_core::files::{WriteDurability, write_atomic};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -233,7 +233,7 @@ impl Ready {
 }
 
 /// The KWin script is the only sender allowed to report window state, focus,
-/// or a ticket-gated restore. The session bus is shared by every process of
+/// or a window activation. The session bus is shared by every process of
 /// the user, so compare the sender with the current owner of KWin's name. A
 /// live probe showed the script's calls arriving from that same unique name.
 async fn from_kwin(conn: &AsyncConnection, hdr: &Header<'_>) -> bool {
@@ -270,14 +270,25 @@ fn parse_counts(text: &str) -> HashMap<String, u32> {
         .collect()
 }
 
+pub(super) struct RestoreRequest {
+    pub(super) app: String,
+    pending: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for RestoreRequest {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.app);
+    }
+}
+
 /// The script reports focus changes and its own generation once it has
-/// started. The agent accepts those reports only from KWin. Restoration still
-/// goes through the daemon's ticket check, and the window layer never
-/// authenticates on its own.
+/// started. The agent accepts those reports only from KWin. The daemon
+/// authorizes each restore through a ticket or polkit.
 #[derive(Clone)]
 pub struct WindowService {
     actions: super::ActionSender,
     trusted_actions: super::ActionSender,
+    pending_restores: Arc<Mutex<HashSet<String>>>,
     tracker: Arc<Mutex<Tracker>>,
     ready: Arc<Ready>,
 }
@@ -294,7 +305,20 @@ impl WindowService {
             ready,
             actions,
             trusted_actions,
+            pending_restores: Arc::default(),
         }
+    }
+
+    fn queue_restore(&self, app: String, actions: &super::ActionSender) -> zbus::fdo::Result<()> {
+        if !self.pending_restores.lock().unwrap().insert(app.clone()) {
+            return Ok(());
+        }
+        actions
+            .send(super::Action::Unlock(RestoreRequest {
+                app,
+                pending: self.pending_restores.clone(),
+            }))
+            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
     }
 
     /// The bookkeeping behind `WindowEvent`, kept synchronous so the unit
@@ -326,9 +350,8 @@ impl WindowService {
             }
             // The app's last window closed. The script reports every
             // protected app's close because its cached window state can lag a
-            // grant. Dropping the permission keeps the ticket, so the next
-            // reopen follows the grace period and then the restore panel.
-            // `Hide` is a no-op when the app has no permission.
+            // grant. Dropping the permission keeps the ticket for the next
+            // reopen. `Hide` is a no-op when the app has no permission.
             "closed" => {
                 return self
                     .trusted_actions
@@ -352,16 +375,12 @@ impl WindowService {
     }
 
     fn restore_window(&self, app: String) -> zbus::fdo::Result<()> {
-        self.actions
-            .send(super::Action::Unlock(app))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+        self.queue_restore(app, &self.actions)
     }
 
-    /// The app's own tray icon activated a hidden window. The script has
-    /// already concealed it again, so this only brings it back when the app
-    /// still holds a ticket, and never starts polkit
-    /// (docs/subsystems/window-management.md).
-    async fn restore_if_ticketed(
+    /// KWin activated a locked window, for example from its app's tray icon.
+    /// The restore checks the ticket and asks polkit if one is needed.
+    async fn restore_activated_window(
         &self,
         app: String,
         #[zbus(header)] hdr: Header<'_>,
@@ -372,9 +391,7 @@ impl WindowService {
                 "only KWin may restore a hidden window".into(),
             ));
         }
-        self.trusted_actions
-            .send(super::Action::RestoreIfTicketed(app))
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+        self.queue_restore(app, &self.trusted_actions)
     }
 
     /// The script waits for this write before changing a newly concealed window.
@@ -1157,6 +1174,34 @@ mod tests {
             WindowService::new(tracker, Arc::new(Ready::new()), bus, trusted),
             requests,
         )
+    }
+
+    #[test]
+    fn restores_for_one_app_coalesce_until_the_worker_finishes() {
+        let (service, requests) = service_with_actions(Arc::default());
+        service
+            .queue_restore("app".into(), &service.trusted_actions)
+            .unwrap();
+        service.restore_window("app".into()).unwrap();
+
+        let crate::Action::Unlock(active) = requests.try_recv().unwrap() else {
+            panic!("expected an unlock request");
+        };
+        assert_eq!(active.app, "app");
+        service
+            .queue_restore("app".into(), &service.trusted_actions)
+            .unwrap();
+        assert!(requests.try_recv().is_err());
+
+        service.restore_window("other.app".into()).unwrap();
+        assert!(
+            matches!(requests.try_recv(), Ok(crate::Action::Unlock(other)) if other.app == "other.app")
+        );
+        drop(active);
+        service.restore_window("app".into()).unwrap();
+        assert!(
+            matches!(requests.try_recv(), Ok(crate::Action::Unlock(retry)) if retry.app == "app")
+        );
     }
 
     // These two compare the generated script's text. They catch a list or an

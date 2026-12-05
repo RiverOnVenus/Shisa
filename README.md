@@ -57,7 +57,7 @@ systemctl --user enable --now shisa-agent.service
 
 **Before lending the desktop**, right-click the tray icon and choose **Lock protected apps**. Protected windows are hidden and their launch tickets are revoked. If no protected app has notification hiding enabled, the confirmation can suggest Do Not Disturb to silence popups. With mixed settings, it warns that notifications arriving during Do Not Disturb remain visible in history.
 
-**When you get the desktop back**, left-click the tray icon, or choose **Restore windows** from its right-click menu, then pick an app and authenticate. Windows return with their state and unsaved content.
+**When you get the desktop back**, click a protected app's own tray icon if it opens the app's window. Enter the app-lock password when prompted and the window comes to the front. You can also open **Restore windows** from the Shisa tray icon and pick an app. Windows return with their state and unsaved content.
 
 ## What it does
 
@@ -69,7 +69,7 @@ Starting a protected app from the menu, a terminal, a file association, or D-Bus
 
 **Lock protected apps** hides every protected window, keeps the processes running, and revokes their launch tickets. Run `shisa lock` for the same lock from a terminal, or bind it to a KDE shortcut. Restoration keeps unsaved content. The restore panel brings a window to the front, opening one minimized main window if needed.
 
-Closing a protected app's last window drops its window permission. A reopen within the grace period asks no password, and a later one goes through the restore panel.
+Closing a protected app's last window drops its window permission. Reopening it within the grace period uses the existing ticket. After the grace period or a manual lock, opening it from the app's own tray icon or the restore panel asks for the app-lock password.
 
 ### Focus-loss hiding
 
