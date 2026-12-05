@@ -1,6 +1,20 @@
 name: Quality
 
 on:
+  push:
+    paths:
+      - '.github/workflows/quality.yml'
+      - 'Cargo.*'
+      - 'model/**'
+      - 'crates/shisad/**'
+      - 'crates/shisa-core/**'
+  pull_request:
+    paths:
+      - '.github/workflows/quality.yml'
+      - 'Cargo.*'
+      - 'model/**'
+      - 'crates/shisad/**'
+      - 'crates/shisa-core/**'
   workflow_dispatch:
   schedule:
     # Monday 04:00 UTC. The fuzz workflow runs an hour earlier.

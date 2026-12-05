@@ -26,7 +26,10 @@ sequenceDiagram
 
 shisad calls `CheckAuthorization` as root. The desktop agent prompts for the password, and polkit's helper hands it to PAM. Shisa has no password store or authentication UI.
 
-Action `io.github.RiverOnVenus.Shisa.launch` uses `allow_active=auth_admin`, `allow_inactive=auth_admin`, and `allow_any=no`, so each launch authorization and each `Unlock` asks again. Action `io.github.RiverOnVenus.Shisa.change` uses `auth_admin_keep` for both. A successful change authorization is kept for the subject and action for `ExpirationSeconds` (300 seconds by default in `polkitd.conf`), so consecutive settings changes do not ask for the password again.
+The [polkit action file](../../data/io.github.RiverOnVenus.Shisa.policy)
+sets the prompt cadence. Launch and `Unlock` ask each time they need a
+polkit decision. A settings authorization can be retained for the same
+process until polkit's `ExpirationSeconds` elapses.
 
 polkit converts the `system-bus-name` subject to the caller's `unix-process` (PID and start time) before it stores or looks up a retained change authorization. The decision therefore belongs to the settings process, not to one connection, and it is not tied to the request details, so it also covers a change to another app from the same window. polkit removes it when the process vanishes or the period expires.
 
@@ -44,7 +47,10 @@ Use `unix-process` with the pending exec caller's PID and start time for launche
 
 The prompt receives the app ID and display name, and the policy substitutes `$(app)` into the action message. Global changes use Shisa Settings as the display name. The desktop agent and compositor manage prompt focus. Alt+Tab can switch to it.
 
-Each check is bound to a request ID. Launch authorization resumes the waiting execs and issues a ticket. Concurrent launches of the same app share one check. A settings authorization applies the requested change alone. A later change from the same window and action can reuse polkit's retained decision. Pending settings changes and explicit unlocks are limited to four per user and 32 globally, and a request over either limit is refused before its event is queued. A check also keeps a live slot from the same budget until its check and cancellation calls return, so a request that has already left the wait table still counts while its thread is stuck. Live launch checks have a separate limit of 64 per user and 256 overall, apart from the held-exec limits in [Launch gating](launch-gate.md), and a launch check that finds its budget full is refused at once.
+Concurrent launches of one app share a check. The daemon reserves live
+worker capacity until the authorization and cancellation calls return, even
+if the request already left the wait table. The launch and settings check
+budgets are independent.
 
 ## Completion and cancellation
 
@@ -55,12 +61,12 @@ Each check is bound to a request ID. Launch authorization resumes the waiting ex
 
 The system PAM policy controls failure accounting. On systems using `pam_faillock`, incorrect passwords, cancellation, and timeout can count against the separate `shisa-lock` account. The threshold and lockout duration depend on the system. On Arch, `pam_faillock` defaults to `deny=3` and `unlock_time=600`, so an untouched lockout ends after about ten minutes. To clear the count immediately, run `sudo faillock --user shisa-lock --reset`. The reset changes neither the password nor the login account.
 
-The CLI waits up to five seconds for `pkttyagent` to close its registration notification descriptor before requesting authorization.
-
 When there is no graphical authentication agent, `shisa unlock <app-id>` can start `/usr/bin/pkttyagent --process <its-pid> --notify-fd <fd>` for terminal authentication. The absolute path keeps a user-writable directory earlier in PATH from supplying the helper, and Arch, Fedora, and Debian install it there. Unlock applies only to protected apps. The ticket cannot authorize a settings change.
 
 ## Verification
 
 See [Tests and verification](../testing.md) for integration tests and live prompt checks.
 
-The KDE agent prompts for a launch and for a settings change, `pkttyagent` covers a terminal `shisa unlock`, and `pam_faillock` counts a failed or timed-out check against `shisa-lock` without affecting the login account. A retained settings authorization lasts the grace period for the same window and ends when that window closes, when a global lock arrives, and when every graphical session locks. An isolated KWin session with the fake logind service confirmed that a screen-lock hint closes the settings window. The installed `0.1.11-1.1` package was checked on 2026-11-30 against the real system bus, `polkitd`, the KDE agent, and PAM: launch and settings prompts, a wrong and a correct password, the `shisa-lock` faillock count, `pkttyagent`, the grace period, and a timed-out launch. The `0.1.13-1.1` worktree package prompted through the real KDE agent for a launch, a CLI unlock, and a restore-panel unlock on 2026-12-04. Still open: a live manual lock while an authentication request is already waiting, a wrong-password check on that build, and a settings-change prompt.
+The [verification log](../testing.md#verification-log) records tests
+against the real KDE agent, `pkttyagent`, and PAM. A live manual lock while
+an authentication request is already waiting remains a separate check.
