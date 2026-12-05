@@ -86,7 +86,20 @@ The log keeps the results that the matrix cannot show, grouped by the build that
 - The real agent in virtual KWin 6.8.3 received the activation of a concealed Wayland test window. The fake daemon held the authorization open while the window was concealed. Cancelling left both the main window and its dialog hidden. A new activation followed by approval brought the main window to the foreground and restored notification settings. With a valid ticket the window returned without another `Unlock`. The session bus refused `RestoreActivatedWindow` from a non-KWin sender. The same test with the previous agent timed out waiting for `Unlock`.
 - Workspace tests passed 349 checks with the virtual KWin test run separately. All 43 KWin script tests and the Qt syntax check passed. The settings frontend passed 10 Node tests and 49 Vitest tests. Formatting, Clippy with warnings denied, `tests/docs.sh`, and `tests/meta.sh` passed. The coalescing test caught all three targeted mutations.
 - The `0.1.14-1.1` worktree package installed over `0.1.14-1`, with 0 altered files out of 76 in `pacman -Qkk`. `shisad` and `shisa-agent` restarted active, and `shisa doctor` reported both services, the password, four protected apps, four effective paths, and `kwriteconfig6` as normal. The user confirmed that clicking a protected app's own tray icon prompted through the real KDE polkit agent and restored the window.
+### 2026-12-05 — Recent launch decisions in feedback reports
 
+- `cargo test --workspace --locked` passed 348 tests in 23 suites, with 1 ignored. Workspace formatting and Clippy with warnings denied passed. `tests/docs.sh` resolved 117 check names, and `tests/meta.sh` passed 83 checks. The updated issue form also passed a separate YAML parse.
+- A private D-Bus fixture returned `granted`, `ticket`, and `denied` for one test app. The CLI wrote the three events in order with millisecond timestamps, app ID and outcome. Empty history and an unsupported `RecentLaunches` method produced distinct messages, and both reports exited 0.
+- The installed shisad returned an empty history in the live check. The English and Chinese reports both showed the empty-history message, included both journals, and were mode 0600. Fixed-string searches found no local username, home path or hostname.
+- Not run: live authentication and launch checks with a temporary protected app, and the privileged daemon scripts.
+
+### 2026-12-05 — CLI feedback report
+
+- `cargo test --workspace --locked` passed 346 tests in 23 suites, with 1 ignored. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, and workspace Clippy with warnings denied passed. `tests/docs.sh` resolved 117 check names, and `tests/meta.sh` passed 83 checks and resolved 202 links and 45 anchors. The new issue form also passed a separate YAML parse.
+- Five hand mutations of the redactor in a scratch copy each failed the matching test. They covered account names, runtime UIDs, custom homes, journal hostnames, and preservation of desktop IDs.
+- The worktree CLI wrote an English report at the default path and a Chinese report at a path supplied with `-o` on Arch Plasma Wayland. Both files were mode 0600 and had every section, with 235 system journal lines and 196 user journal lines from the current boot. Fixed-string searches for the local username, home path, and hostname found no matches.
+- With both bus addresses unavailable and a fake `journalctl`, the Chinese `doctor` section matched the standalone output after redaction. The report exited 0 with both logs marked missing and printed the manual sudo hint without calling sudo. An existing destination returned 1 and kept its contents. A new destination was mode 0600 under umask 0777.
+- Not run: Fedora and Debian live package queries, privileged daemon scripts, and frontend or virtual KWin suites.
 ### 2026-12-05 — 0.1.14 release
 
 - Tag `v0.1.14` points to `5ba4193`. [Packages workflow run 47467864854](https://github.com/RiverOnVenus/Shisa/actions/runs/47467864854) passed all five jobs: frontend, Arch, Fedora, Debian, and upload.

@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a problem with Shisa
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Include the steps to reproduce the problem, what you expected, and what happened. For a launch problem, add the app ID and approximate local time.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Shisa report
+      description: Run `shisa report` right after reproducing the problem, review the generated file for private information, and paste its contents here. If the command fails, paste the error instead.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: plasma
+    attributes:
+      label: Plasma version
+      description: Fill this in if the report is missing it or you reproduced the problem on a different version.
+  - type: input
+    id: kwin
+    attributes:
+      label: KWin version
+      description: Fill this in if the report is missing it or you reproduced the problem on a different version.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Include your distribution and version, how you installed Shisa, and anything else relevant that the report does not show.
