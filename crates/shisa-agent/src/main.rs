@@ -36,6 +36,8 @@ mod portable;
 mod window;
 
 #[cfg(test)]
+mod races;
+#[cfg(test)]
 mod tray_properties;
 
 use window::{NoReport, WindowReport};
@@ -199,6 +201,60 @@ impl TrayState {
     }
 }
 
+/// Where the tray state lives. The agent uses the ksni handle. Tests use a
+/// plain mutex, so the ticket-lock paths below run on real threads without a
+/// StatusNotifier host.
+trait TrayCell {
+    /// Run `f` on the tray state. `None` means the tray has shut down.
+    fn update<R>(&self, f: impl FnOnce(&mut TrayState) -> R) -> Option<R>;
+}
+
+impl TrayCell for Handle<TrayState> {
+    fn update<R>(&self, f: impl FnOnce(&mut TrayState) -> R) -> Option<R> {
+        Handle::update(self, f)
+    }
+}
+
+/// The daemon reads a refresh and a restore make. Tests answer them from a
+/// fake daemon that can pause between calls.
+trait DaemonReads {
+    fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
+    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
+    fn window_states(&self) -> zbus::Result<Vec<String>>;
+}
+
+impl DaemonReads for ManagerProxyBlocking<'_> {
+    fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
+        ManagerProxyBlocking::list_apps(self)
+    }
+
+    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>> {
+        ManagerProxyBlocking::relock_seconds(self)
+    }
+
+    fn window_states(&self) -> zbus::Result<Vec<String>> {
+        ManagerProxyBlocking::window_states(self)
+    }
+}
+
+/// The window-layer calls a refresh and a restore make on the KWin gate.
+trait WindowLayer {
+    fn sync(&mut self, protected: &[String], allowed: &[String]);
+    fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool;
+}
+
+impl WindowLayer for window::Gate {
+    fn sync(&mut self, protected: &[String], allowed: &[String]) {
+        // The refresh path ignores the report: only a lock verification
+        // waits for one.
+        let _ = window::Gate::sync(self, protected, allowed, false);
+    }
+
+    fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool {
+        window::Gate::restore(self, protected, allowed, app)
+    }
+}
+
 /// Pick between the two texts for the interface language.
 fn text(language: Language, zh: &'static str, en: &'static str) -> &'static str {
     match language {
@@ -242,7 +298,7 @@ fn ticketed_counts(apps: &[AppRow], hidden: &HashMap<String, u32>) -> TicketCoun
 /// What one ticket poll should show. `Skip` keeps the last value because
 /// shisad is offline, `Confirmed` replaces it with the daemon's ticket
 /// counts, and `Unconfirmed` is a read that did not come back.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TicketPoll {
     Skip,
     Confirmed(TicketCounts),
@@ -325,6 +381,31 @@ fn apply_hidden_windows(
     true
 }
 
+/// Apply a script's hidden-window report with the ticket counts `read` takes
+/// for it. An older or repeated report is dropped before the read.
+///
+/// The ticket lock covers the read and the update, so a concurrent refresh or
+/// poll cannot interleave a count taken from older daemon state (BP-16 in
+/// docs/bug-properties.md). The read stays outside the tray update because
+/// that closure holds the tray's state lock.
+fn report_hidden_windows(
+    tray: &impl TrayCell,
+    ticket_sync: &Mutex<()>,
+    version: (u64, u64),
+    counts: HashMap<String, u32>,
+    read: impl FnOnce(&HashMap<String, u32>) -> Option<TicketCounts>,
+) {
+    let _sync = ticket_sync.lock().unwrap();
+    let fresh = tray
+        .update(|tray| version > tray.hidden_windows.0)
+        .unwrap_or(false);
+    if !fresh {
+        return;
+    }
+    let ticketed = read(&counts);
+    let _ = tray.update(|tray| apply_hidden_windows(tray, version, counts, ticketed));
+}
+
 /// How long a ticket grant may take to show its window. One revision load can
 /// wait up to `SCRIPT_START_TIMEOUT` (3 seconds) for the script
 /// acknowledgement, and the script polls every 250 milliseconds. The hold must
@@ -400,43 +481,48 @@ fn watch_ticket_state(handle: Handle<TrayState>, ticket_sync: &Mutex<()>) {
     let mut connection: Option<Connection> = None;
     loop {
         thread::sleep(Duration::from_secs(2));
-        // The read and the update happen under the same lock the refresh and
-        // the hidden report use, so a count taken before a lock or unlock
-        // cannot land after a fresher one.
-        let _sync = ticket_sync.lock().unwrap();
-        let Some((hidden, offline, ticketed)) =
-            handle.update(|tray| (tray.hidden_windows.1.clone(), tray.offline, tray.ticketed))
-        else {
-            return;
-        };
-        // A missing count is unconfirmed, not zero, so it also needs a read.
-        if !needs_ticket_poll(&hidden, ticketed) {
-            continue;
-        }
-        let read = if offline {
-            None
-        } else {
+        let poll = poll_tickets(&handle, ticket_sync, || {
             if connection.is_none() {
                 connection = Connection::system().ok();
             }
             connection
                 .as_ref()
                 .map(|conn| ManagerProxyBlocking::new(conn).and_then(|manager| manager.list_apps()))
-        };
-        match ticket_poll(&hidden, offline, read) {
-            TicketPoll::Skip => {}
-            TicketPoll::Confirmed(ticketed) => {
-                let _ =
-                    handle.update(|tray| apply_ticket_poll(tray, TicketPoll::Confirmed(ticketed)));
-            }
-            TicketPoll::Unconfirmed => {
-                // A failed read is not proof that a ticket is still valid.
-                // Drop to the unconfirmed state and reconnect on the next tick.
-                connection = None;
-                let _ = handle.update(|tray| apply_ticket_poll(tray, TicketPoll::Unconfirmed));
-            }
+        });
+        match poll {
+            None => return,
+            // A failed read is not proof that a ticket is still valid. The
+            // tray dropped to the unconfirmed state, so reconnect next tick.
+            Some(TicketPoll::Unconfirmed) => connection = None,
+            Some(_) => {}
         }
     }
+}
+
+/// One background ticket poll. `read` asks the daemon and runs only when a
+/// read is needed and shisad is online. `None` means the tray shut down.
+///
+/// The read and the update happen under the same lock the refresh and the
+/// hidden report use, so a count taken before a lock or unlock cannot land
+/// after a fresher one (BP-16 in docs/bug-properties.md).
+fn poll_tickets(
+    tray: &impl TrayCell,
+    ticket_sync: &Mutex<()>,
+    read: impl FnOnce() -> Option<zbus::Result<Vec<AppRow>>>,
+) -> Option<TicketPoll> {
+    let _sync = ticket_sync.lock().unwrap();
+    let (hidden, offline, ticketed) =
+        tray.update(|tray| (tray.hidden_windows.1.clone(), tray.offline, tray.ticketed))?;
+    // A missing count is unconfirmed, not zero, so it also needs a read.
+    if !needs_ticket_poll(&hidden, ticketed) {
+        return Some(TicketPoll::Skip);
+    }
+    let read = if offline { None } else { read() };
+    let poll = ticket_poll(&hidden, offline, read);
+    if poll != TicketPoll::Skip {
+        tray.update(|tray| apply_ticket_poll(tray, poll))?;
+    }
+    Some(poll)
 }
 
 impl Tray for TrayState {
@@ -1099,6 +1185,28 @@ fn refresh(
     ticket_sync: &Mutex<()>,
     refresh_sync: &Mutex<()>,
 ) {
+    refresh_with(
+        handle,
+        manager,
+        gate,
+        tracker,
+        (ticket_sync, refresh_sync),
+        |read, protected, allowed| notifications::sync(read, protected, allowed, manager),
+    );
+}
+
+/// Read the daemon and apply its state to the tray, the window layer, and the
+/// notifications. `publish` hands the window state to the notification layer.
+/// The agent passes `notifications::sync`. Tests pass a recorder so the lock
+/// and read-number ordering can run against a fake daemon.
+fn refresh_with<W: WindowLayer>(
+    tray: &impl TrayCell,
+    manager: &impl DaemonReads,
+    gate: &Mutex<Option<W>>,
+    tracker: &Mutex<window::Tracker>,
+    (ticket_sync, refresh_sync): (&Mutex<()>, &Mutex<()>),
+    publish: impl FnOnce(u64, &[String], &[String]),
+) {
     // Two refreshes must read and publish in the same order. Serialize the
     // whole sequence, and keep ticket_sync only around the count publication
     // so a slow window-state sync cannot block the ticket poll or a KWin
@@ -1114,7 +1222,7 @@ fn refresh(
         let Ok(apps) = manager.list_apps() else {
             return;
         };
-        let _ = handle.update(|tray| {
+        let _ = tray.update(|tray| {
             let ticketed = ticketed_counts(&apps, &tray.hidden_windows.1);
             tray.protected_count = apps.len();
             publish_ticket_state(tray, Some(ticketed));
@@ -1147,7 +1255,7 @@ fn refresh(
             // the window again shortly after the user unlocks and shows it.
             tracker.lock().unwrap().retain_allowed(&allowed);
             if let Some(gate) = gate.as_mut() {
-                let _ = gate.sync(&protected, &allowed, false);
+                gate.sync(&protected, &allowed);
             }
             (read, allowed)
         }
@@ -1161,7 +1269,7 @@ fn refresh(
     // outside the gate lock, because each write starts kwriteconfig6. The
     // read number keeps a restore that read earlier from undoing it.
     let (read, allowed) = allowed;
-    notifications::sync(read, &protected, &allowed, manager);
+    publish(read, &protected, &allowed);
 }
 
 fn action_loop(
@@ -1201,19 +1309,9 @@ fn action_loop(
             Action::RestoreIfTicketed(app) => restore_if_ticketed(&app, gate),
             Action::AppWindowClosed(app) => hide_after_window_close(&app),
             Action::HiddenWindows(version, counts) => {
-                // Hold the ticket lock across the read and the update so a
-                // concurrent refresh cannot interleave a count taken from
-                // older daemon state. The read stays outside the tray update
-                // because that closure holds the tray's state lock.
-                let _sync = ticket_sync.lock().unwrap();
-                let fresh = handle
-                    .update(|tray| version > tray.hidden_windows.0)
-                    .unwrap_or(false);
-                if !fresh {
-                    continue;
-                }
-                let ticketed = tickets.read(&counts);
-                let _ = handle.update(|tray| apply_hidden_windows(tray, version, counts, ticketed));
+                report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
+                    tickets.read(hidden)
+                });
             }
             Action::OpenSettings => open_settings(gate, false),
             Action::OpenRestore => open_settings(gate, true),
@@ -1572,25 +1670,9 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
     let confirmed = (|| -> Option<bool> {
         let conn = Connection::system().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        let (read, protected, allowed, shown) = {
-            let mut gate = gate.lock().unwrap();
-            let gate = gate.as_mut()?;
-            let protected = manager
-                .list_apps()
-                .ok()?
-                .into_iter()
-                .map(|row| row.0)
-                .collect::<Vec<_>>();
-            let allowed = manager.window_states().ok()?;
-            let read = notifications::next_read();
-            let shown =
-                allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
-            (read, protected, allowed, shown)
-        };
-        // Unhide sends no StateChanged. Apply its window state outside the
-        // gate lock with the policy read under the notification journal lock.
-        notifications::sync(read, &protected, &allowed, &manager);
-        Some(shown)
+        restore_with(app, &manager, gate, |read, protected, allowed| {
+            notifications::sync(read, protected, allowed, &manager)
+        })
     })();
     if confirmed != Some(true) {
         notify(
@@ -1603,6 +1685,41 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
             "shisa-tray-symbolic",
         );
     }
+}
+
+/// Read the protected apps and the window state under the gate lock, bring
+/// `app`'s window back, and hand both reads to `publish`. `None` means a read
+/// failed or there is no window layer.
+///
+/// The restore publishes the protected apps it read together with the
+/// allowance. A newer read number replaces an older one whole, so a refresh
+/// that found a newly protected app and lost the race to this restore cannot
+/// leave that app out (BP-46 in docs/bug-properties.md). Unhide sends no
+/// StateChanged, so no later refresh would repair it.
+fn restore_with<W: WindowLayer>(
+    app: &str,
+    manager: &impl DaemonReads,
+    gate: &Mutex<Option<W>>,
+    publish: impl FnOnce(u64, &[String], &[String]),
+) -> Option<bool> {
+    let (read, protected, allowed, shown) = {
+        let mut gate = gate.lock().unwrap();
+        let gate = gate.as_mut()?;
+        let protected = manager
+            .list_apps()
+            .ok()?
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        let allowed = manager.window_states().ok()?;
+        let read = notifications::next_read();
+        let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
+        (read, protected, allowed, shown)
+    };
+    // Publish outside the gate lock: the notification writes start
+    // kwriteconfig6. The policy is read under the notification journal lock.
+    publish(read, &protected, &allowed);
+    Some(shown)
 }
 
 /// Hide an app whose window sat unfocused longer than its configured delay.

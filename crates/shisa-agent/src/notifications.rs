@@ -71,14 +71,16 @@ pub fn coverage() -> Coverage {
     CONCEALER.lock().unwrap().coverage
 }
 
+/// Orders the window-state reads that reach the notification layer. Only
+/// the newest read number is applied.
 #[derive(Default)]
-struct Concealer {
+pub(crate) struct Concealer {
     read: u64,
     coverage: Coverage,
 }
 
 impl Concealer {
-    fn sync(&mut self, read: u64, apply: impl FnOnce() -> io::Result<Coverage>) {
+    pub(crate) fn sync(&mut self, read: u64, apply: impl FnOnce() -> io::Result<Coverage>) {
         if read < self.read {
             debug!(read, last = self.read, "dropping an older window state");
             return;
