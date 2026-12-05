@@ -94,6 +94,8 @@ let retryAt = 0;
 let requestedForeground = "";
 let inventorySequence = 0;
 let lastSnapshot;
+let applyingState = false;
+let pendingActivation = "";
 // The protected apps that had at least one window at the previous pass. A
 // generation starts with null so the first pass records what was already
 // open instead of reporting every window as closed.
@@ -106,10 +108,10 @@ let reportSequence = 0;
 // A protected app that loses its last window can be reopened from its own
 // tray icon without an exec, so the launch gate never sees it. Report the
 // close once so the agent can drop the app's window permission and keep its
-// ticket: a reopen within the grace period still avoids the password, and a
-// later one goes through the restore panel. The report goes out even when
-// the app is not allowed at this instant, because the script's window state
-// can lag a grant, and `Hide` is a no-op without permission.
+// ticket: a reopen within the grace period still avoids the password.
+// The report goes out even when the app is not allowed at this instant,
+// because the script's window state can lag a grant, and `Hide` is a no-op
+// without permission.
 function reportClosedApps() {
   const now = new Set();
   for (const window of workspace.windowList()) {
@@ -225,8 +227,14 @@ function capture(w) {
 }
 
 function applyState(w, state) {
-  for (const key of Object.keys(concealedState)) {
-    if (w[key] !== state[key]) w[key] = state[key];
+  const wasApplying = applyingState;
+  applyingState = true;
+  try {
+    for (const key of Object.keys(concealedState)) {
+      if (w[key] !== state[key]) w[key] = state[key];
+    }
+  } finally {
+    applyingState = wasApplying;
   }
 }
 
@@ -317,6 +325,11 @@ function reconcile(foreground) {
     } else {
       applyState(w, original);
     }
+  }
+  if (pendingActivation) {
+    const activated = windows.find((w) => String(w.internalId) === pendingActivation);
+    pendingActivation = "";
+    if (activated && locked(activated)) requestActivatedRestore(appOf(activated));
   }
   // Restoring a parent can also change a transient. Verify the batch after
   // every setter has run, before forgetting any original values.
@@ -481,17 +494,27 @@ function syncFocus(w) {
   activeApp = app;
   activePid = app ? "" + w.pid : "";
 }
+function requestActivatedRestore(app) {
+  callDBus(SERVICE, PATH, IFACE, "RestoreActivatedWindow", app, function () {});
+}
 syncFocus(workspace.activeWindow);
 workspace.windowActivated.connect(function (w) {
   const app = appOf(w);
   if (app && PROTECTED.includes(app) && !isAllowed(app)) {
-    if (originals.has(String(w.internalId))) applyState(w, concealedState);
-    else reconcile("");
-    // A click on the app's own tray icon activates its hidden window. Keep
-    // it hidden and ask the agent to restore it only if a ticket still
-    // covers the app, so this path never lets the window show before the
-    // ticket is confirmed.
-    callDBus(SERVICE, PATH, IFACE, "RestoreIfTicketed", app, function () {});
+    // Minimizing the active window can move focus to another locked window.
+    // The reconciliation will hide it too, without treating it as a reopen.
+    if (applyingState) return;
+    const id = String(w.internalId);
+    if (originals.has(id)) {
+      pendingActivation = "";
+      applyState(w, concealedState);
+      requestActivatedRestore(app);
+    } else {
+      // A tray app can remap its window. Finish saving and concealing it
+      // before the agent checks the ticket or starts authentication.
+      pendingActivation = id;
+      reconcile("");
+    }
     return;
   }
   if (w) syncFocus(w);

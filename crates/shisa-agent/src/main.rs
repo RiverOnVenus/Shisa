@@ -47,8 +47,7 @@ enum Action {
     LockAll,
     /// A caller needs the report for this check, not only the notification.
     VerifyLockReport(oneshot::Sender<LockReport>),
-    Unlock(String),
-    RestoreIfTicketed(String),
+    Unlock(window::RestoreRequest),
     /// The last window of a protected app closed. The agent drops its window
     /// permission while keeping its ticket.
     AppWindowClosed(String),
@@ -1305,8 +1304,7 @@ fn action_loop(
                 let _ = reply.send(report.clone());
                 notify_lock_result(handle, dnd_hinted, &report);
             }
-            Action::Unlock(app) => unlock(&app, gate),
-            Action::RestoreIfTicketed(app) => restore_if_ticketed(&app, gate),
+            Action::Unlock(request) => unlock(&request.app, gate),
             Action::AppWindowClosed(app) => hide_after_window_close(&app),
             Action::HiddenWindows(version, counts) => {
                 report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
@@ -1326,10 +1324,9 @@ fn lock(app: &str) -> zbus::Result<()> {
 
 /// The KWin script reported that the last window of a protected app closed.
 /// Drop the app's window permission while keeping its ticket, so a reopen
-/// within the grace period still asks no password and a later one goes
-/// through the restore panel. `Hide` is a no-op when the app has no
-/// permission. The daemon's `StateChanged` that follows makes the window
-/// layer apply the new state.
+/// within the grace period still asks no password. `Hide` is a no-op when
+/// the app has no permission. The daemon's `StateChanged` that follows
+/// makes the window layer apply the new state.
 fn hide_after_window_close(app: &str) {
     let result = (|| -> zbus::Result<()> {
         // Keep a hung shisad from holding the action thread, which also
@@ -1649,23 +1646,6 @@ fn unlock(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
     }
 }
 
-/// Restore a window the user asked for through the app's own tray icon.
-/// The KWin script hid it again, so it stays hidden until this confirms a
-/// valid ticket. Without one the window stays hidden and no prompt starts:
-/// the restore panel remains the way to authenticate.
-fn restore_if_ticketed(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
-    let shown = (|| -> zbus::Result<bool> {
-        let conn = Connection::system()?;
-        let manager = ManagerProxyBlocking::new(&conn)?;
-        manager.unhide(app)
-    })();
-    match shown {
-        Ok(true) => restore_window(app, gate),
-        Ok(false) => debug!(app, "no ticket, the window stays hidden"),
-        Err(e) => warn!("restore {app}: {e}"),
-    }
-}
-
 fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
     let confirmed = (|| -> Option<bool> {
         let conn = Connection::system().ok()?;
@@ -1945,10 +1925,10 @@ mod tests {
         );
         let tray = ActionSender::new(tx, queued.clone(), ACTION_QUEUE_CAPACITY);
         for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE) {
-            assert!(bus.send(Action::Unlock(String::new())).is_ok());
+            assert!(bus.send(Action::OpenRestore).is_ok());
         }
         assert_eq!(
-            bus.send(Action::Unlock(String::new())),
+            bus.send(Action::OpenRestore),
             Err("too many pending window actions")
         );
         assert!(tray.send(Action::LockAll).is_ok());

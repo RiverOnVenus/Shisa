@@ -3,6 +3,7 @@
 //! a private system bus. The test skips when the KWin/Wayland toolchain is not
 //! installed, so the regular workspace run stays usable on other machines.
 
+use futures_channel::oneshot;
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, OBJECT_PATH, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH,
 };
@@ -52,6 +53,7 @@ function snapshot() {
     resourceClass: w.resourceClass,
     opacity: w.opacity,
     minimized: w.minimized,
+    active: w.active,
     skipTaskbar: w.skipTaskbar,
     skipSwitcher: w.skipSwitcher,
     skipPager: w.skipPager,
@@ -71,6 +73,9 @@ struct ManagerState {
     apps: Vec<AppRow>,
     allowed: Vec<String>,
     notification_hiding: Vec<(String, bool)>,
+    ticket: bool,
+    unlock_attempts: usize,
+    unlock_reply: Option<oneshot::Sender<bool>>,
 }
 
 struct FakeManager {
@@ -85,6 +90,30 @@ impl FakeManager {
 
     fn window_states(&self) -> Vec<String> {
         self.state.lock().unwrap().allowed.clone()
+    }
+
+    fn unhide(&self, app: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if !state.ticket {
+            return false;
+        }
+        state.allowed.push(app.to_string());
+        true
+    }
+
+    async fn unlock(&self, app: &str) -> zbus::fdo::Result<()> {
+        let (reply, decision) = oneshot::channel();
+        {
+            let mut state = self.state.lock().unwrap();
+            state.unlock_attempts += 1;
+            state.unlock_reply = Some(reply);
+        }
+        if decision.await == Ok(true) {
+            self.state.lock().unwrap().allowed.push(app.to_string());
+            Ok(())
+        } else {
+            Err(zbus::fdo::Error::Failed("simulated cancellation".into()))
+        }
     }
 
     fn relock_seconds(&self) -> Vec<(String, u64)> {
@@ -231,8 +260,8 @@ impl Harness {
 
         let manager = Arc::new(Mutex::new(ManagerState {
             apps: vec![("test.parent".to_string(), false, Vec::new(), Vec::new())],
-            allowed: Vec::new(),
             notification_hiding: vec![("test.parent".to_string(), false)],
+            ..ManagerState::default()
         }));
         let reports: Arc<Mutex<Vec<ProbeReport>>> = Arc::new(Mutex::new(Vec::new()));
         let probe_name = format!("{BUS_NAME}.TestProbe");
@@ -622,6 +651,94 @@ impl Harness {
         lines.into_iter().rev().collect::<Vec<_>>().join("\n")
     }
 
+    fn activate_parent(&self, attempt: &str) -> Result<(), String> {
+        let path = self.root.join("activate.js");
+        fs::write(
+            &path,
+            r#"
+const parent = workspace.windowList().find(w => w.resourceClass === "test.parent");
+parent.minimized = false;
+workspace.activeWindow = parent;
+"#,
+        )
+        .map_err(|e| e.to_string())?;
+        self.load_script(&path, &format!("shisa-test-activate-{attempt}"))
+    }
+
+    fn answer_unlock(&self, attempts: usize, approved: bool) -> Result<(), String> {
+        wait_until(WINDOW_TIMEOUT, "the pending unlock", || {
+            let state = self.manager.lock().unwrap();
+            state.unlock_attempts == attempts && state.unlock_reply.is_some()
+        })?;
+        let hidden = self
+            .probe_state()
+            .is_some_and(|(parent, dialog, _)| concealed(&parent) && concealed(&dialog));
+        if !hidden {
+            return Err("the window showed while authentication was pending".into());
+        }
+        self.manager
+            .lock()
+            .unwrap()
+            .unlock_reply
+            .take()
+            .ok_or("the unlock no longer needs an answer")?
+            .send(approved)
+            .map_err(|_| "the unlock caller went away".into())
+    }
+
+    fn wait_foreground(&self) -> Result<(), String> {
+        wait_until(WINDOW_TIMEOUT, "the restored parent to have focus", || {
+            jq(
+                &self.probe_json(),
+                r#"any(.[]; .resourceClass == "test.parent" and .active and (.minimized | not) and .opacity > 0)"#,
+            )
+            .is_ok_and(|out| out.trim() == "true")
+        })
+    }
+
+    fn verify_activated_restore(&self) -> Result<(), String> {
+        self.lock()?;
+        self.wait_hidden("test.parent", 2)?;
+        self.activate_parent("cancel")?;
+        self.answer_unlock(1, false)?;
+        wait_until(WINDOW_TIMEOUT, "the agent to finish cancellation", || {
+            self.log(&self.agent_log).contains("simulated cancellation")
+        })?;
+        self.wait_pair("the windows after cancellation", |p, d| {
+            concealed(p) && concealed(d)
+        })?;
+        if !self.manager.lock().unwrap().allowed.is_empty() {
+            return Err("cancelling granted window permission".into());
+        }
+
+        self.activate_parent("approve")?;
+        self.answer_unlock(2, true)?;
+        self.wait_foreground()?;
+        self.wait_notifications(false)?;
+
+        self.lock()?;
+        self.wait_hidden("test.parent", 2)?;
+        self.manager.lock().unwrap().ticket = true;
+        self.activate_parent("ticket")?;
+        self.wait_foreground()?;
+        if self.manager.lock().unwrap().unlock_attempts != 2 {
+            return Err("a valid ticket started another authentication".into());
+        }
+
+        let window = Proxy::new(
+            &self.session,
+            WINDOW_BUS_NAME,
+            WINDOW_PATH,
+            WINDOW_INTERFACE,
+        )
+        .map_err(|e| e.to_string())?;
+        let denied = window.call::<_, _, ()>("RestoreActivatedWindow", &("test.parent",));
+        if !denied.is_err_and(|error| error.to_string().contains("only KWin")) {
+            return Err("a non-KWin caller did not get the sender-check refusal".into());
+        }
+        Ok(())
+    }
+
     fn verify_offline_notification_recovery(&mut self) -> Result<(), String> {
         if !Path::new("/usr/bin/kwriteconfig6").exists() {
             return Ok(());
@@ -926,7 +1043,7 @@ for (const w of workspace.windowList()) {
         self.wait_pair("the main window opened by explicit restore", |p, _| {
             !p.minimized
         })?;
-        Ok(())
+        self.verify_activated_restore()
     }
 }
 
