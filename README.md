@@ -51,7 +51,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now shisa-agent.service
 ```
 
-<sub>The app-lock password belongs to the `shisa-lock` account and is separate from your login password. After an upgrade, restart both services and reopen Shisa Settings. The Fedora and Debian packages are built in CI and have no live KDE verification yet.</sub>
+<sub>The app-lock password belongs to the `shisa-lock` account and is separate from your login password. After an upgrade, restart both services and reopen Shisa Settings. Run `shisa doctor` to check the services, the password, and the configuration from a terminal. The Fedora and Debian packages are built in CI and have no live KDE verification yet.</sub>
 
 **Protect your apps.** Open **Shisa Settings** and turn on **Require authentication before launch** for each app you want to protect.
 

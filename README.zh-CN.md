@@ -51,7 +51,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now shisa-agent.service
 ```
 
-<sub>应用锁密码属于 `shisa-lock` 账号，和登录密码分开。升级后重启这两个服务，再重新打开 Shisa 设置。Fedora 和 Debian 包由 CI 构建，暂无真机 KDE 验收。</sub>
+<sub>应用锁密码属于 `shisa-lock` 账号，和登录密码分开。升级后重启这两个服务，再重新打开 Shisa 设置。在终端运行 `shisa doctor` 可以检查服务、密码和配置。Fedora 和 Debian 包由 CI 构建，暂无真机 KDE 验收。</sub>
 
 **保护应用。** 打开 **Shisa 设置**，给每个需要保护的应用开启「启动时要求认证」。
 

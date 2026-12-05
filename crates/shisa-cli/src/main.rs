@@ -4,7 +4,10 @@
 //! which shows the desktop's authentication dialog or, through the
 //! `pkttyagent` this program starts, prompts in the terminal. `protect` and
 //! `unprotect` authenticate the same way. `status` and `lock` go through the
-//! system bus without authentication (docs/subsystems/configuration.md).
+//! system bus without authentication. `doctor` only reads
+//! (docs/subsystems/configuration.md).
+
+mod doctor;
 
 use shisa_core::dbus::{AppRow, LockReport, ManagerProxyBlocking, service_absent};
 use shisa_core::i18n::{self, Language, lock_report_text};
@@ -19,6 +22,7 @@ fn help_lines(language: Language) -> Vec<String> {
         Language::ZhCn => vec![
             "用法：".into(),
             "  shisa status             查看受保护的应用和认证状态".into(),
+            "  shisa doctor             检查服务、密码和配置，并给出修复命令".into(),
             "  shisa lock [<app-id>]    收回全部或一个应用的认证".into(),
             "  shisa unlock <app-id>    现在认证一个应用，宽限期内启动不再询问".into(),
             "  shisa protect <app-id>   保护一个应用（需要应用锁密码）".into(),
@@ -31,6 +35,7 @@ fn help_lines(language: Language) -> Vec<String> {
         Language::En => vec![
             "usage:".into(),
             "  shisa status             show protected apps and authorization".into(),
+            "  shisa doctor             check the services, password, and config, with fixes".into(),
             "  shisa lock [<app-id>]    revoke every authorization, or one app's".into(),
             "  shisa unlock <app-id>    authenticate now and skip the prompt inside the grace period".into(),
             "  shisa protect <app-id>   protect an app (asks for the app-lock password)".into(),
@@ -58,6 +63,7 @@ enum Command {
     Help,
     Unlock(String),
     Status,
+    Doctor,
     /// An empty app id locks every app of the caller.
     Lock(String),
     Resolve(String),
@@ -83,6 +89,7 @@ fn parse_command(args: &[std::ffi::OsString]) -> Option<Command> {
         "help" | "--help" | "-h" => Command::Help,
         "unlock" => Command::Unlock(one_arg(rest)?),
         "status" if rest.is_empty() => Command::Status,
+        "doctor" if rest.is_empty() => Command::Doctor,
         "lock" => match rest {
             [] => Command::Lock(String::new()),
             [_] => Command::Lock(one_arg(rest)?),
@@ -111,6 +118,7 @@ fn main() {
         }
         Some(Command::Unlock(app)) => unlock_command(app, language),
         Some(Command::Status) => status(language),
+        Some(Command::Doctor) => doctor::run(language),
         Some(Command::Lock(app)) => lock(app, language),
         Some(Command::Resolve(app)) => resolve(app, language),
         Some(Command::Protect { app, on }) => protect(app, on, language),
@@ -663,7 +671,7 @@ mod tests {
                     | Command::Protect { app, .. } => {
                         prop_assert!(!app.is_empty());
                     }
-                    Command::Help | Command::Status => {}
+                    Command::Help | Command::Status | Command::Doctor => {}
                 }
             }
         }
@@ -680,6 +688,8 @@ mod tests {
 
         assert_eq!(parse_command(&args(&["status"])), Some(Command::Status));
         assert_eq!(parse_command(&args(&["status", "x"])), None);
+        assert_eq!(parse_command(&args(&["doctor"])), Some(Command::Doctor));
+        assert_eq!(parse_command(&args(&["doctor", "x"])), None);
 
         assert_eq!(
             parse_command(&args(&["lock"])),
