@@ -81,6 +81,14 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-05 — 0.1.14 release
+
+- Tag `v0.1.14` points to `5ba4193`. [Packages workflow run 47467864854](https://github.com/RiverOnVenus/Shisa/actions/runs/47467864854) passed all five jobs: frontend, Arch, Fedora, Debian, and upload.
+- The release attached `shisa-0.1.14-1-x86_64.pkg.tar.zst` (sha256 `3c7535b1e02b0df7e81a8bfc6ed1c27b7c1866ae210a8f9091dbe5917ae48412`), `shisa-0.1.14-1.x86_64.rpm` (`665736defef1d7ca45aef038d46e506d5a9b7257d22564ec73ff5f14d491d614`), `shisa_0.1.14-1_amd64.deb` (`e6de738af856afd41537a20ce6144bd737bc8ab870166282642f2d59d3fb5b5c`), `SHA256SUMS` (`45ffc49311741387b8baafe8b36749fdad737c2fd81dbe48e98c81f296b8aaed`), and `shisa-0.1.14.tar.gz` (`9206213f97ff537f9ecfc55b4f7f9d93724b0e727b8ab45f177ee00e71916d47`).
+- All three packages passed `sha256sum -c SHA256SUMS`. The downloaded source archive matched the PKGBUILD checksum. The generated notes list pull requests #91 to #100 and exclude release pull request #101.
+- Live installation checks remain pending for this release. The AUR was at 0.1.13-1 when the release was published.
+- The tag includes the `model/Cargo.lock` bump, so the model check can run with `--locked`.
+
 ### 2026-12-05 — Flatpak module split
 
 - The `flatpak run` argument parser, deployment entry lookup, and confirmation rules moved from `desktop.rs` to `desktop/flatpak.rs`. The 285-line block is unchanged apart from `pub(super)` on the four entry points and `SYSTEM_FLATPAK`. `desktop.rs` dropped from 1961 to 1675 lines.
