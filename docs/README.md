@@ -7,6 +7,7 @@
 - [Deletion audit](deletion-audit.md)
 - [Performance budgets](performance.md)
 - [Manual checks](quality-plan.md)
+- [Code standards](code-standards.md)
 - [Reviewing contributions](reviewing-contributions.md)
 - [Tests and verification](testing.md)
 - [Packaging and installation verification](packaging.md)
