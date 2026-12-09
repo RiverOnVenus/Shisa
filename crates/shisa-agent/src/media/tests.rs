@@ -277,6 +277,76 @@ fn a_failed_unmute_is_retried_without_replacing_the_snapshot() {
     assert!(snapshots.saved.is_empty());
 }
 
+#[test]
+fn a_new_ownership_conflict_restores_the_saved_mute_while_the_app_stays_locked() {
+    let server = Server::Pulse(7);
+    let id = StreamId {
+        server,
+        index: 8,
+        serial: 15,
+        pid: 30,
+        started: 70,
+    };
+    let inventory = |muted| Inventory {
+        server,
+        live: HashSet::from([(id.index, id.serial)]),
+        streams: vec![Stream {
+            id,
+            muted,
+            soft_muted: None,
+            volume: Value::Null,
+        }],
+    };
+    let mut desired = Desired {
+        locked: HashSet::from(["app".into()]),
+        protected: HashSet::from(["app".into()]),
+        version: (1, 1),
+        windows: HashMap::from([(id.pid, (id.started, "app".into()))]),
+        ..Desired::default()
+    };
+    let processes = |pid| (pid == id.pid).then(|| process(1, id.started, "/session-1.scope"));
+    let mut snapshots = Snapshots::default();
+    let changes = RefCell::new(Vec::new());
+    let set = |_: &Stream, mute, restoring| {
+        changes.borrow_mut().push((mute, restoring));
+        true
+    };
+    snapshots.reconcile(
+        &desired,
+        inventory(false),
+        |pid| owner(&desired, &processes, pid),
+        |_| true,
+        set,
+    );
+
+    let starting = Desired {
+        locked: desired.locked.clone(),
+        ..Desired::default()
+    };
+    snapshots.reconcile(&starting, inventory(true), |_| None, |_| true, set);
+    assert!(snapshots.saved.contains_key(&id));
+    assert_eq!(*changes.borrow(), [(true, false)]);
+
+    desired.version = (1, 2);
+    desired.windows.insert(id.pid, (id.started, String::new()));
+    snapshots.reconcile(
+        &desired,
+        inventory(true),
+        |pid| owner(&desired, &processes, pid),
+        |_| true,
+        set,
+    );
+    assert!(snapshots.saved.is_empty());
+    snapshots.reconcile(
+        &desired,
+        inventory(false),
+        |pid| owner(&desired, &processes, pid),
+        |_| true,
+        set,
+    );
+    assert_eq!(changes.into_inner(), [(true, false), (false, true)]);
+}
+
 struct MockPlayer {
     status: &'static str,
     can_pause: bool,

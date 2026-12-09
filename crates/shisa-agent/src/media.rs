@@ -464,21 +464,24 @@ impl Snapshots {
             store(&self.saved);
         }
         for stream in &inventory.streams {
-            if let Some(entry) = self.saved.get(&stream.id)
-                && !desired.locked.contains(&entry.app)
-            {
-                if (stream.soft_muted.is_none() && stream.muted == entry.mute)
-                    || set(stream, entry.mute, true)
-                {
-                    self.saved.remove(&stream.id);
-                    self.applied.remove(&stream.id);
-                    store(&self.saved);
+            let app = owner(stream.id.pid).filter(|app| desired.locked.contains(app));
+            if let Some(entry) = self.saved.get(&stream.id) {
+                if desired.version.0 == 0 && desired.locked.contains(&entry.app) {
+                    continue;
                 }
-                continue;
+                if app.as_deref() != Some(entry.app.as_str()) {
+                    if (stream.soft_muted.is_none() && stream.muted == entry.mute)
+                        || set(stream, entry.mute, true)
+                    {
+                        self.saved.remove(&stream.id);
+                        self.applied.remove(&stream.id);
+                        store(&self.saved);
+                    }
+                    continue;
+                }
             }
             if let std::collections::hash_map::Entry::Vacant(entry) = self.saved.entry(stream.id) {
-                let Some(app) = owner(stream.id.pid).filter(|app| desired.locked.contains(app))
-                else {
+                let Some(app) = app else {
                     continue;
                 };
                 let mute = stream.soft_muted.unwrap_or(stream.muted);
