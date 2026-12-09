@@ -92,13 +92,6 @@ impl Policy {
         apps.flat_map(|a| a.files.iter().copied()).collect()
     }
 
-    fn covers(&self, file: FileId) -> bool {
-        self.users
-            .values()
-            .flat_map(|u| &u.apps)
-            .any(|a| a.files.contains(&file))
-    }
-
     fn app(&self, uid: u32, id: &str) -> Option<&AppPolicy> {
         self.users.get(&uid)?.apps.iter().find(|a| a.id == id)
     }
@@ -175,6 +168,19 @@ impl Decision {
             lost_tickets: Vec::new(),
         }
     }
+
+    /// Like [`allow_app`](Self::allow_app) for a caller that already owns the
+    /// id, so the hot ticket path does not clone it twice.
+    fn allow_app_owned(uid: u32, app: String, why: Why) -> Self {
+        Decision {
+            why,
+            auth: None,
+            uid: Some(uid),
+            app: Some(app),
+            revocation: None,
+            lost_tickets: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -206,13 +212,26 @@ enum GrantUse {
     HeldExec,
 }
 
-type Key = (u32, String);
+/// One app that protects a file, as stored in the file index. The app is
+/// named by its position in `UserPolicy::apps`, so a decision does not need
+/// to search the user's app list by id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AppRef {
+    uid: u32,
+    app: usize,
+}
 
 #[derive(Clone, Default)]
 pub struct State {
     policy: Policy,
-    tickets: HashMap<Key, Ticket>,
-    instances: HashMap<Key, Vec<ProcId>>,
+    /// Every marked file and the apps that protect it, so [`decide`]
+    /// (Self::decide) does not scan the policy for each exec. Rebuilt by
+    /// [`set_policy`](Self::set_policy).
+    file_apps: HashMap<FileId, Vec<AppRef>>,
+    /// App id to its position in `UserPolicy::apps`, per user.
+    app_index: HashMap<u32, HashMap<String, usize>>,
+    tickets: HashMap<u32, HashMap<String, Ticket>>,
+    instances: HashMap<u32, HashMap<String, Vec<ProcId>>>,
     /// Apps whose windows may stay visible. Unlike tickets, this survives the
     /// grace period. A screen lock, a manual `Lock`, or a focus-loss hide
     /// clears it, and an authenticated launch or window activation sets it
@@ -228,7 +247,7 @@ pub struct State {
     revocations: HashMap<u32, u64>,
     /// The same for one app, so locking one app does not refuse an
     /// authentication that is waiting for another.
-    app_revocations: HashMap<Key, u64>,
+    app_revocations: HashMap<u32, HashMap<String, u64>>,
     /// Settings authorization is process-scoped, independently of whether a
     /// screen lock clears launch tickets. A lock must still refuse a settings
     /// change that began before the desktop changed hands.
@@ -243,17 +262,53 @@ impl State {
     /// Replace the policy and forget state of apps that are no longer in it.
     pub fn set_policy(&mut self, policy: Policy) {
         self.policy = policy;
+        self.rebuild_indexes();
         let policy = &self.policy;
-        self.tickets
-            .retain(|(uid, id), _| policy.app(*uid, id).is_some());
-        self.instances
-            .retain(|(uid, id), _| policy.app(*uid, id).is_some());
+        self.tickets.retain(|uid, apps| {
+            apps.retain(|id, _| policy.app(*uid, id).is_some());
+            !apps.is_empty()
+        });
+        self.instances.retain(|uid, apps| {
+            apps.retain(|id, _| policy.app(*uid, id).is_some());
+            !apps.is_empty()
+        });
         // An app the user stopped protecting must not keep its windows
         // hidden or its window permission.
         self.window_allowed.retain(|uid, apps| {
             apps.retain(|app| policy.app(*uid, app).is_some());
             !apps.is_empty()
         });
+    }
+
+    /// Build the file and app-id indexes from the installed policy.
+    fn rebuild_indexes(&mut self) {
+        let mut file_apps: HashMap<FileId, Vec<AppRef>> = HashMap::new();
+        let mut app_index: HashMap<u32, HashMap<String, usize>> =
+            HashMap::with_capacity(self.policy.users.len());
+        for (&uid, user) in &self.policy.users {
+            let mut index = HashMap::with_capacity(user.apps.len());
+            for (app, entry) in user.apps.iter().enumerate() {
+                index.insert(entry.id.clone(), app);
+                for &file in &entry.files {
+                    let refs = file_apps.entry(file).or_default();
+                    // A path list can name the same inode twice. Keep one
+                    // entry per app, as the old per-app scan did.
+                    let app = AppRef { uid, app };
+                    if refs.last() != Some(&app) {
+                        refs.push(app);
+                    }
+                }
+            }
+            app_index.insert(uid, index);
+        }
+        self.file_apps = file_apps;
+        self.app_index = app_index;
+    }
+
+    /// The app entry an index value points at. The two are rebuilt together
+    /// and the policy cannot change in between.
+    fn app_ref(&self, app: AppRef) -> &AppPolicy {
+        &self.policy.users[&app.uid].apps[app.app]
     }
 
     /// The lock generations a request started under: the user's lock, and
@@ -263,7 +318,8 @@ impl State {
         (
             self.revocations.get(&uid).copied().unwrap_or(0),
             self.app_revocations
-                .get(&(uid, app.to_string()))
+                .get(&uid)
+                .and_then(|apps| apps.get(app))
                 .copied()
                 .unwrap_or(0),
         )
@@ -283,7 +339,9 @@ impl State {
     }
 
     pub fn is_protected(&self, uid: u32, app: &str) -> bool {
-        self.policy.app(uid, app).is_some()
+        self.app_index
+            .get(&uid)
+            .is_some_and(|apps| apps.contains_key(app))
     }
 
     /// Apps whose windows are allowed to show. This is not the ticket set:
@@ -318,12 +376,12 @@ impl State {
         let Some(user) = self.policy.users.get(&uid) else {
             return Vec::new();
         };
+        let tickets = self.tickets.get(&uid);
         user.apps
             .iter()
             .map(|a| {
-                let unlocked = self
-                    .tickets
-                    .get(&(uid, a.id.clone()))
+                let unlocked = tickets
+                    .and_then(|apps| apps.get(&a.id))
                     .is_some_and(|t| t.expires > now);
                 let paths = a.paths.iter().map(|p| p.display().to_string()).collect();
                 let effective = a
@@ -345,13 +403,16 @@ impl State {
         let Some(user) = self.policy.users.get(&uid) else {
             return (DEFAULT_GRACE.as_secs(), false, false, 0);
         };
-        match user.apps.iter().find(|a| a.id == app) {
-            Some(entry) => (
-                entry.grace.as_secs(),
-                entry.autostart,
-                true,
-                entry.relock.as_secs(),
-            ),
+        match self.app_index.get(&uid).and_then(|apps| apps.get(app)) {
+            Some(&index) => {
+                let entry = &user.apps[index];
+                (
+                    entry.grace.as_secs(),
+                    entry.autostart,
+                    true,
+                    entry.relock.as_secs(),
+                )
+            }
             None => (user.global_grace.as_secs(), false, false, 0),
         }
     }
@@ -414,7 +475,15 @@ impl State {
     /// changed grace period applies to the next launch, and must not hide a
     /// window that is still in use (docs/subsystems/configuration.md).
     pub fn drop_ticket(&mut self, uid: u32, app: &str) -> bool {
-        self.tickets.remove(&(uid, app.to_string())).is_some()
+        let Some(apps) = self.tickets.get_mut(&uid) else {
+            return false;
+        };
+        let removed = apps.remove(app).is_some();
+        let empty = apps.is_empty();
+        if empty {
+            self.tickets.remove(&uid);
+        }
+        removed
     }
 
     /// Drop one app's ticket and window permission. Returns the app id when
@@ -427,10 +496,12 @@ impl State {
         if self.is_protected(uid, app) {
             *self
                 .app_revocations
-                .entry((uid, app.to_string()))
+                .entry(uid)
+                .or_default()
+                .entry(app.to_string())
                 .or_insert(0) += 1;
         }
-        let ticket = self.tickets.remove(&(uid, app.to_string())).is_some();
+        let ticket = self.drop_ticket(uid, app);
         let window = self
             .window_allowed
             .get_mut(&uid)
@@ -495,15 +566,11 @@ impl State {
         // A lock is a revocation even when there is nothing committed yet.
         // A prompt that started before it must not reopen the app later.
         *self.revocations.entry(uid).or_insert(0) += 1;
-        let mut cleared = Vec::new();
-        self.tickets.retain(|(u, app), _| {
-            if *u == uid {
-                cleared.push(app.clone());
-                false
-            } else {
-                true
-            }
-        });
+        let mut cleared: Vec<String> = self
+            .tickets
+            .remove(&uid)
+            .map(|apps| apps.into_keys().collect())
+            .unwrap_or_default();
         // A window can be allowed after its ticket was used up. It still has
         // to disappear when the user locks.
         for app in self.window_allowed.remove(&uid).unwrap_or_default() {
@@ -516,59 +583,75 @@ impl State {
 
     /// Answer an exec request for `file` made by process `pid` (docs/subsystems/launch-gate.md).
     pub fn decide(&mut self, procs: &impl Procs, file: FileId, pid: i32, now: Instant) -> Decision {
-        if !self.policy.covers(file) {
+        let Some(protecting) = self.file_apps.get(&file) else {
             return Decision::allow(Why::Unprotected);
-        }
+        };
         let Some(uid) = procs.uid(pid) else {
             return Decision::allow(Why::CallerGone);
         };
         // Several apps of one user may share a protected path (docs/subsystems/launch-gate.md).
         // They cannot be told apart at exec time, so any of them may allow.
-        let apps: Vec<(String, bool)> = match self.policy.users.get(&uid) {
-            Some(user) => user
-                .apps
-                .iter()
-                .filter(|a| a.files.contains(&file))
-                .map(|a| (a.id.clone(), a.autostart))
-                .collect(),
-            None => Vec::new(),
+        // Copy the refs into an inline list so the index borrow ends before
+        // instances and tickets are touched. A policy that shares one path
+        // between more than a handful of apps falls back to the heap.
+        const INLINE: usize = 4;
+        let count = protecting.iter().filter(|app| app.uid == uid).count();
+        let mut inline = [AppRef { uid: 0, app: 0 }; INLINE];
+        let mut spill = Vec::new();
+        let apps: &[AppRef] = if count <= INLINE {
+            let mut n = 0;
+            for app in protecting.iter().filter(|app| app.uid == uid) {
+                inline[n] = *app;
+                n += 1;
+            }
+            &inline[..n]
+        } else {
+            spill.extend(protecting.iter().filter(|app| app.uid == uid).copied());
+            &spill
         };
         if apps.is_empty() {
             return Decision::allow(Why::OtherUser);
         }
+        // Every file of every app is in the index, so the self-exec check
+        // does not scan 64 file lists per app.
         if let Some(exe) = procs.exe(pid)
-            && let Some((id, _)) = apps.iter().find(|(id, _)| {
-                self.policy
-                    .app(uid, id)
-                    .is_some_and(|app| app.files.contains(&exe))
-            })
+            && let Some(exe_apps) = self.file_apps.get(&exe)
+            && let Some(app) = apps.iter().find(|app| exe_apps.contains(app))
         {
-            return Decision::allow_app(uid, id, Why::SelfExec);
+            return Decision::allow_app(uid, &self.app_ref(*app).id, Why::SelfExec);
         }
         let chain = ancestors(procs, pid);
-        for (id, _) in &apps {
-            let key = (uid, id.clone());
-            if let Some(list) = self.instances.get_mut(&key) {
-                list.retain(|i| alive(procs, i));
-                if list.iter().any(|i| chain.contains(i)) {
-                    return Decision::allow_app(uid, id, Why::Instance);
-                }
+        for app in apps {
+            let id = &self.policy.users[&uid].apps[app.app].id;
+            let Some(list) = self
+                .instances
+                .get_mut(&uid)
+                .and_then(|apps| apps.get_mut(id))
+            else {
+                continue;
+            };
+            list.retain(|i| alive(procs, i));
+            if list.iter().any(|i| chain.contains(i)) {
+                return Decision::allow_app(uid, id, Why::Instance);
             }
         }
         let mut lost = Vec::new();
-        for (id, _) in &apps {
-            let key = (uid, id.clone());
-            match self.take_ticket(&key, now) {
+        for app in apps {
+            let app = *app;
+            let id = &self.policy.users[&uid].apps[app.app].id;
+            match take_ticket(&mut self.tickets, uid, id, now) {
                 TicketUse::Valid { one_shot } => {
-                    self.remember_instance(key, chain.first());
+                    let lost_id = one_shot.then(|| id.clone());
+                    let id = id.clone();
+                    self.remember_instance(uid, &id, chain.first());
                     // A ticket still authorizes the launch, so the app's
                     // window may show even if focus-loss hiding removed that
                     // permission while the ticket survived
                     // (docs/subsystems/window-management.md).
-                    self.allow_window(uid, id);
-                    let mut decision = Decision::allow_app(uid, id, Why::Ticket);
-                    if one_shot {
-                        lost.push(id.clone());
+                    self.allow_window(uid, &id);
+                    let mut decision = Decision::allow_app_owned(uid, id, Why::Ticket);
+                    if let Some(id) = lost_id {
+                        lost.push(id);
                     }
                     decision.lost_tickets = lost;
                     return decision;
@@ -577,20 +660,23 @@ impl State {
                 TicketUse::None => {}
             }
         }
-        let mut decision = if let Some(id) = self.autostart_app(&uid, &apps, procs, pid, now) {
-            let key = (uid, id.to_string());
-            self.remember_instance(key, chain.first());
+        let mut decision = if let Some(app) = self.autostart_app(uid, apps, procs, pid, now) {
+            let id = self.app_ref(app).id.clone();
+            self.remember_instance(uid, &id, chain.first());
             // The policy lets this launch through without a box, so its
             // window may show too.
-            self.allow_window(uid, id);
-            Decision::allow_app(uid, id, Why::Autostart)
+            self.allow_window(uid, &id);
+            Decision::allow_app_owned(uid, id, Why::Autostart)
         } else {
+            let first = self.app_ref(apps[0]);
+            let id = first.id.clone();
+            let revocation = self.revocation(uid, &first.id);
             Decision {
                 why: Why::NeedAuth,
-                auth: Some((uid, apps[0].0.clone())),
+                auth: Some((uid, id.clone())),
                 uid: Some(uid),
-                app: Some(apps[0].0.clone()),
-                revocation: Some(self.revocation(uid, &apps[0].0)),
+                app: Some(id),
+                revocation: Some(revocation),
                 lost_tickets: Vec::new(),
             }
         };
@@ -603,36 +689,36 @@ impl State {
     /// UI has to say. Several apps can share a protected path, so the unit
     /// name, not the first app in the list, decides which instance is
     /// registered.
-    fn autostart_app<'a>(
+    fn autostart_app(
         &self,
-        uid: &u32,
-        apps: &'a [(String, bool)],
+        uid: u32,
+        apps: &[AppRef],
         procs: &impl Procs,
         pid: i32,
         now: Instant,
-    ) -> Option<&'a str> {
-        if !self.policy.users.contains_key(uid) {
-            return None;
-        }
-        let start = self.session_start.get(uid)?;
+    ) -> Option<AppRef> {
+        let start = self.session_start.get(&uid)?;
         if now.saturating_duration_since(*start) >= AUTOSTART_WINDOW {
             return None;
         }
         let cgroup = procs.cgroup(pid)?;
-        apps.iter()
-            .find(|(id, autostart)| {
-                *autostart
-                    && cgroup.ends_with(&format!("/app-{}@autostart.service", unit_name_escape(id)))
-            })
-            .map(|(id, _)| id.as_str())
+        apps.iter().copied().find(|app| {
+            let entry = self.app_ref(*app);
+            entry.autostart && autostart_unit_matches(&cgroup, &entry.id)
+        })
     }
 
-    fn remember_instance(&mut self, key: Key, me: Option<&ProcId>) {
-        if let Some(me) = me {
-            let list = self.instances.entry(key).or_default();
+    fn remember_instance(&mut self, uid: u32, app: &str, me: Option<&ProcId>) {
+        let Some(me) = me else {
+            return;
+        };
+        let apps = self.instances.entry(uid).or_default();
+        if let Some(list) = apps.get_mut(app) {
             if !list.contains(me) {
                 list.push(*me);
             }
+        } else {
+            apps.insert(app.to_string(), vec![*me]);
         }
     }
 
@@ -647,7 +733,7 @@ impl State {
         }
         if let Some((_, start)) = procs.stat(pid) {
             let me = ProcId { pid, start };
-            self.remember_instance((uid, app.to_string()), Some(&me));
+            self.remember_instance(uid, app, Some(&me));
         }
     }
 
@@ -655,25 +741,9 @@ impl State {
     /// refused second launch must not stop a sandbox that is serving it.
     pub fn instance_alive(&self, uid: u32, app: &str, procs: &impl Procs) -> bool {
         self.instances
-            .get(&(uid, app.to_string()))
+            .get(&uid)
+            .and_then(|apps| apps.get(app))
             .is_some_and(|list| list.iter().any(|instance| alive(procs, instance)))
-    }
-
-    fn take_ticket(&mut self, key: &Key, now: Instant) -> TicketUse {
-        match self.tickets.get(key) {
-            Some(t) if t.expires > now => {
-                let one_shot = t.one_shot;
-                if one_shot {
-                    self.tickets.remove(key);
-                }
-                TicketUse::Valid { one_shot }
-            }
-            Some(_) => {
-                self.tickets.remove(key);
-                TicketUse::Expired
-            }
-            None => TicketUse::None,
-        }
     }
 
     /// Issue a ticket after a successful authentication. The grace period
@@ -701,7 +771,8 @@ impl State {
     ) -> Option<Duration> {
         let (grace, wait) = {
             let user = self.policy.users.get(&uid)?;
-            let entry = user.apps.iter().find(|a| a.id == app)?;
+            let index = *self.app_index.get(&uid)?.get(app)?;
+            let entry = user.apps.get(index)?;
             (entry.grace, user.prompt_timeout)
         };
         let ticket = if grace.is_zero() {
@@ -724,7 +795,10 @@ impl State {
             })
         };
         if let Some(ticket) = ticket {
-            self.tickets.insert((uid, app.to_string()), ticket);
+            self.tickets
+                .entry(uid)
+                .or_default()
+                .insert(app.to_string(), ticket);
         }
         // The authentication was for this app, so its windows may show even
         // after a zero-grace ticket is used up.
@@ -734,7 +808,8 @@ impl State {
 
     pub fn has_ticket(&self, uid: u32, app: &str, now: Instant) -> bool {
         self.tickets
-            .get(&(uid, app.to_string()))
+            .get(&uid)
+            .and_then(|apps| apps.get(app))
             .is_some_and(|t| t.expires > now)
     }
 
@@ -743,7 +818,8 @@ impl State {
     #[cfg(feature = "model")]
     pub fn model_ticket(&self, uid: u32, app: &str) -> Option<(Instant, bool)> {
         self.tickets
-            .get(&(uid, app.to_string()))
+            .get(&uid)
+            .and_then(|apps| apps.get(app))
             .map(|ticket| (ticket.expires, ticket.one_shot))
     }
 
@@ -752,7 +828,8 @@ impl State {
     #[cfg(feature = "model")]
     pub fn model_instances(&self, uid: u32, app: &str) -> Vec<(i32, u64)> {
         self.instances
-            .get(&(uid, app.to_string()))
+            .get(&uid)
+            .and_then(|apps| apps.get(app))
             .map(|list| {
                 list.iter()
                     .map(|instance| (instance.pid, instance.start))
@@ -766,20 +843,92 @@ impl State {
     /// session agent.
     pub fn prune(&mut self, procs: &impl Procs, now: Instant) -> Vec<(u32, String)> {
         let mut expired = Vec::new();
-        self.tickets.retain(|(uid, app), t| {
-            if t.expires > now {
-                true
-            } else {
-                expired.push((*uid, app.clone()));
-                false
-            }
+        self.tickets.retain(|uid, apps| {
+            apps.retain(|app, ticket| {
+                if ticket.expires > now {
+                    true
+                } else {
+                    expired.push((*uid, app.clone()));
+                    false
+                }
+            });
+            !apps.is_empty()
         });
-        self.instances.retain(|_, list| {
-            list.retain(|i| alive(procs, i));
-            !list.is_empty()
+        self.instances.retain(|_, apps| {
+            apps.retain(|_, list| {
+                list.retain(|i| alive(procs, i));
+                !list.is_empty()
+            });
+            !apps.is_empty()
         });
         expired
     }
+}
+
+/// Consume a matching ticket. A free function over the ticket map so the
+/// caller can hold an app id borrowed from the policy at the same time.
+fn take_ticket(
+    tickets: &mut HashMap<u32, HashMap<String, Ticket>>,
+    uid: u32,
+    app: &str,
+    now: Instant,
+) -> TicketUse {
+    let Some(apps) = tickets.get_mut(&uid) else {
+        return TicketUse::None;
+    };
+    match apps.get(app) {
+        Some(t) if t.expires > now => {
+            let one_shot = t.one_shot;
+            if one_shot {
+                apps.remove(app);
+            }
+            TicketUse::Valid { one_shot }
+        }
+        Some(_) => {
+            apps.remove(app);
+            TicketUse::Expired
+        }
+        None => TicketUse::None,
+    }
+}
+
+/// Whether `cgroup` ends in the autostart unit of `id`. The escaped unit
+/// name is built into a stack buffer, so the common decision path does not
+/// allocate for it.
+fn autostart_unit_matches(cgroup: &str, id: &str) -> bool {
+    const SUFFIX: &[u8] = b"/app-";
+    let Some(unit) = cgroup.strip_suffix("@autostart.service") else {
+        return false;
+    };
+    let mut expected = [0u8; 512];
+    expected[..SUFFIX.len()].copy_from_slice(SUFFIX);
+    let Some(len) = escape_unit_into(id, &mut expected[SUFFIX.len()..]) else {
+        return cgroup.ends_with(&format!("/app-{}@autostart.service", unit_name_escape(id)));
+    };
+    unit.as_bytes().ends_with(&expected[..SUFFIX.len() + len])
+}
+
+/// systemd's escape rules for a unit name segment, written into `out`.
+/// Returns `None` when the buffer is too small.
+fn escape_unit_into(id: &str, out: &mut [u8]) -> Option<usize> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut len = 0;
+    for (i, b) in id.bytes().enumerate() {
+        let plain = b.is_ascii_alphanumeric() || matches!(b, b':' | b'_') || (b == b'.' && i > 0);
+        if plain {
+            *out.get_mut(len)? = b;
+            len += 1;
+        } else if b == b'/' {
+            *out.get_mut(len)? = b'-';
+            len += 1;
+        } else {
+            let hex = [HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xf)]];
+            out.get_mut(len..len + 4)?
+                .copy_from_slice(&[b'\\', b'x', hex[0], hex[1]]);
+            len += 4;
+        }
+    }
+    Some(len)
 }
 
 /// systemd's unit name escaping, which is how a desktop id appears inside
@@ -787,6 +936,8 @@ impl State {
 /// `firefox\x2dnightly`. Everything but ASCII alphanumerics, ':', '_' and '.'
 /// is written as `\xXX`, and so is a leading '.'.
 fn unit_name_escape(id: &str) -> String {
+    use std::fmt::Write;
+
     let mut out = String::with_capacity(id.len());
     for (i, b) in id.bytes().enumerate() {
         let plain = b.is_ascii_alphanumeric() || matches!(b, b':' | b'_') || (b == b'.' && i > 0);
@@ -795,7 +946,7 @@ fn unit_name_escape(id: &str) -> String {
         } else if b == b'/' {
             out.push('-');
         } else {
-            out.push_str(&format!("\\x{b:02x}"));
+            let _ = write!(out, "\\x{b:02x}");
         }
     }
     out
@@ -807,15 +958,36 @@ fn alive(procs: &impl Procs, id: &ProcId) -> bool {
         .is_some_and(|(_, start)| start == id.start)
 }
 
-/// The process itself followed by its ancestors, nearest first.
-fn ancestors(procs: &impl Procs, pid: i32) -> Vec<ProcId> {
-    let mut chain = Vec::new();
+/// The process itself followed by its ancestors, nearest first. Kept on the
+/// stack: `decide` runs for every exec and a heap vector would allocate on
+/// each one.
+struct Chain {
+    procs: [ProcId; MAX_ANCESTORS],
+    len: usize,
+}
+
+impl Chain {
+    fn contains(&self, id: &ProcId) -> bool {
+        self.procs[..self.len].contains(id)
+    }
+
+    fn first(&self) -> Option<&ProcId> {
+        (self.len > 0).then(|| &self.procs[0])
+    }
+}
+
+fn ancestors(procs: &impl Procs, pid: i32) -> Chain {
+    let mut chain = Chain {
+        procs: [ProcId { pid: 0, start: 0 }; MAX_ANCESTORS],
+        len: 0,
+    };
     let mut cur = pid;
-    while cur > 1 && chain.len() < MAX_ANCESTORS {
+    while cur > 1 && chain.len < MAX_ANCESTORS {
         let Some((ppid, start)) = procs.stat(cur) else {
             break;
         };
-        chain.push(ProcId { pid: cur, start });
+        chain.procs[chain.len] = ProcId { pid: cur, start };
+        chain.len += 1;
         cur = ppid;
     }
     chain
@@ -1248,7 +1420,11 @@ mod tests {
         let t0 = Instant::now();
         s.grant(UID, "twin-b", t0);
         assert_eq!(s.decide(&procs(), SHARED, 200, t0).why, Why::Ticket);
-        assert!(s.instances.contains_key(&(UID, "twin-b".to_string())));
+        assert!(
+            s.instances
+                .get(&UID)
+                .is_some_and(|apps| apps.contains_key("twin-b"))
+        );
     }
 
     #[test]

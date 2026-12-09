@@ -205,9 +205,9 @@ type UserState = (HashSet<(u32, String)>, HashSet<(u32, String)>);
 fn user_state(state: &State, uid: u32) -> UserState {
     let tickets = state
         .tickets
-        .keys()
-        .filter(|(owner, _)| *owner == uid)
-        .cloned()
+        .get(&uid)
+        .into_iter()
+        .flat_map(|apps| apps.keys().map(|app| (uid, app.clone())))
         .collect();
     let windows = state
         .window_allowed
@@ -342,9 +342,11 @@ proptest! {
         };
         let expected: HashSet<String> = state
             .tickets
-            .keys()
-            .filter(|(uid, app)| *uid == UID && targeted(app))
-            .map(|(_, app)| app.clone())
+            .get(&UID)
+            .into_iter()
+            .flat_map(|apps| apps.keys())
+            .filter(|app| targeted(app))
+            .cloned()
             .chain(
                 state
                     .window_allowed
@@ -820,17 +822,21 @@ fn apply_step(
 }
 
 fn check_state_invariants(state: &State) -> Result<(), TestCaseError> {
-    for key in state.tickets.keys() {
-        prop_assert!(
-            state.policy.app(key.0, &key.1).is_some(),
-            "ticket left for unprotected {key:?}"
-        );
+    for (uid, apps) in &state.tickets {
+        for app in apps.keys() {
+            prop_assert!(
+                state.policy.app(*uid, app).is_some(),
+                "ticket left for unprotected {app:?} of {uid}"
+            );
+        }
     }
-    for key in state.instances.keys() {
-        prop_assert!(
-            state.policy.app(key.0, &key.1).is_some(),
-            "instance left for unprotected {key:?}"
-        );
+    for (uid, apps) in &state.instances {
+        for app in apps.keys() {
+            prop_assert!(
+                state.policy.app(*uid, app).is_some(),
+                "instance left for unprotected {app:?} of {uid}"
+            );
+        }
     }
     for (uid, apps) in &state.window_allowed {
         prop_assert!(!apps.is_empty(), "empty window set for {uid}");
@@ -854,7 +860,14 @@ struct Revocations {
 fn revocations(state: &State) -> Revocations {
     Revocations {
         users: state.revocations.clone(),
-        apps: state.app_revocations.clone(),
+        apps: state
+            .app_revocations
+            .iter()
+            .flat_map(|(uid, apps)| {
+                apps.iter()
+                    .map(move |(app, generation)| ((*uid, app.clone()), *generation))
+            })
+            .collect(),
         settings: state.settings_revocations.clone(),
     }
 }
