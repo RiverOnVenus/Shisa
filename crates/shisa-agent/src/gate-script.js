@@ -94,6 +94,8 @@ let retryAt = 0;
 let requestedForeground = "";
 let inventorySequence = 0;
 let lastSnapshot;
+let lastMediaWindows = "";
+let mediaSequence = 0;
 let applyingState = false;
 let pendingActivation = "";
 // The protected apps that had at least one window at the previous pass. A
@@ -165,6 +167,40 @@ function reportHiddenWindows() {
         (Array.isArray(accepted) && accepted[0] === true)
       )
         lastSnapshot = report;
+    },
+  );
+}
+
+function reportMediaWindows(windows) {
+  const owners = new Map();
+  for (const window of windows) {
+    const app = appOf(window);
+    if (!Number.isSafeInteger(window.pid) || window.pid <= 0)
+      continue;
+    const owner = PROTECTED.includes(app) ? app : "";
+    if (!owners.has(window.pid)) owners.set(window.pid, new Set());
+    if (owner) owners.get(window.pid).add(owner);
+  }
+  const snapshot = JSON.stringify(
+    Array.from(owners, ([pid, apps]) =>
+      [pid, apps.size === 1 ? apps.values().next().value : ""],
+    ).sort((left, right) => left[0] - right[0]),
+  );
+  const report = JSON.stringify([generation, snapshot]);
+  if (report === lastMediaWindows) return;
+  const sequence = ++mediaSequence;
+  callDBus(
+    SERVICE,
+    PATH,
+    IFACE,
+    "MediaWindows",
+    String(generation),
+    String(sequence),
+    snapshot,
+    function (accepted) {
+      if (sequence === mediaSequence &&
+          (accepted === true || (Array.isArray(accepted) && accepted[0] === true)))
+        lastMediaWindows = report;
     },
   );
 }
@@ -416,6 +452,7 @@ function reconcile(foreground) {
     function () {},
   );
   reportHiddenWindows();
+  reportMediaWindows(windows);
 }
 function watchIdentity(w) {
   // A dialog can acquire its parent or app id after windowAdded. Its own
@@ -545,6 +582,7 @@ timer.timeout.connect(function () {
       flushReports();
       syncFocus(workspace.activeWindow);
       reportHiddenWindows();
+      reportMediaWindows(workspace.windowList());
       return;
     }
     requestedForeground = foreground;

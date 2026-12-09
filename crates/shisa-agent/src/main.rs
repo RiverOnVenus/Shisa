@@ -31,6 +31,7 @@ use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::message::Type;
 
+mod media;
 mod notifications;
 mod portable;
 mod window;
@@ -909,6 +910,9 @@ fn main() -> std::process::ExitCode {
     {
         *gate.lock().unwrap() = window::Gate::new(kwin, ready);
     }
+    if service.is_some() {
+        media::start();
+    }
     let _session = service;
 
     // A window that lost focus longer than its app's delay is hidden
@@ -1190,7 +1194,10 @@ fn refresh(
         gate,
         tracker,
         (ticket_sync, refresh_sync),
-        |read, protected, allowed| notifications::sync(read, protected, allowed, manager),
+        |read, protected, allowed| {
+            media::publish(read, protected, allowed);
+            notifications::sync(read, protected, allowed, manager);
+        },
     );
 }
 
@@ -1651,6 +1658,7 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
         let conn = Connection::system().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
         restore_with(app, &manager, gate, |read, protected, allowed| {
+            media::publish(read, protected, allowed);
             notifications::sync(read, protected, allowed, &manager)
         })
     })();
