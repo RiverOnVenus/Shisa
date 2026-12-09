@@ -71,6 +71,18 @@ fn portable_body(id: &str, target: &Path, overlay: bool) -> String {
     )
 }
 
+/// A desktop entry that starts `portable` with `id`'s Portable config.
+fn portable_app(fx: &Fixture, portable: &Path, id: &str) {
+    app(
+        fx,
+        id,
+        &format!(
+            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF={id} {}\n",
+            portable.display()
+        ),
+    );
+}
+
 #[test]
 fn absolute_and_path_commands() {
     let fx = fixture("basic");
@@ -655,14 +667,7 @@ fn a_portable_bare_target_prefers_the_app_bin_layer() {
         "com.example.app",
         "[metadata]\nappID = \"com.example.app\"\n[exec]\ntarget = \"run-app\"\noverlay = true\n",
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     assert_eq!(
         resolve("com.example.app", &fx.env).unwrap().paths,
         vec![fs::canonicalize(&overlay).unwrap()]
@@ -684,14 +689,7 @@ fn a_portable_private_entry_shadows_path_even_without_an_exec_bit() {
         "com.example.app",
         "[metadata]\nappID = \"com.example.app\"\n[exec]\ntarget = \"run-app\"\noverlay = true\n",
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     let resolved = resolve("com.example.app", &fx.env).unwrap();
     assert!(resolved.paths.is_empty());
     assert_eq!(
@@ -712,14 +710,7 @@ fn an_absolute_target_under_usr_bin_uses_the_portable_overlay() {
         "com.example.app",
         &portable_body("com.example.app", Path::new("/usr/bin/run-app"), true),
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     assert_eq!(
         resolve("com.example.app", &fx.env).unwrap().paths,
         vec![fs::canonicalize(&private).unwrap()]
@@ -738,14 +729,7 @@ fn a_portable_bare_target_without_overlay_uses_path() {
         "com.example.app",
         "[metadata]\nappID = \"com.example.app\"\n[exec]\ntarget = \"run-app\"\noverlay = false\n",
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     assert_eq!(
         resolve("com.example.app", &fx.env).unwrap().paths,
         vec![fs::canonicalize(&target).unwrap()]
@@ -764,14 +748,7 @@ fn a_portable_app_id_cannot_leave_the_info_directory() {
         "com.example.app",
         "[metadata]\nappID = \"../escape\"\n[exec]\ntarget = \"run-app\"\noverlay = true\n",
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     let resolved = resolve("com.example.app", &fx.env).unwrap();
     assert!(resolved.paths.is_empty());
     assert_eq!(
@@ -790,14 +767,7 @@ fn a_portable_target_that_is_the_runtime_is_not_marked() {
         "com.example.app",
         &portable_body("com.example.app", &portable, false),
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     let resolved = resolve("com.example.app", &fx.env).unwrap();
     assert!(resolved.paths.is_empty());
     assert_eq!(
@@ -824,14 +794,7 @@ fn a_portable_user_config_shadows_the_system_config() {
         "com.example.app",
         &portable_body("com.example.app", &system_target, false),
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     assert_eq!(
         resolve("com.example.app", &fx.env).unwrap().paths,
         vec![fs::canonicalize(&user_target).unwrap()]
@@ -850,14 +813,7 @@ fn a_broken_portable_user_config_does_not_fall_back_to_system() {
         "com.example.app",
         &portable_body("com.example.app", &system_target, false),
     );
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     let resolved = resolve("com.example.app", &fx.env).unwrap();
     assert!(resolved.paths.is_empty());
     assert_eq!(
@@ -870,14 +826,7 @@ fn a_broken_portable_user_config_does_not_fall_back_to_system() {
 fn a_missing_portable_target_is_a_note() {
     let fx = fixture("portable-missing");
     let portable = binary(&fx, "portable");
-    app(
-        &fx,
-        "com.example.app",
-        &format!(
-            "[Desktop Entry]\nName=Example\nExec=env PORTABLE_CONF=com.example.app {}\n",
-            portable.display()
-        ),
-    );
+    portable_app(&fx, &portable, "com.example.app");
     let resolved = resolve("com.example.app", &fx.env).unwrap();
     assert!(resolved.paths.is_empty());
     assert_eq!(
@@ -893,14 +842,7 @@ fn portable_entries_do_not_share_the_runtime_binary() {
     for id in ["app.one", "app.two"] {
         let target = binary(&fx, &format!("{id}-target"));
         portable_config(&fx, 1, id, &portable_body(id, &target, false));
-        app(
-            &fx,
-            id,
-            &format!(
-                "[Desktop Entry]\nName=X\nExec=env PORTABLE_CONF={id} {}\n",
-                portable.display()
-            ),
-        );
+        portable_app(&fx, &portable, id);
     }
     for id in ["app.one", "app.two"] {
         let resolved = resolve(id, &fx.env).unwrap();

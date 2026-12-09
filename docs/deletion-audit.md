@@ -79,6 +79,37 @@ These were inspected and left in place:
   snapshot are written and read by the current agent. They recover a crash,
   not an older format, so they stay.
 
+## Follow-up: modules added after 2026-12-01
+
+A second pass on 2026-12-09 looked at the code added after the first audit:
+the report and redaction module, the tray restore path and its KWin script
+changes, the Flatpak parser split, the Portable cleanup module, and the race
+tests. The pass also searched all Rust files for repeated normalized blocks
+of eight lines or more.
+
+- **Dead code.** Every function in those modules has a caller or a test. No
+  `#[allow(dead_code)]`, `TODO`, or `FIXME` exists in them, and Clippy is
+  clean with `--all-targets`.
+- **Flatpak parsing.** `flatpak_entry` walked the `flatpak run` arguments once
+  for the app id and again for the flags. Both now come from one walk
+  (`flatpak_run_options`). The path-safety checks for the metadata command and
+  for `--command` repeated the resolver's `normal_relative` and
+  `single_component`; they now call those helpers. The accepted and rejected
+  values are unchanged, including the `current/active` and metadata
+  comparisons.
+- **Portable test entries.** The desktop resolver tests built the same
+  `PORTABLE_CONF` desktop entry eleven times. Ten now use a `portable_app`
+  helper. The desktop entry name is not read by the resolver, and the
+  assertions cover ids, paths, and notes.
+
+The pass removed 59 lines net: 58 from the desktop test table and 1 from the
+Flatpak module. The policy index work in the same change adds 189 lines net,
+so the whole change is 130 lines net larger. The deletion is about 0.2% of
+`crates/**/*.rs`, not a single-digit percentage of the whole tree. The newer modules are about 1,500 lines and each part is
+used: the report collection, the ticket and polkit restore path, the Flatpak
+branch and command confirmation, the coalescing Portable worker, and the race
+tests all cover a behavior that no shorter code would preserve.
+
 ## Conclusion
 
 The measured safe deletion is about 0.8% of the Rust sources, not 10 to 15%.
