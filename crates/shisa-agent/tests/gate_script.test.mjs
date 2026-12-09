@@ -139,6 +139,13 @@ test("the media inventory reports background PIDs and retries a rejected snapsho
     [[101, ""], [102, "other"], [103, ""]]);
 });
 
+test("an unprotected window sharing a PID prevents media attribution", () => {
+  const hidden = makeWindow("app", "app", 101);
+  const unrelated = makeWindow("unprotected", "unprotected", 101);
+  const env = boot({ locked: ["app"], windows: [hidden, unrelated] });
+  assert.deepEqual(JSON.parse(methodCalls(env, "MediaWindows")[0][6]), [[101, ""]]);
+});
+
 test("a locked app's window is concealed in every surface", () => {
   const window = makeWindow("org.kde.kate", "kate");
   const env = boot({ locked: ["org.kde.kate"], windows: [window] });

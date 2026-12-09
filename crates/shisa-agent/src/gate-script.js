@@ -179,7 +179,7 @@ function reportMediaWindows(windows) {
       continue;
     const owner = PROTECTED.includes(app) ? app : "";
     if (!owners.has(window.pid)) owners.set(window.pid, new Set());
-    if (owner) owners.get(window.pid).add(owner);
+    owners.get(window.pid).add(owner);
   }
   const snapshot = JSON.stringify(
     Array.from(owners, ([pid, apps]) =>
