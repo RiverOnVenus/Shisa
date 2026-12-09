@@ -90,7 +90,7 @@ fn flatpak_options<'a>(
 }
 
 pub(super) fn flatpak_id(args: &[String]) -> Option<String> {
-    let id = flatpak_options(args, |_, _| {})?;
+    let (id, _) = flatpak_run_options(args)?;
     valid_flatpak_id(id).then(|| id.to_owned())
 }
 
@@ -120,19 +120,28 @@ struct FlatpakFlags {
     system: bool,
 }
 
-fn flatpak_flags(args: &[String]) -> FlatpakFlags {
+impl FlatpakFlags {
+    fn set(&mut self, name: &str, value: Option<&str>) {
+        match name {
+            "--branch" => self.branch = value.map(str::to_owned),
+            "--arch" => self.arch = value.map(str::to_owned),
+            "--command" => self.command = value.map(str::to_owned),
+            "--installation" => self.installation = value.map(str::to_owned),
+            "--app-path" => self.app_path = value.map(str::to_owned),
+            "--user" => self.user = true,
+            "--system" => self.system = true,
+            _ => {}
+        }
+    }
+}
+
+/// The application id and the options of a `flatpak run` command line, taken
+/// in one walk. `flatpak_id` and `flatpak_entry` both need them, and a second
+/// walk would parse the same words again.
+fn flatpak_run_options(args: &[String]) -> Option<(&str, FlatpakFlags)> {
     let mut flags = FlatpakFlags::default();
-    flatpak_options(args, |name, value| match name {
-        "--branch" => flags.branch = value.map(str::to_owned),
-        "--arch" => flags.arch = value.map(str::to_owned),
-        "--command" => flags.command = value.map(str::to_owned),
-        "--installation" => flags.installation = value.map(str::to_owned),
-        "--app-path" => flags.app_path = value.map(str::to_owned),
-        "--user" => flags.user = true,
-        "--system" => flags.system = true,
-        _ => {}
-    });
-    flags
+    let id = flatpak_options(args, |name, value| flags.set(name, value))?;
+    Some((id, flags))
 }
 
 /// The entry an Exec line names and whether the default deployment is the
@@ -148,10 +157,13 @@ pub(super) enum FlatpakEntry {
 }
 
 pub(super) fn flatpak_entry(args: &[String], env: &Env) -> FlatpakEntry {
-    let Some(id) = flatpak_id(args) else {
+    let Some((id, flags)) = flatpak_run_options(args) else {
         return FlatpakEntry::Missing;
     };
-    let flags = flatpak_flags(args);
+    if !valid_flatpak_id(id) {
+        return FlatpakEntry::Missing;
+    }
+    let id = id.to_owned();
     // A named installation and an explicit app path select something the
     // default roots and `current/active` do not describe. The first default
     // entry is still returned so an app can be protected and edited by hand.
@@ -177,18 +189,13 @@ pub(super) fn flatpak_entry(args: &[String], env: &Env) -> FlatpakEntry {
         };
         // The metadata is user-writable. The command names a file inside the
         // deployment, never an absolute or escaping path.
-        let command_path = Path::new(&command);
-        if command_path.is_absolute()
-            || command_path
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
+        let Some(command_path) = super::normal_relative(Path::new(&command)) else {
             continue;
-        }
+        };
         let bin_dir = base.join("files/bin");
         let (Ok(real_bin), Ok(real_entry)) = (
             fs::canonicalize(&bin_dir),
-            fs::canonicalize(bin_dir.join(command_path)),
+            fs::canonicalize(bin_dir.join(&command_path)),
         ) else {
             continue;
         };
@@ -198,7 +205,7 @@ pub(super) fn flatpak_entry(args: &[String], env: &Env) -> FlatpakEntry {
         // Not canonicalized on purpose: `current/active` points at the
         // deployed commit, and the canonical path dies with the next update.
         // The mark follows the links, so a reload finds the new binary.
-        let entry = bin_dir.join(command_path);
+        let entry = bin_dir.join(&command_path);
         if outside
             || !flatpak_confirmed(&flags, &app.join("current"), &base.join("files"), &command)
         {
@@ -257,17 +264,9 @@ fn flatpak_confirmed(flags: &FlatpakFlags, current: &Path, files: &Path, command
 /// sandbox PATH.
 fn flatpak_command_path(command: &str, files: &Path) -> Option<PathBuf> {
     if let Some(rest) = command.strip_prefix("/app/") {
-        let rest = Path::new(rest);
-        if rest.is_absolute()
-            || rest
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            return None;
-        }
-        return Some(files.join(rest));
+        return Some(files.join(super::normal_relative(Path::new(rest))?));
     }
-    if command.starts_with('/') || command.contains('/') {
+    if !super::single_component(command) {
         return None;
     }
     Some(files.join("bin").join(command))
