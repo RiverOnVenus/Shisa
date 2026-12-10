@@ -62,6 +62,8 @@ Plasma 6.8.3 was probed in a live Wayland session and its `libnotificationmanage
 - A notification is matched by its `desktop-entry` hint. Without one, Plasma resolves the sender only from a Flatpak's `/.flatpak-info` or a `BAMF_DESKTOP_FILE_HINT` in the sender's environment. Plasma writes `Seen=true` into an app's group only after it resolved the app, so that key shows which apps can be matched. 64Gram, WeChat, and Motrix had it on the test machine.
 - The history applet sets `ignoreBlacklistDuringInhibition`, so notifications that arrive during Do Not Disturb stay in the history regardless of `ShowInHistory`.
 
+The settings page and `shisa status` show the matching status for each protected app, including when notification hiding is off. They read `Seen=true` under the exact `[Applications][<app id>]` group. This records a past match. If the record is missing or cannot be read, matching is unconfirmed and notifications may remain visible. The settings page reads it again when the app page reloads.
+
 ### Coverage limits
 
 - A notification that Plasma cannot match to the app stays visible. Plasma trusts the sender's `desktop-entry` hint, so a notification that names another app is filtered by that app's switches.

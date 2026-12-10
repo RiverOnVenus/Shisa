@@ -14,6 +14,7 @@ use shisa_core::dbus::{
     AppRow, BUS_NAME, DiagRow, LOCK_UNCONFIRMED, LaunchRow, LockReport, ManagerProxy, lock_status,
 };
 use shisa_core::i18n::{self, Language};
+use shisa_core::plasma_notifications;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -351,9 +352,14 @@ async fn app_config(links: State<'_, Links>, app_id: String) -> R<(u64, bool, bo
     manager.app_config(&app_id).await.map_err(err)
 }
 
-/// The app's notification mode: off, with_windows, or always.
+#[derive(serde::Serialize)]
+struct NotificationSettings {
+    mode: &'static str,
+    recognized: bool,
+}
+
 #[tauri::command]
-async fn notification_mode(links: State<'_, Links>, app_id: String) -> R<Option<String>> {
+async fn notification_settings(links: State<'_, Links>, app_id: String) -> R<NotificationSettings> {
     let conn = links.system().await?;
     let manager = ManagerProxy::new(&conn).await.map_err(err)?;
     let apps = manager.notification_hiding().await.map_err(err)?;
@@ -362,7 +368,12 @@ async fn notification_mode(links: State<'_, Links>, app_id: String) -> R<Option<
         .find(|(id, _)| id == &app_id)
         .map(|(_, always)| if *always { "always" } else { "with_windows" })
         .unwrap_or("off");
-    Ok(Some(mode.to_owned()))
+    let recognized = tauri::async_runtime::spawn_blocking(move || {
+        plasma_notifications::recognized_apps().contains(&app_id)
+    })
+    .await
+    .unwrap_or_default();
+    Ok(NotificationSettings { mode, recognized })
 }
 
 #[tauri::command]
@@ -982,7 +993,7 @@ fn main() {
             set_grace,
             set_autostart,
             set_relock,
-            notification_mode,
+            notification_settings,
             set_notification_mode,
             notification_status,
             undo_file_changes,

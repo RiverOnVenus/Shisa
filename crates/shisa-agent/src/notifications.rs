@@ -13,9 +13,10 @@ use std::sync::{LazyLock, Mutex};
 
 use serde::Serialize;
 use shisa_core::dbus::ManagerProxyBlocking;
+use shisa_core::plasma_notifications::{Groups, plain_group_name};
 use tracing::{debug, warn};
 
-use plasma::{ConfigLock, Edits, Groups, Image, Plasma};
+use plasma::{ConfigLock, Edits, Image, Plasma};
 use state::{Apps, Journal, Original, PendingHide};
 
 const KEYS: [&str; 3] = ["ShowPopups", "ShowInHistory", "ShowBadges"];
@@ -399,10 +400,6 @@ fn has_variant(group: &BTreeMap<String, String>, key: &str) -> bool {
             .strip_prefix(key)
             .is_some_and(|suffix| suffix.starts_with('['))
     })
-}
-
-fn plain_group_name(app: &str) -> bool {
-    !app.is_empty() && !app.contains(['[', ']', '\\']) && !app.chars().any(char::is_control)
 }
 
 fn xdg_home(variable: &str, fallback: &str) -> io::Result<PathBuf> {

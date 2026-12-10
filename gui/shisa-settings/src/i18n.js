@@ -147,7 +147,9 @@ const zh = {
   "app.notifications.mode.off": "不隐藏",
   "app.notifications.mode.withWindows": "随窗口",
   "app.notifications.mode.always": "始终",
-  "app.notifications.help": "控制这个应用的通知弹窗、通知历史和任务栏角标。",
+  "app.notifications.recognized": "Plasma 已识别",
+  "app.notifications.unconfirmed": "尚未确认可匹配，通知可能无法隐藏",
+  "app.notifications.help": "控制 Plasma 匹配到此应用的通知弹窗、通知历史和任务栏角标。",
   "app.notifications.note.withWindows":
     "只在窗口被隐藏时隐藏，窗口恢复后通知会重新出现。",
   "app.notifications.note.always":
@@ -390,8 +392,10 @@ const en = {
   "app.notifications.mode.off": "Off",
   "app.notifications.mode.withWindows": "With windows",
   "app.notifications.mode.always": "Always",
+  "app.notifications.recognized": "Recognized by Plasma",
+  "app.notifications.unconfirmed": "Matching unconfirmed. Notifications may remain visible.",
   "app.notifications.help":
-    "Controls this app's notification popups, history entries and taskbar badges.",
+    "Controls popups, history entries and taskbar badges for notifications Plasma matches to this app.",
   "app.notifications.note.withWindows":
     "Hidden only while the windows are hidden. They reappear when the windows are restored.",
   "app.notifications.note.always":

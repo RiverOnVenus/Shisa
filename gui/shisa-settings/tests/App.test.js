@@ -17,6 +17,7 @@ const { calls, languageWrites, state } = vi.hoisted(() => ({
     listReads: [],
     configReads: [],
     notificationMode: "off",
+    recognizedNotifications: false,
     clipboardOnLock: false,
     notificationStatus: null,
     notificationRestoreError: null,
@@ -45,7 +46,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         "list_installed",
         "list_apps",
         "app_config",
-        "notification_mode",
+        "notification_settings",
         "resolve_app",
         "global_config",
         "clipboard_on_lock",
@@ -69,8 +70,12 @@ vi.mock("@tauri-apps/api/core", () => ({
         return args.appId === "org.kde.dolphin"
           ? [300, false, false, 0]
           : [300, false, true, 0];
-      case "notification_mode":
-        return state.notificationMode;
+      case "notification_settings":
+        if (state.notificationMode === null) throw "Unknown method";
+        return {
+          mode: state.notificationMode,
+          recognized: state.recognizedNotifications,
+        };
       case "set_notification_mode":
         state.notificationMode = args.mode;
         return null;
@@ -161,6 +166,7 @@ beforeEach(() => {
   state.listReads = [];
   state.configReads = [];
   state.notificationMode = "off";
+  state.recognizedNotifications = false;
   state.clipboardOnLock = false;
   state.notificationStatus = null;
   state.notificationRestoreError = null;
@@ -785,8 +791,12 @@ test("the notification control selects Off, With windows, or Always", async () =
   );
   expect(pressed("Off")).toBe("true");
   expect(helpButton()).toBeNull();
+  expect(document.querySelector(".notification-pref .sub").textContent).toContain(
+    "Matching unconfirmed. Notifications may remain visible.",
+  );
   expect(document.body.textContent).not.toContain("during Do Not Disturb");
 
+  state.recognizedNotifications = true;
   button("With windows").click();
   await vi.waitFor(() =>
     expect(calls).toContainEqual([
@@ -796,6 +806,9 @@ test("the notification control selects Off, With windows, or Always", async () =
   );
   await vi.waitFor(() => expect(pressed("With windows")).toBe("true"));
   await vi.waitFor(() => expect(helpButton()).not.toBeNull());
+  expect(document.querySelector(".notification-pref .sub").textContent).toContain(
+    "Recognized by Plasma",
+  );
   expect(document.body.textContent).toContain(
     "Hidden only while the windows are hidden",
   );
