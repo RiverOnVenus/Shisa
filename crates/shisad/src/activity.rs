@@ -52,13 +52,48 @@ struct Counts {
     denied: u64,
 }
 
+struct PendingLaunch {
+    uid: u32,
+    app: String,
+    /// Global-lock generation when this request began waiting. A lock that
+    /// starts after this point bumps the user's generation, so a pre-lock
+    /// prompt revoked or cancelled by the lock is not reported as an attempt
+    /// after that lock.
+    lock_generation: u64,
+}
+
+#[derive(Default)]
+struct SinceLock {
+    generation: u64,
+    count: u64,
+    apps: Vec<String>,
+}
+
+impl SinceLock {
+    fn note_refusal(&mut self, app: &str) {
+        self.count += 1;
+        if self.apps.len() < KEEP && !self.apps.iter().any(|existing| existing == app) {
+            self.apps.push(app.to_string());
+        }
+    }
+}
+
+fn is_refusal(kind: &str) -> bool {
+    !matches!(
+        kind,
+        ASKED | GRANTED | TICKET | INSTANCE | AUTOSTART | SELF_EXEC
+    )
+}
+
 #[derive(Default)]
 struct Inner {
     entries: HashMap<u32, VecDeque<Launch>>,
     counts: HashMap<u32, Counts>,
-    // A pending group can outlive its display row. Keep its owner until the
-    // first answer so the lifetime totals survive eviction and duplicate replies.
-    pending: HashMap<u64, u32>,
+    // A pending group can outlive its display row. Keep its owner, app and
+    // lock generation until the first answer so lifetime totals and post-lock
+    // refusal summaries survive eviction and duplicate replies.
+    pending: HashMap<u64, PendingLaunch>,
+    since_lock: HashMap<u32, SinceLock>,
 }
 
 #[derive(Default)]
@@ -76,14 +111,39 @@ impl Log {
     /// user. `until` is `after(timeout)` for `ASKED`, zero otherwise.
     pub fn record(&self, uid: u32, id: u64, app: &str, pid: i32, kind: &'static str, until: i64) {
         let mut inner = self.inner.lock().unwrap();
-        let counts = inner.counts.entry(uid).or_default();
-        counts.requests += 1;
+        let lock_generation = inner
+            .since_lock
+            .get(&uid)
+            .map(|since| since.generation)
+            .unwrap_or(0);
+        {
+            let counts = inner.counts.entry(uid).or_default();
+            counts.requests += 1;
+            match kind {
+                ASKED => {}
+                GRANTED | TICKET | INSTANCE | AUTOSTART | SELF_EXEC => counts.allowed += 1,
+                _ => counts.denied += 1,
+            }
+        }
         match kind {
             ASKED => {
-                inner.pending.insert(id, uid);
+                inner.pending.insert(
+                    id,
+                    PendingLaunch {
+                        uid,
+                        app: app.to_string(),
+                        lock_generation,
+                    },
+                );
             }
-            GRANTED | TICKET | INSTANCE | AUTOSTART | SELF_EXEC => counts.allowed += 1,
-            _ => counts.denied += 1,
+            GRANTED | TICKET | INSTANCE | AUTOSTART | SELF_EXEC => {}
+            _ => {
+                if lock_generation > 0
+                    && let Some(since) = inner.since_lock.get_mut(&uid)
+                {
+                    since.note_refusal(app);
+                }
+            }
         }
         let entries = inner.entries.entry(uid).or_default();
         if entries.len() == KEEP {
@@ -105,23 +165,49 @@ impl Log {
     /// request the loop already dropped must be.
     pub fn resolve(&self, id: u64, kind: &'static str) {
         let mut inner = self.inner.lock().unwrap();
-        let Some(uid) = inner.pending.remove(&id) else {
+        let Some(pending) = inner.pending.remove(&id) else {
             return;
         };
         if let Some(entry) = inner
             .entries
-            .get_mut(&uid)
+            .get_mut(&pending.uid)
             .and_then(|entries| entries.iter_mut().find(|e| e.id == id))
         {
             entry.kind = kind;
             entry.until = 0;
             entry.resolved_at = now_ms();
         }
-        if let Some(counts) = inner.counts.get_mut(&uid) {
+        if let Some(counts) = inner.counts.get_mut(&pending.uid) {
             match kind {
                 GRANTED => counts.allowed += 1,
                 _ => counts.denied += 1,
             }
+        }
+        if is_refusal(kind)
+            && pending.lock_generation > 0
+            && let Some(since) = inner.since_lock.get_mut(&pending.uid)
+            && since.generation == pending.lock_generation
+        {
+            since.note_refusal(&pending.app);
+        }
+    }
+
+    /// Start a fresh post-lock refusal window for `uid`. Only refusals of
+    /// launches started after this global lock are counted until the next one.
+    pub fn note_global_lock(&self, uid: u32) {
+        let mut inner = self.inner.lock().unwrap();
+        let entry = inner.since_lock.entry(uid).or_default();
+        entry.generation += 1;
+        entry.count = 0;
+        entry.apps.clear();
+    }
+
+    /// Refused launches of `uid`'s apps since their last global lock.
+    pub fn refusals_since_lock(&self, uid: u32) -> shisa_core::dbus::LockRefusals {
+        let inner = self.inner.lock().unwrap();
+        match inner.since_lock.get(&uid) {
+            Some(since) => (since.generation, since.count, since.apps.clone()),
+            None => (0, 0, Vec::new()),
         }
     }
 
@@ -252,5 +338,76 @@ mod tests {
         let log = Log::default();
         log.resolve(9, GRANTED);
         assert_eq!(log.recent(1000).1, 0);
+    }
+
+    #[test]
+    fn refusals_since_lock_only_count_attempts_after_the_last_global_lock() {
+        let log = Log::default();
+        // Refusals before any global lock are not part of a lending window.
+        log.record(1000, 1, "wechat", 10, DENIED, 0);
+        log.record(1000, 2, "signal", 11, ASKED, 0);
+        assert_eq!(log.refusals_since_lock(1000), (0, 0, vec![]));
+
+        // A global lock starts generation 1. A prompt that began before it and
+        // is revoked or cancelled by the lock does not count as post-lock.
+        log.note_global_lock(1000);
+        log.resolve(2, REVOKED);
+        assert_eq!(log.refusals_since_lock(1000), (1, 0, vec![]));
+
+        // Allowed launches after the lock are ignored.
+        log.record(1000, 3, "notes", 12, TICKET, 0);
+        log.record(1000, 4, "notes", 13, ASKED, 0);
+        log.resolve(4, GRANTED);
+        assert_eq!(log.refusals_since_lock(1000), (1, 0, vec![]));
+
+        // Post-lock refusals across all refusal kinds are counted once each,
+        // keeping distinct app ids in order of first refusal.
+        log.record(1000, 5, "wechat", 14, ASKED, 0);
+        log.resolve(5, DENIED);
+        log.record(1000, 6, "telegram", 15, ASKED, 0);
+        log.resolve(6, CANCELLED);
+        log.record(1000, 7, "wechat", 16, ASKED, 0);
+        log.resolve(7, TIMEOUT);
+        log.record(1000, 8, "mail", 17, ASKED, 0);
+        log.resolve(8, REVOKED);
+        log.record(1000, 9, "mail", 18, DENIED, 0);
+        // Duplicate resolves for an already-resolved id are ignored.
+        log.resolve(5, DENIED);
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            (
+                1,
+                5,
+                vec!["wechat".into(), "telegram".into(), "mail".into()]
+            )
+        );
+
+        // Another user's refusals and locks stay isolated.
+        log.note_global_lock(2000);
+        log.record(2000, 10, "other", 19, DENIED, 0);
+        assert_eq!(log.refusals_since_lock(2000), (1, 1, vec!["other".into()]));
+        assert_eq!(log.refusals_since_lock(1000).1, 5);
+
+        // A subsequent global lock clears the window and bumps the generation.
+        log.note_global_lock(1000);
+        assert_eq!(log.refusals_since_lock(1000), (2, 0, vec![]));
+    }
+
+    #[test]
+    fn refusals_since_lock_survive_row_eviction_and_cap_unique_apps() {
+        let log = Log::default();
+        log.note_global_lock(1000);
+        log.record(1000, 1, "waiting", 42, ASKED, 0);
+        for id in 2..=(KEEP as u64 + 5) {
+            log.record(1000, id, &format!("app-{id}"), 43, DENIED, 0);
+        }
+        // Row 1 was evicted from `entries`, yet resolving it still increments
+        // the post-lock counter without growing `apps` past `KEEP`.
+        log.resolve(1, TIMEOUT);
+        let (generation, count, apps) = log.refusals_since_lock(1000);
+        assert_eq!(generation, 1);
+        assert_eq!(count, KEEP as u64 + 5);
+        assert_eq!(apps.len(), KEEP);
+        assert_eq!(apps[0], "app-2");
     }
 }

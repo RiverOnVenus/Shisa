@@ -412,6 +412,31 @@ async fn recent_launches(links: State<'_, Links>) -> R<(Vec<LaunchRow>, u64, u64
     manager.recent_launches().await.map_err(err)
 }
 
+/// Refused launches since the caller's last global lock, for the restore
+/// panel. None means the daemon predates the method.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LockRefusalSummary {
+    generation: u64,
+    count: u64,
+    apps: Vec<String>,
+}
+
+#[tauri::command]
+async fn refusals_since_lock(links: State<'_, Links>) -> R<Option<LockRefusalSummary>> {
+    let conn = links.system().await?;
+    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    match manager.refusals_since_lock().await {
+        Ok((generation, count, apps)) => Ok(Some(LockRefusalSummary {
+            generation,
+            count,
+            apps,
+        })),
+        Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
+        Err(error) => Err(err(error)),
+    }
+}
+
 /// The daemon's own numbers, for the general page's diagnostics card.
 #[tauri::command]
 async fn diagnostics(links: State<'_, Links>) -> R<DiagRow> {
@@ -981,6 +1006,7 @@ fn main() {
             list_apps,
             list_installed,
             recent_launches,
+            refusals_since_lock,
             diagnostics,
             unlock,
             hidden_apps,

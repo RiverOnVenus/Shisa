@@ -9,6 +9,7 @@ const { state, close } = vi.hoisted(() => ({
   state: {
     installed: [],
     hidden: {},
+    refusals: null,
     restoreLeavesHidden: false,
     schemeRead: null,
     listeners: [],
@@ -33,6 +34,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         return state.installed;
       case "list_apps":
         return state.installed.map(([id]) => [id, false, [], []]);
+      case "refusals_since_lock":
+        return state.refusals;
       case "agent_status":
         return true;
       case "color_scheme":
@@ -69,6 +72,7 @@ beforeEach(() => {
   document.documentElement.lang = "";
   document.documentElement.dataset.theme = "";
   state.schemeRead = null;
+  state.refusals = null;
   state.restoreLeavesHidden = false;
   state.listeners = [];
   close.mockClear();
@@ -86,8 +90,8 @@ function rows() {
   }));
 }
 
-async function render() {
-  app = mount(Restore, { target: document.body, props: { language: "en" } });
+async function render(language = "en") {
+  app = mount(Restore, { target: document.body, props: { language } });
   await vi.waitFor(() =>
     expect(rows().length).toBe(Object.keys(state.hidden).length),
   );
@@ -370,4 +374,58 @@ test("the top bar opens settings and closes the panel", async () => {
   await render();
   document.querySelector('button[aria-label="Settings"]').click();
   await vi.waitFor(() => expect(close).toHaveBeenCalled());
+});
+
+test("post-lock refusals show a restrained reminder above the hidden list", async () => {
+  state.installed = [
+    ["com.tencent.WeChat", "WeChat", ""],
+    ["org.telegram.desktop", "Telegram", ""],
+  ];
+  state.hidden = { "com.tencent.WeChat": 1 };
+  state.refusals = {
+    generation: 1,
+    count: 2,
+    apps: ["com.tencent.WeChat", "org.telegram.desktop"],
+  };
+  await render("zh-CN");
+  await vi.waitFor(() =>
+    expect(document.querySelector(".refusal-note")?.textContent?.trim()).toBe(
+      "上次锁定后有 2 次被拒绝的访问：WeChat、Telegram",
+    ),
+  );
+  // Keyboard focus stays on the first restore row so Enter still restores.
+  expect(document.activeElement?.querySelector(".name")?.textContent).toBe(
+    "WeChat",
+  );
+});
+
+test("post-lock refusals also appear when no window is hidden and clear on lock", async () => {
+  state.installed = [["com.tencent.WeChat", "WeChat", ""]];
+  state.hidden = {};
+  state.refusals = {
+    generation: 1,
+    count: 1,
+    apps: ["com.tencent.WeChat"],
+  };
+  const original = invoke.getMockImplementation();
+  invoke.mockImplementation(async (command, args) => {
+    if (command === "lock") {
+      state.refusals = { generation: 2, count: 0, apps: [] };
+    }
+    return original(command, args);
+  });
+  try {
+    await render("en");
+    await vi.waitFor(() =>
+      expect(document.querySelector(".refusal-note")?.textContent?.trim()).toBe(
+        "1 refused attempt since last lock: WeChat",
+      ),
+    );
+    document.querySelector(".blank-actions button:last-child").click();
+    await vi.waitFor(() =>
+      expect(document.querySelector(".refusal-note")).toBeNull(),
+    );
+  } finally {
+    invoke.mockImplementation(original);
+  }
 });

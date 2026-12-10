@@ -119,3 +119,28 @@ export const ICON_CSS_PX = 22;
 // large and lets the browser shrink it: a 16px PNG stretched to 28 pixels on a
 // 1.25x desktop is the blur the size order exists to avoid.
 export const iconPixels = (dpr) => Math.ceil(ICON_CSS_PX * (Number(dpr) || 1));
+
+// Format the post-lock refusal reminder for the restore panel. Returns an empty
+// string when no refusal occurred since the last global lock. Display names are
+// deduplicated in order of appearance and capped at three.
+export function formatLockRefusals(refusals, apps, language, t) {
+  const count = Number(refusals?.count ?? 0);
+  if (!(count > 0)) return "";
+  const seen = new Set();
+  const names = [];
+  for (const id of refusals?.apps ?? []) {
+    const name = apps?.get(id)?.name || id;
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  if (!names.length) return t("restore.refusals.noApps", { count });
+  const sep = language === "zh-CN" ? "、" : ", ";
+  const shown = names.slice(0, 3).join(sep);
+  const remaining = names.length - 3;
+  const appList =
+    remaining > 0
+      ? t("restore.refusals.more", { apps: shown, count: remaining })
+      : shown;
+  return t("restore.refusals", { count, apps: appList });
+}

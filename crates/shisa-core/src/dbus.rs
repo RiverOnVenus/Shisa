@@ -30,6 +30,19 @@ pub fn service_absent(error: &zbus::Error) -> bool {
     )
 }
 
+/// The running daemon predates this method. Other bus errors keep their
+/// normal handling instead of pretending the feature is absent or empty.
+pub fn method_absent(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::MethodError(name, _, _) if matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownMethod"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+        )
+    )
+}
+
 /// One row of the application list: id, ticket state, configured paths and
 /// the paths that were actually marked.
 pub type AppRow = (String, bool, Vec<String>, Vec<String>);
@@ -39,6 +52,12 @@ pub type AppRow = (String, bool, Vec<String>, Vec<String>);
 /// (unix milliseconds, 0 when not waiting), and when it was answered
 /// (unix milliseconds, 0 while it waits).
 pub type LaunchRow = (u64, i64, String, i32, String, i64, i64);
+
+/// Refused launch decisions since the caller's last global lock: global-lock
+/// generation (0 when no global lock has happened in this run), total refused
+/// launches since that lock, and the distinct app ids involved (in order of
+/// first refusal, capped).
+pub type LockRefusals = (u64, u64, Vec<String>);
 
 /// The daemon's own numbers for the settings window's diagnostics card:
 /// version, start time, last reload, and the last load that could not mark
@@ -106,6 +125,8 @@ pub trait Manager {
     /// The caller's recent launches, oldest first, and the totals since the
     /// daemon started: requests, allowed, denied.
     fn recent_launches(&self) -> zbus::Result<(Vec<LaunchRow>, u64, u64, u64)>;
+    /// Refused launches of the caller's apps since their last global lock.
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals>;
     /// The daemon's numbers for the settings window's diagnostics card.
     fn diagnostics(&self) -> zbus::Result<DiagRow>;
     /// Protected paths of an installed application, and the caveats.
@@ -199,5 +220,19 @@ mod tests {
             assert!(!service_absent(&method_error(name)), "{name}");
         }
         assert!(!service_absent(&zbus::Error::InvalidReply));
+        for name in [
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+        ] {
+            assert!(method_absent(&method_error(name)), "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.TimedOut",
+        ] {
+            assert!(!method_absent(&method_error(name)), "{name}");
+        }
+        assert!(!method_absent(&zbus::Error::InvalidReply));
     }
 }

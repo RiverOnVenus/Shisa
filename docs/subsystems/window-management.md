@@ -103,6 +103,18 @@ keeps polling within its normal confirmation limit. It closes only after
 confirming the selected app, refreshing the inventory, and finding no
 remaining windows or errors.
 
+Each global `Lock("")` starts a new in-memory post-lock refusal window in
+[`activity::Log`](../../crates/shisad/src/activity.rs) for the calling user,
+resetting previous counts and excluding prompts that began before the lock.
+App-scoped locks and screen locks leave the window intact. `RefusalsSinceLock`
+returns the caller's lock generation, total refused launches (`denied`,
+`cancelled`, `timeout`, `revoked`, `failed`), and distinct app ids in order of
+first refusal. When at least one refusal occurred, the tray tooltip (via
+[`shisa_core::i18n::lock_refusals_text`](../../crates/shisa-core/src/i18n.rs))
+and the top of the restore panel show a single restrained line naming up to
+three display names and the remaining count. Older daemons without the method
+report no reminder.
+
 ## Implementation and verification
 
 - [Window agent](../../crates/shisa-agent/src/window.rs) owns script revision

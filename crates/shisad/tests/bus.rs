@@ -889,3 +889,56 @@ fn a_global_or_screen_lock_ends_registered_settings_windows() {
     assert!(seen_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     watcher.join().unwrap();
 }
+
+#[test]
+fn refusals_since_lock_tracks_only_global_locks() {
+    let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _bus = PrivateBus::start("refusals-since-lock");
+    let state = state();
+    let events = Arc::new(Events::new().unwrap());
+    let diag = Arc::new(Diag::new(PathBuf::from("/etc/shisa/users")));
+    let log = Arc::new(activity::Log::default());
+    let _tx = bus::spawn(
+        state,
+        events,
+        log.clone(),
+        diag,
+        Arc::new(Mutex::new(())),
+        Arc::default(),
+    )
+    .unwrap();
+    wait_for(|| {
+        Connection::system()
+            .is_ok_and(|conn| ManagerProxyBlocking::new(&conn).is_ok_and(|m| m.list_apps().is_ok()))
+    });
+    let conn = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&conn).unwrap();
+
+    // No global lock has happened yet, and an app-scoped lock does not start one.
+    assert_eq!(manager.refusals_since_lock().unwrap(), (0, 0, vec![]));
+    log.record(uid(), 1, "app", 10, activity::DENIED, 0);
+    manager.lock("app").unwrap();
+    log.record(uid(), 2, "app", 11, activity::ASKED, 0);
+    assert_eq!(manager.refusals_since_lock().unwrap(), (0, 0, vec![]));
+
+    // A global lock starts generation 1; pre-lock prompts revoked after it do
+    // not appear as post-lock refusals.
+    manager.lock("").unwrap();
+    log.resolve(2, activity::REVOKED);
+    assert_eq!(manager.refusals_since_lock().unwrap(), (1, 0, vec![]));
+
+    log.record(uid(), 3, "wechat", 12, activity::ASKED, 0);
+    log.resolve(3, activity::DENIED);
+    log.record(uid(), 4, "telegram", 13, activity::ASKED, 0);
+    log.resolve(4, activity::CANCELLED);
+    // An app-scoped lock does not clear the global-lock summary.
+    manager.lock("app").unwrap();
+    assert_eq!(
+        manager.refusals_since_lock().unwrap(),
+        (1, 2, vec!["wechat".into(), "telegram".into()])
+    );
+
+    // Another global lock resets the summary for the next lending session.
+    manager.lock("").unwrap();
+    assert_eq!(manager.refusals_since_lock().unwrap(), (2, 0, vec![]));
+}
