@@ -129,6 +129,7 @@ fn previous_policy(user: &str) -> (Policy, u32) {
                 prompt_timeout: Duration::from_secs(60),
                 global_grace: Duration::from_secs(300),
                 clear_on_lock: true,
+                clear_clipboard_on_lock: false,
                 apps: vec![app],
             },
         )]),

@@ -94,6 +94,7 @@ fn user_policy(clear_on_lock: bool, apps: Vec<AppPolicy>) -> UserPolicy {
         prompt_timeout: Duration::from_secs(60),
         global_grace: Duration::from_secs(120),
         clear_on_lock,
+        clear_clipboard_on_lock: false,
         apps,
     }
 }

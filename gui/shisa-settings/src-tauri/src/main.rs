@@ -372,6 +372,27 @@ async fn global_config(links: State<'_, Links>) -> R<(u64, bool, u64)> {
     manager.global_config().await.map_err(err)
 }
 
+/// Whether a global lock clears Klipper. None means the daemon predates the
+/// option, so the settings page leaves the control out.
+#[tauri::command]
+async fn clipboard_on_lock(links: State<'_, Links>) -> R<Option<bool>> {
+    let conn = links.system().await?;
+    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    match manager.clear_clipboard_on_lock().await {
+        Ok(on) => Ok(Some(on)),
+        Err(zbus::Error::MethodError(name, _, _))
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.UnknownInterface"
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(err(error)),
+    }
+}
+
 /// The caller's recent launch decisions, for the activity page.
 #[tauri::command]
 async fn recent_launches(links: State<'_, Links>) -> R<(Vec<LaunchRow>, u64, u64, u64)> {
@@ -478,6 +499,19 @@ async fn set_clear_on_lock(bus: State<'_, Bus>, on: bool) -> R<()> {
     let manager = bus.settings_manager().await?;
     manager
         .set_option("", "clear_on_screen_lock", zbus::zvariant::Value::from(on))
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+async fn set_clipboard_on_lock(bus: State<'_, Bus>, on: bool) -> R<()> {
+    let manager = bus.settings_manager().await?;
+    manager
+        .set_option(
+            "",
+            "clear_clipboard_on_lock",
+            zbus::zvariant::Value::from(on),
+        )
         .await
         .map_err(err)
 }
@@ -942,6 +976,7 @@ fn main() {
             restore_hidden,
             app_config,
             global_config,
+            clipboard_on_lock,
             resolve_app,
             set_protected,
             set_grace,
@@ -953,6 +988,7 @@ fn main() {
             undo_file_changes,
             set_paths,
             set_clear_on_lock,
+            set_clipboard_on_lock,
             set_prompt_timeout,
             lock,
             icons::icon,

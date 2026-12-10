@@ -17,6 +17,7 @@ const { calls, languageWrites, state } = vi.hoisted(() => ({
     listReads: [],
     configReads: [],
     notificationMode: "off",
+    clipboardOnLock: false,
     notificationStatus: null,
     notificationRestoreError: null,
     schemeRead: null,
@@ -47,6 +48,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         "notification_mode",
         "resolve_app",
         "global_config",
+        "clipboard_on_lock",
         "recent_launches",
         "diagnostics",
       ].includes(command)
@@ -98,6 +100,11 @@ vi.mock("@tauri-apps/api/core", () => ({
           : [["/usr/bin/kate"], []];
       case "global_config":
         return [300, true, 60];
+      case "clipboard_on_lock":
+        return state.clipboardOnLock;
+      case "set_clipboard_on_lock":
+        state.clipboardOnLock = args.on;
+        return null;
       case "recent_launches":
         return [[], 0, 0, 0];
       case "diagnostics":
@@ -154,6 +161,7 @@ beforeEach(() => {
   state.listReads = [];
   state.configReads = [];
   state.notificationMode = "off";
+  state.clipboardOnLock = false;
   state.notificationStatus = null;
   state.notificationRestoreError = null;
   state.schemeRead = null;
@@ -331,6 +339,35 @@ test("finishing startup keeps the page the user opened", async () => {
     expect(document.body.textContent).toContain("Default grace period"),
   );
   expect(calls.filter(([command]) => command === "app_config")).toEqual([]);
+});
+
+test("the clipboard cleanup switch follows the daemon and saves its state", async () => {
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Clear clipboard on lock"),
+  );
+  const control = document.querySelector(
+    'button[aria-label="Clear clipboard on lock"]',
+  );
+  expect(control.getAttribute("aria-checked")).toBe("false");
+  control.click();
+  await vi.waitFor(() =>
+    expect(calls).toContainEqual(["set_clipboard_on_lock", { on: true }]),
+  );
+  await vi.waitFor(() =>
+    expect(control.getAttribute("aria-checked")).toBe("true"),
+  );
+});
+
+test("a daemon without clipboard cleanup leaves the control out", async () => {
+  state.clipboardOnLock = null;
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("Default grace period"),
+  );
+  expect(document.body.textContent).not.toContain("Clear clipboard on lock");
 });
 
 test("an older failed ticket poll cannot mark a responsive daemon offline", async () => {

@@ -31,6 +31,7 @@ use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::message::Type;
 
+mod clipboard;
 mod media;
 mod notifications;
 mod portable;
@@ -1119,6 +1120,17 @@ fn signal_loop(
         let Some(member) = message.header().member().map(|m| m.as_str().to_string()) else {
             continue;
         };
+        if member == "GlobalLocked"
+            && let Ok(manager) = ManagerProxyBlocking::new(conn)
+        {
+            match manager.clear_clipboard_on_lock() {
+                Ok(true) => clipboard::clear_session_clipboard(),
+                Ok(false) => {}
+                // An older daemon cannot send this signal, so a failed read
+                // here is unexpected and should stay out of the lock result.
+                Err(error) => debug!("clipboard cleanup setting: {error}"),
+            }
+        }
         if member == "StateChanged"
             && let Ok(manager) = ManagerProxyBlocking::new(conn)
         {

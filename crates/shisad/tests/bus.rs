@@ -105,6 +105,7 @@ fn state() -> Arc<Mutex<State>> {
         prompt_timeout: Duration::from_secs(5),
         global_grace: Duration::from_secs(300),
         clear_on_lock: true,
+        clear_clipboard_on_lock: true,
         apps: vec![app],
     };
     // 424242 stands in for a user without an agent.
@@ -113,6 +114,7 @@ fn state() -> Arc<Mutex<State>> {
         prompt_timeout: Duration::from_secs(5),
         global_grace: Duration::from_secs(300),
         clear_on_lock: true,
+        clear_clipboard_on_lock: false,
         apps: Vec::new(),
     };
     let state = Arc::new(Mutex::new(State::default()));
@@ -193,6 +195,7 @@ fn interface_and_settings_changes() {
     manager.lock("app").unwrap();
     manager.lock("").unwrap();
     assert_eq!(manager.global_config().unwrap(), (300, true, 5));
+    assert!(manager.clear_clipboard_on_lock().unwrap());
 
     // A settings change waits until the event loop reports the result.
     let (result_tx, result_rx) = mpsc::channel();
@@ -265,6 +268,29 @@ fn interface_and_settings_changes() {
         );
     }
 
+    // The global clipboard option reaches the event loop as one boolean
+    // change and is stored outside any app entry.
+    let (result_tx, result_rx) = mpsc::channel();
+    let caller = conn.clone();
+    std::thread::spawn(move || {
+        let manager = ManagerProxyBlocking::new(&caller).unwrap();
+        let _ = result_tx.send(manager.set_option(
+            "",
+            "clear_clipboard_on_lock",
+            zbus::zvariant::Value::from(false),
+        ));
+    });
+    let (id, _, app, change) = wait_change(&events);
+    assert!(app.is_empty());
+    assert_eq!(change, Change::ClearClipboardOnLock(false));
+    tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok()
+    );
+
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();
     let reset_call = std::thread::spawn(move || {
@@ -313,6 +339,12 @@ fn interface_and_settings_changes() {
     let bad = manager.set_option(
         "app",
         "clear_on_screen_lock",
+        zbus::zvariant::Value::from(true),
+    );
+    assert!(bad.is_err());
+    let bad = manager.set_option(
+        "app",
+        "clear_clipboard_on_lock",
         zbus::zvariant::Value::from(true),
     );
     assert!(bad.is_err());
@@ -615,6 +647,44 @@ fn hide_reports_the_ticket_it_keeps() {
             .unwrap()
             .iter()
             .any(|row| row.0 == "app" && row.1)
+    );
+    watcher.join().unwrap();
+}
+
+#[test]
+fn only_a_global_lock_announces_clipboard_cleanup() {
+    let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _bus = PrivateBus::start("global-lock-signal");
+    let state = state();
+    let (_events, _tx) = start_daemon(state);
+
+    let observer = Connection::system().unwrap();
+    ManagerProxyBlocking::new(&observer)
+        .unwrap()
+        .register_agent()
+        .unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (signal_tx, signal_rx) = mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        let agent = ManagerProxyBlocking::new(&observer).unwrap();
+        let mut signals = agent.receive_global_locked().unwrap();
+        ready_tx.send(()).unwrap();
+        let seen = signals.next().map(|_| true);
+        let _ = signal_tx.send(seen);
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let caller = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&caller).unwrap();
+    manager.lock("app").unwrap();
+    assert!(
+        signal_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "an app-scoped lock must not clear the global clipboard"
+    );
+    manager.lock("").unwrap();
+    assert_eq!(
+        signal_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Some(true)
     );
     watcher.join().unwrap();
 }
