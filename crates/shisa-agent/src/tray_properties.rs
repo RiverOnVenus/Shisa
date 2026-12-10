@@ -20,6 +20,7 @@ fn tray(hidden: u64, ticketed: Option<TicketCounts>, offline: bool) -> TrayState
         hidden_windows: ((1, 1), windows),
         ticketed,
         last_lock: None,
+        refusals: LockRefusalSummary::default(),
         offline,
         ticket_grants: HashMap::new(),
         language: Language::ZhCn,

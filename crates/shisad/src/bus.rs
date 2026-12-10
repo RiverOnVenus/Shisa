@@ -15,7 +15,9 @@ use crate::events::{Event, Events};
 use crate::policy::{Change, NotificationHidingMode, State};
 use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
-use shisa_core::dbus::{AppRow, BUS_NAME, DiagRow, INTERFACE, LaunchRow, OBJECT_PATH};
+use shisa_core::dbus::{
+    AppRow, BUS_NAME, DiagRow, INTERFACE, LaunchRow, LockRefusals, OBJECT_PATH,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -393,6 +395,16 @@ impl ManagerIface {
         Ok(self.activity.recent(uid))
     }
 
+    /// Refused launches of the caller's apps since their last global lock.
+    async fn refusals_since_lock(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<LockRefusals> {
+        let uid = caller_uid(conn, &hdr).await?;
+        Ok(self.activity.refusals_since_lock(uid))
+    }
+
     /// The running daemon's own numbers, and whether the app-lock account has
     /// a password yet. The app and path counts are the caller's own.
     async fn diagnostics(
@@ -466,6 +478,7 @@ impl ManagerIface {
                 if global {
                     let cleared = state.clear_tickets(uid);
                     state.invalidate_settings(uid);
+                    self.activity.note_global_lock(uid);
                     cleared
                 } else {
                     state.lock_app(uid, app_id).into_iter().collect()

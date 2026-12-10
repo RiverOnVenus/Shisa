@@ -7,7 +7,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import { createTranslator, languageFromTag } from "./i18n.js";
-  import { iconPixels } from "./format.js";
+  import { formatLockRefusals, iconPixels } from "./format.js";
   import { motionMs, paintTheme } from "./motion.js";
 
   let { language: initialLanguage = "en" } = $props();
@@ -49,6 +49,10 @@
   // list could not be read, so the lock action stays disabled rather than
   // offering a call that is known to be pointless.
   let hasProtected = $state(null);
+  // Refused launches since the last global lock. Null means none or an older
+  // daemon that predates the method.
+  let refusals = $state(null);
+  let installedIndex = $state(null);
   let notice = $state("");
   let error = $state("");
   let list;
@@ -68,6 +72,9 @@
   const INSTALLED_AGE = 30_000;
   const INSTALLED_RETRY = 5_000;
   const total = $derived(rows.reduce((sum, row) => sum + row.count, 0));
+  const refusalSummary = $derived(
+    formatLockRefusals(refusals, installedIndex, lang, t),
+  );
   // Several desktop files can share one display name. Those rows show the id
   // too, because the name alone would not tell them apart.
   const nameCounts = $derived.by(() => {
@@ -166,12 +173,14 @@
     const gen = ++generation;
     if (!background) error = "";
     try {
-      // A failed daemon read is `null`, not an empty list: the rows then keep
-      // the names and ticket hints they already showed.
-      const [counts, apps, protectedRows] = await Promise.all([
+      // A failed daemon read is `null` (or `undefined` for refusals), not an
+      // empty list: the rows keep the names, ticket hints and refusal reminder
+      // they already showed.
+      const [counts, apps, protectedRows, refusalReply] = await Promise.all([
         invoke("hidden_apps"),
         installedApps(),
         invoke("list_apps").catch(() => null),
+        invoke("refusals_since_lock").catch(() => undefined),
       ]);
       // A newer read or a user action started while this one was in flight.
       // Its own reload knows the newer state, so this one is dropped.
@@ -179,8 +188,11 @@
       agentMissing = false;
       if (background && error === t("restore.error.read")) error = "";
       const previous = new Map(rows.map((row) => [row.id, row]));
+      if (apps) installedIndex = apps;
       if (protectedRows) hasProtected = protectedRows.length > 0;
       else if (!background) hasProtected = null;
+      if (refusalReply !== undefined) refusals = refusalReply;
+      else if (!background) refusals = null;
       // A valid ticket restores the window without a prompt. When the daemon
       // cannot answer, the hint stays as it was rather than guessed.
       const ticketed = protectedRows
@@ -227,6 +239,7 @@
       if (!missing && background) return;
       agentMissing = missing;
       hasProtected = null;
+      refusals = null;
       rows = [];
       if (agentMissing) {
         // The missing-agent screen replaces the read-error banner, which
@@ -424,7 +437,18 @@
           <button class="text" onclick={openSettings}>{t("restore.openSettings")}</button>
         </div>
       </div>
-    {:else if !rows.length}
+    {:else}
+      {#if refusalSummary}
+        <div
+          class="refusal-note"
+          role="status"
+          in:fade={{ duration: motionMs(140) }}
+        >
+          <span class="refusal-dot" aria-hidden="true"></span>
+          <span>{refusalSummary}</span>
+        </div>
+      {/if}
+      {#if !rows.length}
       <div class="blank" in:fade={{ duration: motionMs(160) }}>
         {#if !error}
           <div class="blank-name">{t("restore.empty")}</div>
@@ -445,7 +469,7 @@
           {/if}
         </div>
       </div>
-    {:else}
+      {:else}
       <section class="set" in:fade={{ duration: motionMs(160) }}>
         <div class="label">{t("restore.windows", { count: total })}</div>
         <div class="list">
@@ -486,6 +510,7 @@
           {/each}
         </div>
       </section>
+      {/if}
     {/if}
   </div>
   {#if error}
@@ -526,6 +551,41 @@
 
   .scroll > .set {
     flex: none;
+  }
+
+  .refusal-note {
+    flex: none;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin: 4px 0 10px;
+    padding: 8px 11px;
+    border: 1px solid color-mix(in srgb, var(--amber) 32%, var(--line));
+    background: var(--amber-soft);
+    color: var(--fg-2);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .refusal-note + .set {
+    margin-top: 0;
+  }
+
+  .refusal-dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--amber);
+    transform: translateY(-1px);
+  }
+
+  :global(html.theme-fade) .refusal-note {
+    transition:
+      background-color var(--dur-slow) var(--ease-out),
+      color var(--dur-slow) var(--ease-out),
+      border-color var(--dur-slow) var(--ease-out);
   }
 
   .blank {

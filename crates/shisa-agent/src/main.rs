@@ -15,9 +15,10 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED,
-    LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH,
+    LockRefusals, LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH, method_absent,
 };
-use shisa_core::i18n::{self, Language, lock_report_text};
+use shisa_core::desktop::{Env, display_name};
+use shisa_core::i18n::{self, Language, lock_refusals_text, lock_report_text};
 use std::collections::HashMap;
 use std::env;
 use std::process::Command;
@@ -166,6 +167,17 @@ struct TicketCounts {
     total: usize,
 }
 
+/// Refused launches since the last global lock, cached for the tray tooltip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct LockRefusalSummary {
+    generation: u64,
+    count: u64,
+    /// Raw app ids from shisad, used to skip redundant desktop-entry lookups.
+    app_ids: Vec<String>,
+    /// Resolved display names for the tooltip.
+    app_names: Vec<String>,
+}
+
 struct TrayState {
     protected_count: usize,
     hidden_windows: ((u64, u64), HashMap<String, u32>),
@@ -174,6 +186,7 @@ struct TrayState {
     /// concealed.
     ticketed: Option<TicketCounts>,
     last_lock: Option<String>,
+    refusals: LockRefusalSummary,
     offline: bool,
     /// Ticket grants expected to bring a concealed window back, with the
     /// deadline for its hidden report. The daemon allows the window at the
@@ -222,6 +235,7 @@ trait DaemonReads {
     fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
     fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
     fn window_states(&self) -> zbus::Result<Vec<String>>;
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals>;
 }
 
 impl DaemonReads for ManagerProxyBlocking<'_> {
@@ -235,6 +249,10 @@ impl DaemonReads for ManagerProxyBlocking<'_> {
 
     fn window_states(&self) -> zbus::Result<Vec<String>> {
         ManagerProxyBlocking::window_states(self)
+    }
+
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
+        ManagerProxyBlocking::refusals_since_lock(self)
     }
 }
 
@@ -473,6 +491,69 @@ fn needs_ticket_poll(hidden: &HashMap<String, u32>, ticketed: Option<TicketCount
     !hidden.is_empty() || ticketed.is_none_or(|counts| counts.total > 0)
 }
 
+/// Interpret a `RefusalsSinceLock` call. An older daemon that predates the
+/// method reports no summary; any other bus error returns `None` so the tray
+/// keeps its last known value instead of clearing it on a transient failure.
+fn read_refusals(result: zbus::Result<LockRefusals>) -> Option<LockRefusals> {
+    match result {
+        Ok(refusals) => Some(refusals),
+        Err(error) if method_absent(&error) => Some((0, 0, Vec::new())),
+        Err(error) => {
+            debug!("refusals since lock: {error}");
+            None
+        }
+    }
+}
+
+fn resolve_app_names(ids: &[String]) -> Vec<String> {
+    let env = Env::current();
+    ids.iter().map(|id| display_name(id, &env)).collect()
+}
+
+/// Read the post-lock refusal summary under the ticket lock and publish it to
+/// the tray when it changed. Desktop display names are resolved outside the
+/// tray lock and only when the refused app list changed.
+fn sync_refusals(
+    tray: &impl TrayCell,
+    ticket_sync: &Mutex<()>,
+    read: impl FnOnce() -> Option<LockRefusals>,
+    resolve: impl FnOnce(&[String]) -> Vec<String>,
+) {
+    let _sync = ticket_sync.lock().unwrap();
+    let Some((generation, count, app_ids)) = read() else {
+        return;
+    };
+    let current = tray.update(|tray| {
+        (
+            tray.refusals.generation,
+            tray.refusals.count,
+            tray.refusals.app_ids.clone(),
+            tray.refusals.app_names.clone(),
+        )
+    });
+    let Some((cur_gen, cur_count, cur_ids, cur_names)) = current else {
+        return;
+    };
+    if (generation, count) == (cur_gen, cur_count) && app_ids == cur_ids {
+        return;
+    }
+    let app_names = if count == 0 || app_ids.is_empty() {
+        Vec::new()
+    } else if app_ids == cur_ids && !cur_names.is_empty() {
+        cur_names
+    } else {
+        resolve(&app_ids)
+    };
+    let _ = tray.update(|tray| {
+        tray.refusals = LockRefusalSummary {
+            generation,
+            count,
+            app_ids,
+            app_names,
+        };
+    });
+}
+
 /// Keep the ticket state fresh. A ticket expiring is a lazy check with no
 /// signal, so the tray would keep showing a password-free state after the
 /// grace period ended. Two seconds matches the language watcher and the
@@ -495,7 +576,24 @@ fn watch_ticket_state(handle: Handle<TrayState>, ticket_sync: &Mutex<()>) {
             // A failed read is not proof that a ticket is still valid. The
             // tray dropped to the unconfirmed state, so reconnect next tick.
             Some(TicketPoll::Unconfirmed) => connection = None,
-            Some(_) => {}
+            Some(TicketPoll::Confirmed(_)) => {
+                // While windows are hidden or tickets are active, also refresh
+                // the post-lock refusal summary so refused launches on already
+                // running apps (which do not emit LaunchRefused) reach the
+                // tray tooltip promptly.
+                sync_refusals(
+                    &handle,
+                    ticket_sync,
+                    || {
+                        connection
+                            .as_ref()
+                            .and_then(|conn| ManagerProxyBlocking::new(conn).ok())
+                            .and_then(|manager| read_refusals(manager.refusals_since_lock()))
+                    },
+                    resolve_app_names,
+                );
+            }
+            Some(TicketPoll::Skip) => {}
         }
     }
 }
@@ -590,6 +688,13 @@ impl Tray for TrayState {
                 Language::ZhCn => format!("\n上次上锁：{last_lock}"),
                 Language::En => format!("\nLast lock: {last_lock}"),
             });
+        }
+        if !self.offline
+            && let Some(refusals) =
+                lock_refusals_text(self.refusals.count, &self.refusals.app_names, self.language)
+        {
+            description.push('\n');
+            description.push_str(&refusals);
         }
         let hidden = self.hidden_count();
         if hidden > 0 {
@@ -840,6 +945,7 @@ fn main() -> std::process::ExitCode {
         hidden_windows: Default::default(),
         ticketed: None,
         last_lock: None,
+        refusals: LockRefusalSummary::default(),
         offline: true,
         ticket_grants: Default::default(),
         language: i18n::current(),
@@ -1037,7 +1143,10 @@ fn supervise(
         } else if !present && online {
             info!("shisad is gone");
             online = false;
-            let _ = handle.update(|tray| tray.offline = true);
+            let _ = handle.update(|tray| {
+                tray.offline = true;
+                tray.refusals = LockRefusalSummary::default();
+            });
         }
         match wake_rx.recv_timeout(interval) {
             Ok(()) => {}
@@ -1123,6 +1232,12 @@ fn signal_loop(
         if member == "GlobalLocked"
             && let Ok(manager) = ManagerProxyBlocking::new(conn)
         {
+            sync_refusals(
+                handle,
+                ticket_sync,
+                || Some(read_refusals(manager.refusals_since_lock()).unwrap_or((0, 0, Vec::new()))),
+                resolve_app_names,
+            );
             match manager.clear_clipboard_on_lock() {
                 Ok(true) => clipboard::clear_session_clipboard(),
                 Ok(false) => {}
@@ -1151,6 +1266,14 @@ fn signal_loop(
             // The signal arrives on the system bus and the controller is on
             // the session bus.
             portable.stop(&app);
+            if let Ok(manager) = ManagerProxyBlocking::new(conn) {
+                sync_refusals(
+                    handle,
+                    ticket_sync,
+                    || read_refusals(manager.refusals_since_lock()),
+                    resolve_app_names,
+                );
+            }
         }
         if member == "SessionUnlocked" {
             // KWin drops the window changes the script makes while the lock
@@ -1247,6 +1370,12 @@ fn refresh_with<W: WindowLayer>(
         });
         apps
     };
+    sync_refusals(
+        tray,
+        ticket_sync,
+        || read_refusals(manager.refusals_since_lock()),
+        resolve_app_names,
+    );
     // The unfocus delays change with the settings, which a `StateChanged`
     // does not cover. Read them on every refresh. A failed call keeps the
     // last good map: a transient bus error is not a reason to drop the clock
@@ -1966,6 +2095,7 @@ mod tests {
             ticketed: None,
             protected_count: 2,
             last_lock: Some("已收起 2 个窗口".into()),
+            refusals: LockRefusalSummary::default(),
             offline: false,
             ticket_grants: Default::default(),
             language: Language::ZhCn,
@@ -2000,6 +2130,7 @@ mod tests {
             ticketed: None,
             protected_count: 0,
             last_lock: None,
+            refusals: LockRefusalSummary::default(),
             offline: false,
             ticket_grants: Default::default(),
             language: Language::ZhCn,
@@ -2021,6 +2152,7 @@ mod tests {
             ticketed: None,
             protected_count: 2,
             last_lock: None,
+            refusals: LockRefusalSummary::default(),
             offline: true,
             ticket_grants: Default::default(),
             language: Language::En,
@@ -2042,6 +2174,7 @@ mod tests {
             ticketed: Some(TicketCounts::default()),
             protected_count: 1,
             last_lock: None,
+            refusals: LockRefusalSummary::default(),
             offline: false,
             ticket_grants: Default::default(),
             language: Language::ZhCn,
@@ -2093,6 +2226,7 @@ mod tests {
             }),
             protected_count: 2,
             last_lock: None,
+            refusals: LockRefusalSummary::default(),
             offline: false,
             ticket_grants: Default::default(),
             language: Language::ZhCn,
@@ -2153,6 +2287,7 @@ mod tests {
             ticketed: None,
             protected_count: 1,
             last_lock: None,
+            refusals: LockRefusalSummary::default(),
             offline: false,
             ticket_grants: Default::default(),
             language: Language::ZhCn,
@@ -2259,6 +2394,7 @@ mod tests {
             ticketed: Some(TicketCounts::default()),
             protected_count: 1,
             last_lock: None,
+            refusals: LockRefusalSummary::default(),
             offline: false,
             ticket_grants: Default::default(),
             language: Language::ZhCn,
@@ -2581,5 +2717,126 @@ mod tests {
     fn a_complete_environment_gets_nothing() {
         let variables = vec!["WAYLAND_DISPLAY=wayland-1".to_string()];
         assert!(select_display_vars(variables, |_| true).is_empty());
+    }
+
+    #[test]
+    fn the_tray_tooltip_shows_post_lock_refusals_when_online() {
+        let mut tray = tray_without_hidden();
+        tray.refusals = LockRefusalSummary {
+            generation: 1,
+            count: 2,
+            app_ids: vec!["com.tencent.WeChat".into(), "org.telegram.desktop".into()],
+            app_names: vec!["WeChat".into(), "Telegram".into()],
+        };
+        assert!(
+            tray.tool_tip()
+                .description
+                .contains("上次锁定后有 2 次被拒绝的访问：WeChat、Telegram")
+        );
+        tray.language = Language::En;
+        assert!(
+            tray.tool_tip()
+                .description
+                .contains("2 refused attempts since last lock: WeChat, Telegram")
+        );
+        // Offline trays must not claim stale refusal counts from a daemon
+        // that is no longer reachable.
+        tray.offline = true;
+        assert!(!tray.tool_tip().description.contains("refused"));
+    }
+
+    #[test]
+    fn sync_refusals_caches_names_preserves_on_error_and_clears_on_reset() {
+        let tray = Mutex::new(tray_without_hidden());
+        let ticket_sync = Mutex::new(());
+        let mut resolves = 0;
+
+        sync_refusals(
+            &tray,
+            &ticket_sync,
+            || Some((1, 1, vec!["wechat".into()])),
+            |ids| {
+                resolves += 1;
+                ids.iter().map(|id| id.to_uppercase()).collect()
+            },
+        );
+        assert_eq!(resolves, 1);
+        assert_eq!(tray.lock().unwrap().refusals.app_names, vec!["WECHAT"]);
+
+        // Same generation, count and apps: no redundant name resolution.
+        sync_refusals(
+            &tray,
+            &ticket_sync,
+            || Some((1, 1, vec!["wechat".into()])),
+            |_| {
+                resolves += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(resolves, 1);
+
+        // Count increased for the same app list: keep resolved names without
+        // walking desktop entries again.
+        sync_refusals(
+            &tray,
+            &ticket_sync,
+            || Some((1, 2, vec!["wechat".into()])),
+            |_| {
+                resolves += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(resolves, 1);
+        assert_eq!(tray.lock().unwrap().refusals.count, 2);
+        assert_eq!(tray.lock().unwrap().refusals.app_names, vec!["WECHAT"]);
+
+        // Transient bus error keeps the last known summary instead of clearing it.
+        sync_refusals(
+            &tray,
+            &ticket_sync,
+            || None,
+            |_| {
+                resolves += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(tray.lock().unwrap().refusals.count, 2);
+
+        // A new global lock resets the summary to zero.
+        sync_refusals(
+            &tray,
+            &ticket_sync,
+            || Some((2, 0, Vec::new())),
+            |_| {
+                resolves += 1;
+                Vec::new()
+            },
+        );
+        assert_eq!(resolves, 1);
+        assert_eq!(tray.lock().unwrap().refusals.count, 0);
+        assert!(tray.lock().unwrap().refusals.app_names.is_empty());
+    }
+
+    #[test]
+    fn read_refusals_treats_only_missing_method_as_empty() {
+        let call = zbus::Message::method_call("/Test", "RefusalsSinceLock")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let err = |name: &str| {
+            let reply = zbus::Message::error(&call.header(), name)
+                .unwrap()
+                .build(&"test error")
+                .unwrap();
+            zbus::Error::from(reply)
+        };
+        assert_eq!(
+            read_refusals(Err(err("org.freedesktop.DBus.Error.UnknownMethod"))),
+            Some((0, 0, Vec::new()))
+        );
+        assert_eq!(
+            read_refusals(Err(err("org.freedesktop.DBus.Error.TimedOut"))),
+            None
+        );
     }
 }

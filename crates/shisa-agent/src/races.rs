@@ -27,6 +27,7 @@ fn tray(ticketed: Option<TicketCounts>) -> Mutex<TrayState> {
         hidden_windows: Default::default(),
         ticketed,
         last_lock: None,
+        refusals: LockRefusalSummary::default(),
         offline: false,
         ticket_grants: HashMap::new(),
         language: Language::En,
@@ -109,6 +110,10 @@ impl DaemonReads for FakeDaemon {
 
     fn window_states(&self) -> zbus::Result<Vec<String>> {
         Ok(self.allowed.lock().unwrap().clone())
+    }
+
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
+        Ok((0, 0, Vec::new()))
     }
 }
 

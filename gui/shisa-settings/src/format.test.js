@@ -4,6 +4,7 @@ import {
   ago,
   detail,
   duration,
+  formatLockRefusals,
   iconPixels,
   isPreset,
   isRelockPreset,
@@ -182,4 +183,94 @@ test("language tags outside Chinese are English", () => {
   assert.equal(languageFromTag("en"), "en");
   assert.equal(languageFromTag("de-DE"), "en");
   assert.equal(languageFromTag(undefined), "en");
+});
+
+test("formatLockRefusals formats both languages, resolves names, and caps at three", () => {
+  const apps = new Map([
+    ["com.tencent.WeChat", { name: "WeChat" }],
+    ["org.telegram.desktop", { name: "Telegram" }],
+    ["org.signal.Signal", { name: "Signal" }],
+    ["org.mozilla.Thunderbird", { name: "Thunderbird" }],
+  ]);
+  assert.equal(formatLockRefusals(null, apps, "zh-CN", zh), "");
+  assert.equal(
+    formatLockRefusals({ generation: 1, count: 0, apps: [] }, apps, "en", en),
+    "",
+  );
+  assert.equal(
+    formatLockRefusals(
+      {
+        generation: 1,
+        count: 2,
+        apps: ["com.tencent.WeChat", "org.telegram.desktop"],
+      },
+      apps,
+      "zh-CN",
+      zh,
+    ),
+    "上次锁定后有 2 次被拒绝的访问：WeChat、Telegram",
+  );
+  assert.equal(
+    formatLockRefusals(
+      {
+        generation: 1,
+        count: 1,
+        apps: ["com.tencent.WeChat"],
+      },
+      apps,
+      "en",
+      en,
+    ),
+    "1 refused attempt since last lock: WeChat",
+  );
+  assert.equal(
+    formatLockRefusals(
+      {
+        generation: 1,
+        count: 5,
+        apps: [
+          "com.tencent.WeChat",
+          "org.telegram.desktop",
+          "org.signal.Signal",
+          "org.mozilla.Thunderbird",
+        ],
+      },
+      apps,
+      "zh-CN",
+      zh,
+    ),
+    "上次锁定后有 5 次被拒绝的访问：WeChat、Telegram、Signal 等 1 个应用",
+  );
+  assert.equal(
+    formatLockRefusals(
+      {
+        generation: 1,
+        count: 5,
+        apps: [
+          "com.tencent.WeChat",
+          "org.telegram.desktop",
+          "org.signal.Signal",
+          "org.mozilla.Thunderbird",
+        ],
+      },
+      apps,
+      "en",
+      en,
+    ),
+    "5 refused attempts since last lock: WeChat, Telegram, Signal and 1 more",
+  );
+  // Unknown app ids fall back to their id, and an empty list omits the colon.
+  assert.equal(
+    formatLockRefusals(
+      { generation: 1, count: 2, apps: ["custom.app"] },
+      apps,
+      "en",
+      en,
+    ),
+    "2 refused attempts since last lock: custom.app",
+  );
+  assert.equal(
+    formatLockRefusals({ generation: 1, count: 2, apps: [] }, apps, "zh-CN", zh),
+    "上次锁定后有 2 次被拒绝的访问",
+  );
 });

@@ -362,6 +362,45 @@ fn missed_names(missed: &[(String, u32)], language: Language, env: &Env) -> Stri
     text
 }
 
+/// Format the refused launches since the last global lock for the tray
+/// tooltip. Returns `None` when no refusal occurred. Names are deduplicated in
+/// order of appearance, showing up to three followed by the remaining count.
+pub fn lock_refusals_text(count: u64, app_names: &[String], language: Language) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let mut unique = Vec::new();
+    for name in app_names {
+        if !name.is_empty() && !unique.contains(name) {
+            unique.push(name.clone());
+        }
+    }
+    if unique.is_empty() {
+        return Some(match language {
+            Language::ZhCn => format!("上次锁定后有 {count} 次被拒绝的访问"),
+            Language::En if count == 1 => "1 refused attempt since last lock".into(),
+            Language::En => format!("{count} refused attempts since last lock"),
+        });
+    }
+    let (shown, remaining) = unique.split_at(unique.len().min(3));
+    let mut list = shown.join(match language {
+        Language::ZhCn => "、",
+        Language::En => ", ",
+    });
+    if !remaining.is_empty() {
+        let more = remaining.len();
+        list.push_str(&match language {
+            Language::ZhCn => format!(" 等 {more} 个应用"),
+            Language::En => format!(" and {more} more"),
+        });
+    }
+    Some(match language {
+        Language::ZhCn => format!("上次锁定后有 {count} 次被拒绝的访问：{list}"),
+        Language::En if count == 1 => format!("1 refused attempt since last lock: {list}"),
+        Language::En => format!("{count} refused attempts since last lock: {list}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +424,55 @@ mod tests {
         assert_eq!(
             missed_names(&missed, Language::ZhCn, &env),
             "A、B、C 等 1 个应用"
+        );
+    }
+
+    #[test]
+    fn lock_refusal_summary_formats_both_languages_and_caps_names() {
+        assert_eq!(
+            lock_refusals_text(0, &["WeChat".into()], Language::ZhCn),
+            None
+        );
+        assert_eq!(lock_refusals_text(0, &[], Language::En), None);
+
+        let two = vec!["WeChat".into(), "Telegram".into(), "WeChat".into()];
+        assert_eq!(
+            lock_refusals_text(2, &two, Language::ZhCn).as_deref(),
+            Some("上次锁定后有 2 次被拒绝的访问：WeChat、Telegram")
+        );
+        assert_eq!(
+            lock_refusals_text(2, &two, Language::En).as_deref(),
+            Some("2 refused attempts since last lock: WeChat, Telegram")
+        );
+        assert_eq!(
+            lock_refusals_text(1, &["WeChat".into()], Language::En).as_deref(),
+            Some("1 refused attempt since last lock: WeChat")
+        );
+
+        let four: Vec<String> = ["WeChat", "Telegram", "Signal", "Mail"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            lock_refusals_text(5, &four, Language::ZhCn).as_deref(),
+            Some("上次锁定后有 5 次被拒绝的访问：WeChat、Telegram、Signal 等 1 个应用")
+        );
+        assert_eq!(
+            lock_refusals_text(5, &four, Language::En).as_deref(),
+            Some("5 refused attempts since last lock: WeChat, Telegram, Signal and 1 more")
+        );
+
+        assert_eq!(
+            lock_refusals_text(1, &[], Language::ZhCn).as_deref(),
+            Some("上次锁定后有 1 次被拒绝的访问")
+        );
+        assert_eq!(
+            lock_refusals_text(1, &[], Language::En).as_deref(),
+            Some("1 refused attempt since last lock")
+        );
+        assert_eq!(
+            lock_refusals_text(3, &[String::new()], Language::En).as_deref(),
+            Some("3 refused attempts since last lock")
         );
     }
 

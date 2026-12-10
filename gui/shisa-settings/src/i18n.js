@@ -198,6 +198,9 @@ const zh = {
   "restore.lockAllHint": "只锁定受保护的应用，未受保护的应用不受影响。",
   "restore.restored": "已恢复，窗口马上回来。",
   "restore.waiting": "正在恢复…",
+  "restore.refusals": "上次锁定后有 {count} 次被拒绝的访问：{apps}",
+  "restore.refusals.noApps": "上次锁定后有 {count} 次被拒绝的访问",
+  "restore.refusals.more": "{apps} 等 {count} 个应用",
   "restore.error.read": "无法读取隐藏窗口。",
   "restore.error.restore": "无法恢复窗口，请重试。",
   "restore.error.lock": "无法上锁，请重试。",
@@ -452,6 +455,11 @@ const en = {
     "Only protected apps are locked. Unprotected apps are unaffected.",
   "restore.restored": "Restored. The window is coming back.",
   "restore.waiting": "Restoring…",
+  "restore.refusals":
+    "{count} refused attempt since last lock: {apps}|{count} refused attempts since last lock: {apps}",
+  "restore.refusals.noApps":
+    "{count} refused attempt since last lock|{count} refused attempts since last lock",
+  "restore.refusals.more": "{apps} and {count} more",
   "restore.error.read": "Could not read hidden windows.",
   "restore.error.restore": "Could not restore the window. Try again.",
   "restore.error.lock": "Could not lock. Try again.",
