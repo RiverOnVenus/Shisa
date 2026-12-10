@@ -177,7 +177,7 @@ fn interface_and_settings_changes() {
 
     let wait = Duration::from_secs(60);
     let deadline = activity::after(wait);
-    log.record(uid(), 1, "app", 42, activity::ASKED, deadline);
+    log.record(uid(), 1, "app", 42, activity::ASKED, deadline, 0);
     let (pending, _, _, _) = manager.recent_launches().unwrap();
     assert_eq!((pending[0].5, pending[0].6), (deadline, 0));
     log.resolve(1, activity::GRANTED);
@@ -916,9 +916,9 @@ fn refusals_since_lock_tracks_only_global_locks() {
 
     // No global lock has happened yet, and an app-scoped lock does not start one.
     assert_eq!(manager.refusals_since_lock().unwrap(), (0, 0, vec![]));
-    log.record(uid(), 1, "app", 10, activity::DENIED, 0);
+    log.record(uid(), 1, "app", 10, activity::DENIED, 0, 0);
     manager.lock("app").unwrap();
-    log.record(uid(), 2, "app", 11, activity::ASKED, 0);
+    log.record(uid(), 2, "app", 11, activity::ASKED, 0, 0);
     assert_eq!(manager.refusals_since_lock().unwrap(), (0, 0, vec![]));
 
     // A global lock starts generation 1; pre-lock prompts revoked after it do
@@ -927,9 +927,9 @@ fn refusals_since_lock_tracks_only_global_locks() {
     log.resolve(2, activity::REVOKED);
     assert_eq!(manager.refusals_since_lock().unwrap(), (1, 0, vec![]));
 
-    log.record(uid(), 3, "wechat", 12, activity::ASKED, 0);
+    log.record(uid(), 3, "wechat", 12, activity::ASKED, 0, 1);
     log.resolve(3, activity::DENIED);
-    log.record(uid(), 4, "telegram", 13, activity::ASKED, 0);
+    log.record(uid(), 4, "telegram", 13, activity::ASKED, 0, 1);
     log.resolve(4, activity::CANCELLED);
     // An app-scoped lock does not clear the global-lock summary.
     manager.lock("app").unwrap();

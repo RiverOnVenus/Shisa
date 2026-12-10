@@ -109,13 +109,19 @@ pub fn after(d: Duration) -> i64 {
 impl Log {
     /// A launch that is already decided, or one that starts waiting for the
     /// user. `until` is `after(timeout)` for `ASKED`, zero otherwise.
-    pub fn record(&self, uid: u32, id: u64, app: &str, pid: i32, kind: &'static str, until: i64) {
+    /// `lock_generation` is the post-lock window the launch was decided under.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        uid: u32,
+        id: u64,
+        app: &str,
+        pid: i32,
+        kind: &'static str,
+        until: i64,
+        lock_generation: u64,
+    ) {
         let mut inner = self.inner.lock().unwrap();
-        let lock_generation = inner
-            .since_lock
-            .get(&uid)
-            .map(|since| since.generation)
-            .unwrap_or(0);
         {
             let counts = inner.counts.entry(uid).or_default();
             counts.requests += 1;
@@ -140,6 +146,7 @@ impl Log {
             _ => {
                 if lock_generation > 0
                     && let Some(since) = inner.since_lock.get_mut(&uid)
+                    && since.generation == lock_generation
                 {
                     since.note_refusal(app);
                 }
@@ -190,6 +197,17 @@ impl Log {
         {
             since.note_refusal(&pending.app);
         }
+    }
+
+    /// The current post-lock window for `uid`. Capture this under the policy
+    /// state lock, which also guards the global lock's window reset.
+    pub fn refusal_generation(&self, uid: u32) -> u64 {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .since_lock
+            .get(&uid)
+            .map(|since| since.generation)
+            .unwrap_or(0)
     }
 
     /// Start a fresh post-lock refusal window for `uid`. Only refusals of
@@ -245,7 +263,7 @@ mod tests {
     fn keeps_only_the_last_entries() {
         let log = Log::default();
         for i in 0..(KEEP as u64 + 10) {
-            log.record(1000, i, "app", i as i32, TICKET, 0);
+            log.record(1000, i, "app", i as i32, TICKET, 0, 0);
         }
         let (rows, requests, allowed, denied) = log.recent(1000);
         assert_eq!(rows.len(), KEEP);
@@ -259,10 +277,10 @@ mod tests {
     fn each_user_keeps_its_own_rows() {
         let log = Log::default();
         for i in 0..(KEEP as u64 + 5) {
-            log.record(1000, i, "mine", i as i32, TICKET, 0);
+            log.record(1000, i, "mine", i as i32, TICKET, 0, 0);
         }
         for i in 0..3 {
-            log.record(2000, i, "theirs", i as i32, TICKET, 0);
+            log.record(2000, i, "theirs", i as i32, TICKET, 0, 0);
         }
         assert_eq!(log.recent(1000).0.len(), KEEP);
         assert_eq!(log.recent(2000).0.len(), 3);
@@ -273,7 +291,7 @@ mod tests {
     #[test]
     fn resolve_moves_a_waiting_row_and_counts_it_once() {
         let log = Log::default();
-        log.record(1000, 1, "app", 42, ASKED, after(Duration::from_secs(60)));
+        log.record(1000, 1, "app", 42, ASKED, after(Duration::from_secs(60)), 0);
         let (rows, requests, allowed, denied) = log.recent(1000);
         assert_eq!(rows[0].4, ASKED);
         assert_eq!((requests, allowed, denied), (1, 0, 0));
@@ -289,12 +307,12 @@ mod tests {
         log.resolve(1, DENIED);
         assert_eq!(log.recent(1000).2, 1);
 
-        log.record(1000, 2, "app", 43, ASKED, 0);
+        log.record(1000, 2, "app", 43, ASKED, 0, 0);
         log.resolve(2, TIMEOUT);
         assert_eq!(log.recent(1000).3, 1);
-        log.record(1000, 3, "app", 44, ASKED, 0);
+        log.record(1000, 3, "app", 44, ASKED, 0, 0);
         log.resolve(3, CANCELLED);
-        log.record(1000, 4, "app", 45, ASKED, 0);
+        log.record(1000, 4, "app", 45, ASKED, 0, 0);
         log.resolve(4, FAILED);
         assert_eq!(log.recent(1000).3, 3);
     }
@@ -302,8 +320,8 @@ mod tests {
     #[test]
     fn only_the_callers_rows_and_totals() {
         let log = Log::default();
-        log.record(1000, 1, "mine", 1, TICKET, 0);
-        log.record(2000, 2, "theirs", 2, DENIED, 0);
+        log.record(1000, 1, "mine", 1, TICKET, 0, 0);
+        log.record(2000, 2, "theirs", 2, DENIED, 0, 0);
         let (rows, requests, allowed, denied) = log.recent(1000);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2, "mine");
@@ -315,10 +333,10 @@ mod tests {
     #[test]
     fn an_answer_after_row_eviction_still_counts_once() {
         let log = Log::default();
-        log.record(1000, 1, "waiting", 42, ASKED, 0);
+        log.record(1000, 1, "waiting", 42, ASKED, 0, 0);
         for id in 2..=KEEP as u64 + 1 {
-            log.record(1000, id, "busy", 43, TICKET, 0);
-            log.record(2000, id + KEEP as u64, "other", 44, TICKET, 0);
+            log.record(1000, id, "busy", 43, TICKET, 0, 0);
+            log.record(2000, id + KEEP as u64, "other", 44, TICKET, 0, 0);
         }
         log.resolve(1, DENIED);
         log.resolve(1, GRANTED);
@@ -344,8 +362,8 @@ mod tests {
     fn refusals_since_lock_only_count_attempts_after_the_last_global_lock() {
         let log = Log::default();
         // Refusals before any global lock are not part of a lending window.
-        log.record(1000, 1, "wechat", 10, DENIED, 0);
-        log.record(1000, 2, "signal", 11, ASKED, 0);
+        log.record(1000, 1, "wechat", 10, DENIED, 0, 0);
+        log.record(1000, 2, "signal", 11, ASKED, 0, 0);
         assert_eq!(log.refusals_since_lock(1000), (0, 0, vec![]));
 
         // A global lock starts generation 1. A prompt that began before it and
@@ -355,22 +373,22 @@ mod tests {
         assert_eq!(log.refusals_since_lock(1000), (1, 0, vec![]));
 
         // Allowed launches after the lock are ignored.
-        log.record(1000, 3, "notes", 12, TICKET, 0);
-        log.record(1000, 4, "notes", 13, ASKED, 0);
+        log.record(1000, 3, "notes", 12, TICKET, 0, 1);
+        log.record(1000, 4, "notes", 13, ASKED, 0, 1);
         log.resolve(4, GRANTED);
         assert_eq!(log.refusals_since_lock(1000), (1, 0, vec![]));
 
         // Post-lock refusals across all refusal kinds are counted once each,
         // keeping distinct app ids in order of first refusal.
-        log.record(1000, 5, "wechat", 14, ASKED, 0);
+        log.record(1000, 5, "wechat", 14, ASKED, 0, 1);
         log.resolve(5, DENIED);
-        log.record(1000, 6, "telegram", 15, ASKED, 0);
+        log.record(1000, 6, "telegram", 15, ASKED, 0, 1);
         log.resolve(6, CANCELLED);
-        log.record(1000, 7, "wechat", 16, ASKED, 0);
+        log.record(1000, 7, "wechat", 16, ASKED, 0, 1);
         log.resolve(7, TIMEOUT);
-        log.record(1000, 8, "mail", 17, ASKED, 0);
+        log.record(1000, 8, "mail", 17, ASKED, 0, 1);
         log.resolve(8, REVOKED);
-        log.record(1000, 9, "mail", 18, DENIED, 0);
+        log.record(1000, 9, "mail", 18, DENIED, 0, 1);
         // Duplicate resolves for an already-resolved id are ignored.
         log.resolve(5, DENIED);
         assert_eq!(
@@ -384,7 +402,7 @@ mod tests {
 
         // Another user's refusals and locks stay isolated.
         log.note_global_lock(2000);
-        log.record(2000, 10, "other", 19, DENIED, 0);
+        log.record(2000, 10, "other", 19, DENIED, 0, 1);
         assert_eq!(log.refusals_since_lock(2000), (1, 1, vec!["other".into()]));
         assert_eq!(log.refusals_since_lock(1000).1, 5);
 
@@ -394,12 +412,29 @@ mod tests {
     }
 
     #[test]
+    fn stale_generations_do_not_enter_a_new_lock_window() {
+        let log = Log::default();
+        log.note_global_lock(1000);
+        let old_generation = log.refusal_generation(1000);
+        log.note_global_lock(1000);
+
+        log.record(1000, 1, "waiting", 10, ASKED, 0, old_generation);
+        log.resolve(1, REVOKED);
+        log.record(1000, 2, "wechat", 11, DENIED, 0, old_generation);
+        assert_eq!(log.refusals_since_lock(1000), (2, 0, vec![]));
+
+        let current_generation = log.refusal_generation(1000);
+        log.record(1000, 3, "wechat", 12, DENIED, 0, current_generation);
+        assert_eq!(log.refusals_since_lock(1000), (2, 1, vec!["wechat".into()]));
+    }
+
+    #[test]
     fn refusals_since_lock_survive_row_eviction_and_cap_unique_apps() {
         let log = Log::default();
         log.note_global_lock(1000);
-        log.record(1000, 1, "waiting", 42, ASKED, 0);
+        log.record(1000, 1, "waiting", 42, ASKED, 0, 1);
         for id in 2..=(KEEP as u64 + 5) {
-            log.record(1000, id, &format!("app-{id}"), 43, DENIED, 0);
+            log.record(1000, id, &format!("app-{id}"), 43, DENIED, 0, 1);
         }
         // Row 1 was evicted from `entries`, yet resolving it still increments
         // the post-lock counter without growing `apps` past `KEEP`.

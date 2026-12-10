@@ -284,11 +284,8 @@ fn on_request(
     req: Request,
 ) {
     let pid = req.pid;
-    let decision = match req.file() {
-        Ok(file) => state
-            .lock()
-            .unwrap()
-            .decide(&RealProcs, file, pid, Instant::now()),
+    let file = match req.file() {
+        Ok(file) => file,
         Err(e) => {
             // The event exists only for a marked inode. An unidentified file
             // cannot be proven unprotected, so deny it.
@@ -296,6 +293,15 @@ fn on_request(
             let _ = req.answer(false);
             return;
         }
+    };
+    let (decision, lock_generation) = {
+        let mut state = state.lock().unwrap();
+        let decision = state.decide(&RealProcs, file, pid, Instant::now());
+        let lock_generation = decision
+            .uid
+            .map(|uid| activity.refusal_generation(uid))
+            .unwrap_or(0);
+        (decision, lock_generation)
     };
     debug!(pid, why = ?decision.why, "exec request");
     // A one-shot ticket was used up, or an expired one was found while
@@ -314,7 +320,15 @@ fn on_request(
         // A launch decided without the user. An unprotected file or another
         // user's app names no app of this caller, so nothing is recorded.
         if let (Some(uid), Some(app)) = (decision.uid, decision.app.as_deref()) {
-            activity.record(uid, events.next_id(), app, pid, kind_of(decision.why), 0);
+            activity.record(
+                uid,
+                events.next_id(),
+                app,
+                pid,
+                kind_of(decision.why),
+                0,
+                lock_generation,
+            );
             // A refused launch can leave a sandbox behind. The agent stops a
             // Portable one after this signal.
             if !decision.why.allows() {
@@ -358,7 +372,15 @@ fn on_request(
     // unauthenticated launch.
     if held_exec_crowded(pending.iter().map(|p| (p.uid, p.app.as_str())), uid, &app) {
         debug!(pid, uid, %app, "too many held launches, denying");
-        activity.record(uid, events.next_id(), &app, pid, activity::DENIED, 0);
+        activity.record(
+            uid,
+            events.next_id(),
+            &app,
+            pid,
+            activity::DENIED,
+            0,
+            lock_generation,
+        );
         notify_refused(state, bus, uid, &app);
         let _ = req.answer(false);
         return;
@@ -388,7 +410,15 @@ fn on_request(
     // could be reused before polkit looks at it.
     let Some(start) = RealProcs.stat(pid).map(|(_, start)| start) else {
         debug!(pid, "caller disappeared before authentication");
-        activity.record(uid, events.next_id(), &app, pid, activity::DENIED, 0);
+        activity.record(
+            uid,
+            events.next_id(),
+            &app,
+            pid,
+            activity::DENIED,
+            0,
+            lock_generation,
+        );
         notify_refused(state, bus, uid, &app);
         let _ = req.answer(false);
         return;
@@ -402,6 +432,7 @@ fn on_request(
         pid,
         activity::ASKED,
         activity::after(timeout),
+        lock_generation,
     );
     polkit::spawn(
         checks,

@@ -478,14 +478,12 @@ impl ManagerIface {
                 if global {
                     let cleared = state.clear_tickets(uid);
                     state.invalidate_settings(uid);
+                    self.activity.note_global_lock(uid);
                     cleared
                 } else {
                     state.lock_app(uid, app_id).into_iter().collect()
                 }
             };
-            if global {
-                self.activity.note_global_lock(uid);
-            }
             let destinations = if global {
                 // A settings window's polkit decision belongs to its
                 // process. Ask it to exit so the decision cannot be used
