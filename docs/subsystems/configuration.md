@@ -26,6 +26,10 @@ hiding enabled therefore requires editing the file as well, since a cold
 start has no last good policy to fall back to. The
 [window layer](window-management.md#hiding-notifications) applies the modes.
 
+`clear_clipboard_on_lock` is also omitted when false. Enabling it makes a
+global `Lock` clear the current clipboard and Klipper history in the user's
+session (see [Lock protected apps](window-management.md#lock-protected-apps-and-its-result)).
+
 ### Interface language
 
 `$XDG_CONFIG_HOME/shisa/ui.toml` belongs to the desktop user so changing
@@ -61,9 +65,11 @@ credentials.
   register against the daemon instance it will call. A global or screen lock
   ends retained settings authorization. See
   [Authentication](authentication.md#policy-and-identity).
-- `Lock` revokes both the launch ticket and window allowance. `Hide` keeps
-  the ticket, and `Unhide` requires it. Changing a grace period drops the
-  ticket while preserving the window allowance.
+- `Lock` revokes both the launch ticket and window allowance. A global lock
+  also emits `GlobalLocked` to the session agent, which reads
+  `ClearClipboardOnLock` and clears Klipper when the option is enabled.
+  `Hide` keeps the ticket, and `Unhide` requires it. Changing a grace period
+  drops the ticket while preserving the window allowance.
 - The CLI's local resolver fallback is reserved for an absent service.
   A timeout or permission error keeps the daemon error path. A lock timeout
   must avoid a second window check or notification.

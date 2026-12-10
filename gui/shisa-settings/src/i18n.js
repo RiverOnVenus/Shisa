@@ -76,6 +76,9 @@ const zh = {
   "general.grace.name": "默认免密时长",
   "general.clear.name": "锁屏时收回认证",
   "general.clear.note": "开启后，锁屏也会隐藏受保护窗口。",
+  "general.clipboard.name": "锁定时清理剪贴板",
+  "general.clipboard.note":
+    "点「锁定受保护应用」时清空当前剪贴板和 Klipper 历史，避免借用者直接粘贴。仅在 Plasma 的 Klipper 运行时生效。",
   "general.timeout.name": "认证超时",
   "general.timeout.note":
     "超时会拒绝启动。Arch 默认连续 3 次认证失败（可含取消与超时）会暂停应用锁约 10 分钟，不影响登录。使用 pam_faillock 时可运行",
@@ -304,6 +307,9 @@ const en = {
   "general.clear.name": "Revoke authorization on screen lock",
   "general.clear.note":
     "Screen lock also hides protected windows when enabled.",
+  "general.clipboard.name": "Clear clipboard on lock",
+  "general.clipboard.note":
+    "Lock protected apps clears the current clipboard and Klipper history, so whoever borrows the desktop cannot paste them. Applies when Plasma's Klipper is running.",
   "general.timeout.name": "Authentication timeout",
   "general.timeout.note":
     "A timeout refuses the launch. On Arch, the default is a 10-minute app-lock pause after three failures, which can include cancellations and timeouts. Login is unaffected. With pam_faillock, clear the pause by running",

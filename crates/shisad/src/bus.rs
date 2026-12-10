@@ -482,6 +482,14 @@ impl ManagerIface {
             (cleared, destinations)
         };
         let agent = self.agents.lock().unwrap().get(&uid).cloned();
+        if global
+            && let Some(agent) = agent.as_deref()
+            && let Err(e) = conn
+                .emit_signal(Some(agent), OBJECT_PATH, INTERFACE, "GlobalLocked", &())
+                .await
+        {
+            debug!("GlobalLocked: {e}");
+        }
         if let Some(agent) = agent {
             for app in cleared {
                 state_changed(conn, &agent, app, false).await;
@@ -730,6 +738,18 @@ impl ManagerIface {
         Ok(self.state.lock().unwrap().global_config(uid))
     }
 
+    /// Whether a global lock clears the clipboard and Klipper history. The
+    /// agent reads this after `GlobalLocked`, because it runs on the user's
+    /// session bus while shisad runs as root.
+    async fn clear_clipboard_on_lock(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<bool> {
+        let uid = caller_uid(conn, &hdr).await?;
+        Ok(self.state.lock().unwrap().clear_clipboard_on_lock(uid))
+    }
+
     /// The generation a settings window records around its signal
     /// subscription and registration. A lock in that gap has no registered
     /// destination to signal, but changes the generation.
@@ -768,7 +788,8 @@ impl ManagerIface {
     /// Change one option. An empty app id addresses the user's global
     /// settings. Supported keys: grace_seconds, autostart, paths,
     /// relock_after_unfocus_seconds, notification_hiding,
-    /// clear_on_screen_lock, prompt_timeout_seconds. `notification_hiding`
+    /// clear_on_screen_lock, clear_clipboard_on_lock, prompt_timeout_seconds.
+    /// `notification_hiding`
     /// takes "off", "with_windows", or "always" and writes both stored flags.
     async fn set_option(
         &self,
@@ -787,7 +808,10 @@ impl ManagerIface {
         // An empty app id means the global settings, so the key has to match:
         // otherwise the authentication box would name one app while the change
         // lands in the global section (docs/subsystems/configuration.md).
-        let global_only = matches!(key, "clear_on_screen_lock" | "prompt_timeout_seconds");
+        let global_only = matches!(
+            key,
+            "clear_on_screen_lock" | "clear_clipboard_on_lock" | "prompt_timeout_seconds"
+        );
         let app_only = matches!(
             key,
             "autostart" | "paths" | "relock_after_unfocus_seconds" | "notification_hiding"
@@ -988,6 +1012,10 @@ fn parse_option(key: &str, value: &zbus::zvariant::Value<'_>) -> zbus::fdo::Resu
         "relock_after_unfocus_seconds" => seconds(value).map(Change::Relock).ok_or_else(invalid),
         "clear_on_screen_lock" => match value {
             Value::Bool(on) => Ok(Change::ClearOnLock(*on)),
+            _ => Err(invalid()),
+        },
+        "clear_clipboard_on_lock" => match value {
+            Value::Bool(on) => Ok(Change::ClearClipboardOnLock(*on)),
             _ => Err(invalid()),
         },
         "notification_hiding" => match value {

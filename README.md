@@ -71,6 +71,8 @@ Starting a protected app from the menu, a terminal, a file association, or D-Bus
 
 Closing a protected app's last window drops its window permission. Reopening it within the grace period uses the existing ticket. After the grace period or a manual lock, opening it from the app's own tray icon or the restore panel asks for the app-lock password.
 
+General also has **Clear clipboard on lock**, off by default. When enabled, a global lock clears the current clipboard and Klipper history through `org.kde.klipper`, so a copied code or link does not wait in the paste menu. It applies while Plasma's Klipper is running. Locking one app does not clear the clipboard.
+
 ### Focus-loss hiding
 
 Off by default. With **Hide when focus is lost** on, a protected window hides when it loses focus but keeps its launch ticket, so it can return without a password within the grace period, five minutes by default.
@@ -116,6 +118,7 @@ Shisa leaves desktop entries, app binaries, processes, and app data untouched. I
 
 - A copied binary, a direct call to the sandbox runtime, or a configuration the resolver cannot read can escape launch protection.
 - App data is not encrypted. Programs under the same account can read it and can interfere with window hiding.
+- Clipboard cleanup covers Klipper only. Other clipboard managers are left alone.
 - Notifications stay visible unless an app's **Notification hiding** is set to **With windows** or **Always**. Notifications that arrive during Do Not Disturb still enter the history.
 
 See the [threat model](docs/architecture.md#threat-model) for the full list.

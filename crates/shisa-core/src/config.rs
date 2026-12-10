@@ -39,6 +39,11 @@ pub struct UserConfig {
 pub struct Global {
     pub grace_seconds: u64,
     pub clear_on_screen_lock: bool,
+    /// Clear the current clipboard and Klipper's history after a global
+    /// lock. Written only when on, so a policy that never used it stays
+    /// readable by an older shisad, which refuses unknown fields.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_clipboard_on_lock: bool,
     pub prompt_timeout_seconds: u64,
 }
 
@@ -47,6 +52,7 @@ impl Default for Global {
         Global {
             grace_seconds: DEFAULT_GRACE_SECONDS,
             clear_on_screen_lock: true,
+            clear_clipboard_on_lock: false,
             prompt_timeout_seconds: DEFAULT_PROMPT_TIMEOUT_SECONDS,
         }
     }
@@ -184,6 +190,7 @@ mod tests {
             [global]
             grace_seconds = 300
             clear_on_screen_lock = true
+            clear_clipboard_on_lock = true
             prompt_timeout_seconds = 60
 
             [[apps]]
@@ -208,6 +215,7 @@ mod tests {
         assert!(cfg.apps[0].paths.is_empty());
         assert!(!cfg.apps[0].hide_notifications);
         assert!(!cfg.apps[0].mute_notifications);
+        assert!(!cfg.global.clear_clipboard_on_lock);
         assert!(UserConfig::parse("").unwrap().apps.is_empty());
     }
 
@@ -281,6 +289,20 @@ mod tests {
         assert!(written.contains("mute_notifications = true"));
         assert_eq!(UserConfig::parse(&written).unwrap(), on);
         assert!(UserConfig::parse("[[apps]]\nid = \"a\"\nmute_notifications = 1\n").is_err());
+    }
+
+    #[test]
+    fn clear_clipboard_on_lock_defaults_off_and_round_trips() {
+        let off = UserConfig::parse("[global]\nclear_clipboard_on_lock = false\n").unwrap();
+        assert!(!off.global.clear_clipboard_on_lock);
+        assert!(!off.to_toml().unwrap().contains("clear_clipboard_on_lock"));
+
+        let on = UserConfig::parse("[global]\nclear_clipboard_on_lock = true\n").unwrap();
+        assert!(on.global.clear_clipboard_on_lock);
+        let written = on.to_toml().unwrap();
+        assert!(written.contains("clear_clipboard_on_lock = true"));
+        assert_eq!(UserConfig::parse(&written).unwrap(), on);
+        assert!(UserConfig::parse("[global]\nclear_clipboard_on_lock = 1\n").is_err());
     }
 
     #[test]

@@ -116,6 +116,8 @@ pub trait Manager {
     /// Global grace period, whether the screen lock drops tickets, and the
     /// wait limit.
     fn global_config(&self) -> zbus::Result<(u64, bool, u64)>;
+    /// Whether a global lock clears the clipboard and Klipper history.
+    fn clear_clipboard_on_lock(&self) -> zbus::Result<bool>;
     /// Generation that invalidates a settings window's retained polkit
     /// authorization after a global or screen lock.
     fn settings_generation(&self) -> zbus::Result<u64>;
@@ -151,6 +153,11 @@ pub trait Manager {
     /// The screen unlocked and the window layer has to be reapplied.
     #[zbus(signal)]
     fn session_unlocked(&self) -> zbus::Result<()>;
+
+    /// A global lock revoked every app. The agent clears Klipper when the
+    /// user enabled that option.
+    #[zbus(signal)]
+    fn global_locked(&self) -> zbus::Result<()>;
 
     /// A global lock or screen lock invalidated the settings authorization.
     /// The window has to exit so its retained polkit decision cannot be

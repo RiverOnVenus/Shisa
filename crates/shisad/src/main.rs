@@ -1173,6 +1173,7 @@ mod tests {
                 prompt_timeout: Duration::from_secs(60),
                 global_grace: Duration::from_secs(300),
                 clear_on_lock: true,
+                clear_clipboard_on_lock: false,
                 apps: vec![AppPolicy {
                     id: "a".into(),
                     grace: Duration::from_secs(300),

@@ -77,7 +77,12 @@
   // Whether the relock picker shows its number field.
   let relockApp = $state(false);
 
-  let global = $state({ grace: 300, clearOnLock: true, promptTimeout: 60 });
+  let global = $state({
+    grace: 300,
+    clearOnLock: true,
+    promptTimeout: 60,
+    clipboardOnLock: null,
+  });
   let graceGlobal = $state(false);
   let globalGeneration = 0;
   let newPath = $state("");
@@ -652,7 +657,16 @@
     try {
       const [grace, clearOnLock, promptTimeout] = await invoke("global_config");
       if (gen !== globalGeneration) return;
-      global = { grace, clearOnLock, promptTimeout };
+      // The clipboard option is read separately so an older daemon still
+      // lets the rest of General load. Null leaves the control out.
+      let clipboardOnLock = null;
+      try {
+        clipboardOnLock = await invoke("clipboard_on_lock");
+      } catch {
+        clipboardOnLock = null;
+      }
+      if (gen !== globalGeneration) return;
+      global = { grace, clearOnLock, promptTimeout, clipboardOnLock };
       graceGlobal = !isPreset(grace);
       globalReady = true;
       // The cards render after this assignment. Wait for them so the first
@@ -873,6 +887,13 @@
   function setClearOnLock(on) {
     change(
       () => invoke("set_clear_on_lock", { on }),
+      loadGlobal,
+    );
+  }
+
+  function setClipboardOnLock(on) {
+    change(
+      () => invoke("set_clipboard_on_lock", { on }),
       loadGlobal,
     );
   }
@@ -1395,6 +1416,22 @@
                   onclick={() => setClearOnLock(!global.clearOnLock)}
                 ><i></i></button>
               </div>
+              {#if global.clipboardOnLock !== null}
+                <div class="prefrow">
+                  <div class="who">
+                    <div class="name">{t("general.clipboard.name")}</div>
+                    <div class="sub">{t("general.clipboard.note")}</div>
+                  </div>
+                  <button
+                    class="lib-switch"
+                    class:on={global.clipboardOnLock}
+                    role="switch"
+                    aria-checked={global.clipboardOnLock}
+                    aria-label={t("general.clipboard.name")}
+                    onclick={() => setClipboardOnLock(!global.clipboardOnLock)}
+                  ><i></i></button>
+                </div>
+              {/if}
               <div class="prefrow">
                 <div class="who">
                   <div class="name-line">
