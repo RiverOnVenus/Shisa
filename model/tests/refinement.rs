@@ -174,6 +174,7 @@ fn real_policy(present: &[[bool; APPS]; USERS], users_present: &[bool; USERS]) -
                 prompt_timeout: TICK * u32::from(PROMPT_TIMEOUT),
                 global_grace: Duration::from_secs(120),
                 clear_on_lock: CLEAR_ON_LOCK[user],
+                clear_clipboard_on_lock: false,
                 apps,
             },
         );
