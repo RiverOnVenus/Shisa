@@ -94,6 +94,9 @@ function boot(options = {}) {
     if (args[3] === "HiddenWindows") {
       args[args.length - 1](!options.rejectHidden);
     }
+    if (args[3] === "MediaWindows") {
+      args.at(-1)(!options.rejectMediaWindows);
+    }
     if (args[3] === "WindowEvent") {
       args[args.length - 1](options.windowEventReply ?? !options.rejectWindowEvent);
     }
@@ -109,6 +112,39 @@ function boot(options = {}) {
 function methodCalls(env, method) {
   return env.calls.filter((call) => call[3] === method);
 }
+
+test("the media inventory reports background PIDs and retries a rejected snapshot", () => {
+  const hidden = makeWindow("app", "app", 101);
+  const allowed = makeWindow("other", "other", 102);
+  const unrelated = makeWindow("unprotected", "unprotected", 103);
+  const env = boot({
+    locked: ["app", "other"],
+    allowed: ["other"],
+    windows: [hidden, allowed, unrelated],
+    rejectMediaWindows: true,
+  });
+  const expected = [[101, "app"], [102, "other"], [103, ""]];
+  assert.deepEqual(JSON.parse(methodCalls(env, "MediaWindows").at(-1)[6]), expected);
+  env.options.rejectMediaWindows = false;
+  env.options.state = [1, 1, ["app", "other"], ["other"], [], ""];
+  env.timers[0].onTimeout();
+  env.timers[0].onTimeout();
+  const reports = methodCalls(env, "MediaWindows");
+  assert.equal(reports.length, 2);
+  assert.deepEqual(JSON.parse(reports[1][6]), expected);
+
+  env.windows.push(makeWindow("other", "other", 101));
+  env.handlers.added[0](env.windows.at(-1));
+  assert.deepEqual(JSON.parse(methodCalls(env, "MediaWindows").at(-1)[6]),
+    [[101, ""], [102, "other"], [103, ""]]);
+});
+
+test("an unprotected window sharing a PID prevents media attribution", () => {
+  const hidden = makeWindow("app", "app", 101);
+  const unrelated = makeWindow("unprotected", "unprotected", 101);
+  const env = boot({ locked: ["app"], windows: [hidden, unrelated] });
+  assert.deepEqual(JSON.parse(methodCalls(env, "MediaWindows")[0][6]), [[101, ""]]);
+});
 
 test("a locked app's window is concealed in every surface", () => {
   const window = makeWindow("org.kde.kate", "kate");

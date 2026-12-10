@@ -484,6 +484,24 @@ impl WindowService {
         true
     }
 
+    async fn media_windows(
+        &self,
+        generation: &str,
+        sequence: &str,
+        windows: &str,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> bool {
+        if !from_kwin(conn, &hdr).await {
+            return false;
+        }
+        let (Ok(generation), Ok(sequence)) = (generation.parse(), sequence.parse()) else {
+            return false;
+        };
+        generation == self.ready.expected.load(Ordering::SeqCst)
+            && super::media::publish_windows((generation, sequence), windows)
+    }
+
     /// The result of this call's fresh window check, for the panel and the
     /// CLI. A missing report is not an error here: the status says whether
     /// KWin was silent or has no scripting interface on this desktop.
