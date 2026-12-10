@@ -3,7 +3,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use proptest::prelude::*;
 
-use super::plasma::Groups;
 use super::*;
 
 const BEFORE: &str = "# keep original formatting\r\n[Applications][chat]\r\n ShowPopups = yes\r\nShowBadges=false\r\nSeen=true\r\n";

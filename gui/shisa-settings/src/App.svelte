@@ -62,9 +62,9 @@
 
   // App page. `ready` keeps the controls hidden until the daemon answered, so
   // they never show defaults and then jump.
-  // notificationHiding is null when the daemon predates the option or the
+  // notifications is null when the daemon predates the option or the
   // read failed, and the page then leaves the control out.
-  let config = $state({ grace: 300, autostart: false, relock: 0, notificationHiding: null, protected: false, ready: false });
+  let config = $state({ grace: 300, autostart: false, relock: 0, notifications: null, protected: false, ready: false });
   let resolved = $state([]);
   let notes = $state([]);
   // Null while the resolve request is in flight, true on a successful read,
@@ -519,21 +519,21 @@
     newPath = "";
     rememberApp(id);
     const row = apps.find((a) => a.id === id);
-    config = { grace: 0, autostart: false, relock: 0, notificationHiding: null, protected: row?.protected === true, ready: false };
+    config = { grace: 0, autostart: false, relock: 0, notifications: null, protected: row?.protected === true, ready: false };
     resolved = [];
     notes = [];
     resolveOk = null;
     // Asking both at once avoids a half-loaded page. A failed resolve is
     // kept as an unknown, not as "this app cannot be protected".
     try {
-      const [cfg, res, notificationHiding] = await Promise.all([
+      const [cfg, res, notifications] = await Promise.all([
         invoke("app_config", { appId: id }),
         invoke("resolve_app", { appId: id }).then(
           (value) => ({ ok: true, value }),
           (reason) => ({ ok: false, reason }),
         ),
         // An unknown answer hides the control rather than showing a guess.
-        invoke("notification_mode", { appId: id }).catch(() => null),
+        invoke("notification_settings", { appId: id }).catch(() => null),
       ]);
       // The user may have moved on while the daemon was answering. The
       // generation orders two reads of the same app in an A → B → A switch.
@@ -542,7 +542,7 @@
         grace: cfg[0],
         autostart: cfg[1],
         relock: cfg[3],
-        notificationHiding: typeof notificationHiding === "string" ? notificationHiding : null,
+        notifications,
         protected: cfg[2],
         ready: true,
       };
@@ -790,7 +790,7 @@
   }
 
   function setNotificationMode(mode) {
-    if (mode === config.notificationHiding) return;
+    if (mode === config.notifications?.mode) return;
     const id = currentId;
     change(
       () => invoke("set_notification_mode", { appId: id, mode }),
@@ -1642,28 +1642,33 @@
                     {#if relockApp}<span class="unit">{config.relock} {t("common.seconds")}</span>{/if}
                   </div>
                 </div>
-                {#if config.notificationHiding !== null}
+                {#if config.notifications}
                   <div class="prefrow notification-pref" transition:slide={{ duration: motionMs(180), easing: cubicOut }}>
                     <div class="who">
                       <div class="name-line">
                         <div class="name">{t("app.notifications.name")}</div>
-                        {#if config.notificationHiding !== "off"}
+                        {#if config.notifications.mode !== "off"}
                           {@render help("notifications", t("app.notifications.name"), [
                             t("app.notifications.help"),
-                            t(config.notificationHiding === "always"
+                            t(config.notifications.mode === "always"
                               ? "app.notifications.note.always"
                               : "app.notifications.note.withWindows"),
                             t("app.notifications.warn"),
                           ])}
                         {/if}
                       </div>
+                      <div class="sub" class:warn={!config.notifications.recognized}>
+                        {t(config.notifications.recognized
+                          ? "app.notifications.recognized"
+                          : "app.notifications.unconfirmed")}
+                      </div>
                     </div>
                     <div class="segs">
                       {#each [["off", "app.notifications.mode.off"], ["with_windows", "app.notifications.mode.withWindows"], ["always", "app.notifications.mode.always"]] as [mode, key]}
                         <button
                           class="opt"
-                          class:on={config.notificationHiding === mode}
-                          aria-pressed={config.notificationHiding === mode}
+                          class:on={config.notifications.mode === mode}
+                          aria-pressed={config.notifications.mode === mode}
                           onclick={() => setNotificationMode(mode)}
                         >{t(key)}</button>
                       {/each}

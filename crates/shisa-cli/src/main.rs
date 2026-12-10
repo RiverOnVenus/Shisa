@@ -12,6 +12,8 @@ mod report;
 
 use shisa_core::dbus::{AppRow, LockReport, ManagerProxyBlocking, service_absent};
 use shisa_core::i18n::{self, Language, lock_report_text};
+use shisa_core::plasma_notifications;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::{env, process};
@@ -258,7 +260,12 @@ fn status(language: Language) -> i32 {
                         return 1;
                     }
                 };
-            for line in status_lines(&apps, config_failed, language) {
+            let recognized = if apps.is_empty() {
+                BTreeSet::new()
+            } else {
+                plasma_notifications::recognized_apps()
+            };
+            for line in status_lines(&apps, config_failed, &recognized, language) {
                 println!("{line}");
             }
             0
@@ -276,8 +283,9 @@ fn status(language: Language) -> i32 {
 /// daemon could not read: the second one used to print the same "no protected
 /// apps" hint and left the user looking for a setting that was never lost.
 fn status_lines(
-    apps: &[shisa_core::dbus::AppRow],
+    apps: &[AppRow],
     config_failed: bool,
+    recognized: &BTreeSet<String>,
     language: Language,
 ) -> Vec<String> {
     if apps.is_empty() {
@@ -338,6 +346,17 @@ fn status_lines(
                 ));
             }
         }
+        let matching = if recognized.contains(id) {
+            text(language, "Plasma 已识别", "Recognized by Plasma")
+        } else {
+            text(
+                language,
+                "尚未确认可匹配，通知可能无法隐藏",
+                "Matching unconfirmed. Notifications may remain visible.",
+            )
+        };
+        let label = text(language, "通知匹配", "Notification matching");
+        lines.push(format!("       {label}  {matching}"));
     }
     lines
 }
@@ -784,35 +803,40 @@ mod tests {
                 vec!["/usr/bin/other".into()],
             ),
         ];
+        let recognized = BTreeSet::from(["app".into()]);
         assert_eq!(
-            status_lines(&apps, false, Language::En),
+            status_lines(&apps, false, &recognized, Language::En),
             vec![
                 "locked     app",
                 "       /usr/bin/app",
                 "       /opt/missing  (inactive)",
+                "       Notification matching  Recognized by Plasma",
                 "authorized other",
                 "       /usr/bin/other",
+                "       Notification matching  Matching unconfirmed. Notifications may remain visible.",
             ]
         );
         assert_eq!(
-            status_lines(&apps, false, Language::ZhCn),
+            status_lines(&apps, false, &recognized, Language::ZhCn),
             vec![
                 "需认证 app",
                 "       /usr/bin/app",
                 "       /opt/missing  (未生效)",
+                "       通知匹配  Plasma 已识别",
                 "已认证 other",
                 "       /usr/bin/other",
+                "       通知匹配  尚未确认可匹配，通知可能无法隐藏",
             ]
         );
         assert_eq!(
-            status_lines(&[], false, Language::En),
+            status_lines(&[], false, &BTreeSet::new(), Language::En),
             vec![
                 "no protected apps for this user",
                 "Use shisa protect <app-id> or Shisa Settings to add protection.",
             ]
         );
         assert_eq!(
-            status_lines(&[], false, Language::ZhCn),
+            status_lines(&[], false, &BTreeSet::new(), Language::ZhCn),
             vec![
                 "这个用户没有受保护的应用",
                 "用 shisa protect <app-id> 或设置窗口添加保护。",
@@ -826,14 +850,14 @@ mod tests {
         // nothing and one whose file failed to parse. The second must not
         // suggest adding protection: the apps are already in that file.
         assert_eq!(
-            status_lines(&[], true, Language::En),
+            status_lines(&[], true, &BTreeSet::new(), Language::En),
             vec![
                 "shisad could not read a configuration file, so no app is protected",
                 "Run sudo journalctl -u shisad for the reason, or see Diagnostics in Shisa Settings.",
             ]
         );
         assert_eq!(
-            status_lines(&[], true, Language::ZhCn),
+            status_lines(&[], true, &BTreeSet::new(), Language::ZhCn),
             vec![
                 "shisad 读不了配置文件，受保护的应用没有生效",
                 "用 sudo journalctl -u shisad 查看具体原因，或在设置窗口的「诊断」里查看。",

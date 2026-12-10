@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use shisa_core::files::read_small_file;
+use shisa_core::plasma_notifications::{
+    CONFIG_FILE, Groups, application_groups, config_groups, plain_group_name,
+};
 
+use super::invalid;
 use super::state::{LIMIT, check_inode, check_size, ensure_dir, remove_if_present, sync_dir};
-use super::{invalid, plain_group_name};
 
-const CONFIG_FILE: &str = "plasmanotifyrc";
 const KWRITECONFIG: &str = "/usr/bin/kwriteconfig6";
 const LOCK_OWNER: &str = "shisa-notifications";
 
@@ -54,12 +56,11 @@ impl Image {
     pub fn groups(&self) -> io::Result<Groups> {
         let text =
             std::str::from_utf8(&self.bytes).map_err(|_| invalid("plasmanotifyrc is not UTF-8"))?;
-        Ok(parse_groups(text))
+        Ok(application_groups(text))
     }
 }
 
 pub type Changes = BTreeMap<String, Vec<String>>;
-pub type Groups = BTreeMap<String, BTreeMap<String, String>>;
 pub type Edits = BTreeMap<String, BTreeMap<String, Option<String>>>;
 
 pub struct Plasma {
@@ -259,46 +260,6 @@ fn finish_section(result: &mut String, pending: &mut Edits, app: Option<&str>, g
         }
         false
     });
-}
-
-fn parse_groups(text: &str) -> Groups {
-    config_groups(text)
-        .into_iter()
-        .filter_map(|(group, entries)| {
-            let app = group.strip_prefix("Applications\x1d")?;
-            plain_group_name(app).then(|| (app.to_owned(), entries))
-        })
-        .collect()
-}
-
-fn config_groups(text: &str) -> Groups {
-    let mut groups = Groups::new();
-    let mut current = String::new();
-    for line in text.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = line
-            .strip_prefix('[')
-            .and_then(|line| line.strip_suffix(']'))
-        {
-            current = header
-                .strip_suffix("][$i")
-                .unwrap_or(header)
-                .replace("][", "\x1d");
-            continue;
-        }
-        let (key, value) = match line.split_once('=') {
-            Some(entry) => entry,
-            None if line.ends_with("[$d]") => (line, ""),
-            None => continue,
-        };
-        groups
-            .entry(current.clone())
-            .or_default()
-            .insert(key.trim().to_owned(), value.trim().to_owned());
-    }
-    groups
 }
 
 pub fn changed_groups(before: &Image, after: &Image) -> Changes {

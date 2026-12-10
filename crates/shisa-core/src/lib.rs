@@ -5,6 +5,7 @@ pub mod dbus;
 pub mod desktop;
 pub mod files;
 pub mod i18n;
+pub mod plasma_notifications;
 pub mod users;
 
 /// Per-user policy files live here, one `<username>.toml` each (docs/subsystems/configuration.md).
