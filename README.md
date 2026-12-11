@@ -67,7 +67,7 @@ Starting a protected app from the menu, a terminal, a file association, or D-Bus
 
 ### Lock and restore
 
-**Lock protected apps** hides every protected window, keeps the processes running, and revokes their launch tickets. Run `shisa lock` for the same lock from a terminal, or bind it to a KDE shortcut. Restoration keeps unsaved content. The restore panel brings a window to the front, opening one minimized main window if needed.
+**Lock protected apps** hides every protected window, keeps the processes running, and revokes their launch tickets. Run `shisa lock` for the same lock from a terminal, or assign a key in **KDE System Settings → Shortcuts** by searching for **Shisa** and binding **Lock protected apps** (the package installs the desktop action under `/usr/share/kglobalaccel/` with no default shortcut; re-login once after a fresh install if it does not appear immediately). Restoration keeps unsaved content. The restore panel brings a window to the front, opening one minimized main window if needed.
 
 Closing a protected app's last window drops its window permission. Reopening it within the grace period uses the existing ticket. After the grace period or a manual lock, opening it from the app's own tray icon or the restore panel asks for the app-lock password.
 
