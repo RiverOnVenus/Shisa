@@ -38,6 +38,8 @@ const SAVE_ATTEMPTS = 3;
 // original values and retry for a short window before giving up.
 const RESTORE_RETRY_MS = 250;
 const RESTORE_MAX_MS = 5000;
+const RETRY_MS = 250;
+const STATE_WATCH_TIMEOUT_MS = 6000;
 
 // The journal is user-writable, so a corrupt or partial file must not stop
 // the script. Keep only entries that match the captured state's shape.
@@ -94,8 +96,10 @@ let retryAt = 0;
 let requestedForeground = "";
 let inventorySequence = 0;
 let lastSnapshot;
+let hiddenReportPending = false;
 let lastMediaWindows = "";
 let mediaSequence = 0;
+let mediaReportPending = false;
 let applyingState = false;
 let pendingActivation = "";
 // The protected apps that had at least one window at the previous pass. A
@@ -152,21 +156,26 @@ function reportHiddenWindows() {
     ([app, count]) => count + "\t" + app,
   ).join("\n");
   const report = JSON.stringify([generation, snapshot]);
-  if (report === lastSnapshot) return;
+  if (report === lastSnapshot && !hiddenReportPending) return;
+  hiddenReportPending = true;
+  armRetry();
+  const sequence = ++inventorySequence;
   callDBus(
     SERVICE,
     PATH,
     IFACE,
     "HiddenWindows",
     String(generation),
-    String(++inventorySequence),
+    String(sequence),
     snapshot,
     function (accepted) {
-      if (
+      if (sequence === inventorySequence && (
         accepted === true ||
         (Array.isArray(accepted) && accepted[0] === true)
-      )
+      )) {
         lastSnapshot = report;
+        hiddenReportPending = false;
+      }
     },
   );
 }
@@ -187,7 +196,9 @@ function reportMediaWindows(windows) {
     ).sort((left, right) => left[0] - right[0]),
   );
   const report = JSON.stringify([generation, snapshot]);
-  if (report === lastMediaWindows) return;
+  if (report === lastMediaWindows && !mediaReportPending) return;
+  mediaReportPending = true;
+  armRetry();
   const sequence = ++mediaSequence;
   callDBus(
     SERVICE,
@@ -199,8 +210,10 @@ function reportMediaWindows(windows) {
     snapshot,
     function (accepted) {
       if (sequence === mediaSequence &&
-          (accepted === true || (Array.isArray(accepted) && accepted[0] === true)))
+          (accepted === true || (Array.isArray(accepted) && accepted[0] === true))) {
         lastMediaWindows = report;
+        mediaReportPending = false;
+      }
     },
   );
 }
@@ -299,6 +312,7 @@ function save(next) {
   const serial = ++sequence;
   pendingSave = next;
   retryAt = Date.now() + SAVE_RETRY_MS;
+  armRetry();
   callDBus(
     SERVICE,
     PATH,
@@ -392,6 +406,7 @@ function reconcile(foreground) {
     if (Date.now() - restoreStarted < RESTORE_MAX_MS) {
       restorePending = true;
       restoreRetryAt = Date.now() + RESTORE_RETRY_MS;
+      armRetry();
     } else {
       restoreAttempts = 0;
     }
@@ -460,7 +475,10 @@ function watchIdentity(w) {
   // whose changed signal may be absent or not connectable, so check the
   // signal before using it. `hiddenChanged` also covers a window that the
   // app hides without destroying it, which the close report needs to see.
-  const changed = () => reconcile("");
+  const changed = () => {
+    armRetry();
+    reconcile("");
+  };
   for (const name of [
     "transientChanged",
     "desktopFileNameChanged",
@@ -497,6 +515,7 @@ function report(app, pid, event) {
   const key = (event === "closed" ? "close:" : "focus:") + app;
   const sequence = ++reportSequence;
   pendingReports.set(key, { app, pid, event, sequence });
+  armRetry();
   sendReport(key);
 }
 function sendReport(key) {
@@ -534,7 +553,6 @@ function syncFocus(w) {
 function requestActivatedRestore(app) {
   callDBus(SERVICE, PATH, IFACE, "RestoreActivatedWindow", app, function () {});
 }
-syncFocus(workspace.activeWindow);
 workspace.windowActivated.connect(function (w) {
   const app = appOf(w);
   if (app && PROTECTED.includes(app) && !isAllowed(app)) {
@@ -555,44 +573,74 @@ workspace.windowActivated.connect(function (w) {
     return;
   }
   if (w) syncFocus(w);
+  else armRetry();
 });
 
+const retryTimer = new QTimer();
+retryTimer.interval = RETRY_MS;
+retryTimer.timeout.connect(function () {
+  const now = Date.now();
+  if ((pendingSave && now >= retryAt) || (restorePending && now >= restoreRetryAt))
+    reconcile("");
+  flushReports();
+  syncFocus(workspace.activeWindow);
+  if (hiddenReportPending) reportHiddenWindows();
+  if (mediaReportPending) reportMediaWindows(workspace.windowList());
+  if (!pendingSave && !restorePending && !pendingReports.size &&
+      !hiddenReportPending && !mediaReportPending)
+    retryTimer.stop();
+});
+
+function armRetry() {
+  if (!retryTimer.active) retryTimer.start();
+}
+
+const watchTimer = new QTimer();
+watchTimer.interval = STATE_WATCH_TIMEOUT_MS;
+let watchSequence = 0;
+function watchState() {
+  const sequence = ++watchSequence;
+  watchTimer.start();
+  callDBus(
+    SERVICE, PATH, IFACE, "WaitWindowState", String(instance), String(generation),
+    function (payload) {
+      if (sequence !== watchSequence || !payload) return;
+      const [
+        owner,
+        revision,
+        protectedApps,
+        allowedApps,
+        restoreApps,
+        foreground,
+        aliases,
+      ] = JSON.parse(payload);
+      if (owner !== instance) {
+        retryTimer.stop();
+        return;
+      }
+      if (revision <= generation) {
+        syncFocus(workspace.activeWindow);
+        reportHiddenWindows();
+        reportMediaWindows(workspace.windowList());
+      } else {
+        requestedForeground = foreground;
+        generation = revision;
+        PROTECTED = protectedApps;
+        ALLOWED = allowedApps;
+        RESTORE = restoreApps;
+        ALIASES = aliases || {};
+        syncFocus(workspace.activeWindow);
+        reconcile(foreground);
+      }
+      watchState();
+    },
+  );
+}
+watchTimer.timeout.connect(watchState);
+
+syncFocus(workspace.activeWindow);
 // Tell the agent this generation is running. It waits for this before
 // trusting the load, because `run` can reach KWin before the source is
 // compiled.
 reconcile(/* @FOREGROUND@ */ "");
-const timer = new QTimer();
-timer.interval = 250;
-timer.timeout.connect(function () {
-  callDBus(SERVICE, PATH, IFACE, "WindowState", function (payload) {
-    if (!payload) return;
-    const [
-      owner,
-      revision,
-      protectedApps,
-      allowedApps,
-      restoreApps,
-      foreground,
-      aliases,
-    ] = JSON.parse(payload);
-    if (owner !== instance) return;
-    if (revision <= generation) {
-      if (pendingSave && Date.now() >= retryAt) reconcile("");
-      if (restorePending && Date.now() >= restoreRetryAt) reconcile("");
-      flushReports();
-      syncFocus(workspace.activeWindow);
-      reportHiddenWindows();
-      reportMediaWindows(workspace.windowList());
-      return;
-    }
-    requestedForeground = foreground;
-    generation = revision;
-    PROTECTED = protectedApps;
-    ALLOWED = allowedApps;
-    RESTORE = restoreApps;
-    ALIASES = aliases || {};
-    syncFocus(workspace.activeWindow);
-    reconcile(foreground);
-  });
-});
-timer.start();
+watchState();

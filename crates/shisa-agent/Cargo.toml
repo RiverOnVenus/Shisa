@@ -14,7 +14,9 @@ path = "src/main.rs"
 shisa-core.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+async-io = "2"
 futures-channel.workspace = true
+futures-lite = "2"
 # 0.3 speaks zbus directly. The blocking API keeps this agent synchronous,
 # and async-io matches the runtime zbus already uses here.
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }

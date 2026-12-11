@@ -42,8 +42,7 @@ function makeWindow(desktopFileName, resourceClass, pid = 100) {
   };
 }
 
-/** Load the script with fakes. `state` is the payload the next WindowState
- *  poll answers with, or undefined to leave the poll unanswered. */
+/** Load the script with fakes. State requests stay pending until replyState. */
 function boot(options = {}) {
   const calls = [];
   const windows = options.windows ?? [];
@@ -54,11 +53,18 @@ function boot(options = {}) {
     constructor() {
       this.interval = 0;
       this.timeout = { connect: (fn) => (this.onTimeout = fn) };
-      this.started = false;
+      this.active = false;
       timers.push(this);
     }
     start() {
-      this.started = true;
+      this.active = true;
+    }
+    stop() {
+      this.active = false;
+    }
+    fire() {
+      assert.ok(this.active);
+      this.onTimeout();
     }
   }
 
@@ -86,11 +92,6 @@ function boot(options = {}) {
       if (options.defer) options.defer.push(commit);
       else commit();
     }
-    if (args[3] === "WindowState") {
-      const owner = options.generation ?? 1;
-      const payload = options.state ?? [owner, 1, [], [], [], ""];
-      args[args.length - 1](JSON.stringify(payload));
-    }
     if (args[3] === "HiddenWindows") {
       args[args.length - 1](!options.rejectHidden);
     }
@@ -106,12 +107,61 @@ function boot(options = {}) {
     render(options),
     vm.createContext({ workspace, callDBus, QTimer, Date: options.Date ?? Date }),
   );
-  return { calls, windows, handlers, timers, workspace, options };
+  const [retryTimer, watchTimer] = timers;
+  return { calls, windows, handlers, retryTimer, watchTimer, workspace, options };
 }
 
 function methodCalls(env, method) {
   return env.calls.filter((call) => call[3] === method);
 }
+
+function replyState(env, payload = env.options.state) {
+  methodCalls(env, "WaitWindowState").at(-1).at(-1)(JSON.stringify(payload));
+}
+
+test("an idle state watch applies a new revision without waiting for a timer", () => {
+  const window = makeWindow("app", "app");
+  const env = boot({ windows: [window] });
+  env.retryTimer.fire();
+  assert.equal(env.retryTimer.active, false);
+  assert.equal(env.watchTimer.interval, 6000);
+  assert.equal(methodCalls(env, "WaitWindowState").length, 1);
+
+  replyState(env, [1, 1, [], [], [], ""]);
+  assert.equal(env.retryTimer.active, false);
+  assert.equal(methodCalls(env, "WaitWindowState").length, 2);
+
+  replyState(env, [1, 2, ["app"], [], [], ""]);
+  assert.equal(window.opacity, 0);
+  assert.deepEqual(methodCalls(env, "WaitWindowState").at(-1).slice(4, 6), ["1", "2"]);
+  assert.equal(methodCalls(env, "WindowState").length, 0);
+});
+
+test("an unanswered state watch is renewed and its late reply is ignored", () => {
+  const window = makeWindow("app", "app");
+  const env = boot({ windows: [window] });
+  const lateReply = methodCalls(env, "WaitWindowState")[0].at(-1);
+  env.watchTimer.fire();
+  lateReply(JSON.stringify([1, 3, ["app"], [], [], ""]));
+  assert.equal(window.opacity, 1);
+  assert.equal(methodCalls(env, "WaitWindowState").length, 2);
+
+  replyState(env, [1, 2, ["app"], [], [], ""]);
+  assert.equal(window.opacity, 0);
+  assert.deepEqual(methodCalls(env, "WaitWindowState").at(-1).slice(4, 6), ["1", "2"]);
+});
+
+test("an empty activation reports focus loss while the state watch is pending", () => {
+  const window = makeWindow("app", "app");
+  const env = boot({ locked: ["app"], allowed: ["app"], windows: [window], active: window });
+  env.retryTimer.fire();
+  env.workspace.activeWindow = null;
+  env.handlers.activated[0](null);
+  assert.equal(env.retryTimer.interval, 250);
+  env.retryTimer.fire();
+  assert.equal(methodCalls(env, "WindowEvent").at(-1)[6], "unfocused");
+  assert.equal(methodCalls(env, "WaitWindowState").length, 1);
+});
 
 test("the media inventory reports background PIDs and retries a rejected snapshot", () => {
   const hidden = makeWindow("app", "app", 101);
@@ -126,9 +176,8 @@ test("the media inventory reports background PIDs and retries a rejected snapsho
   const expected = [[101, "app"], [102, "other"], [103, ""]];
   assert.deepEqual(JSON.parse(methodCalls(env, "MediaWindows").at(-1)[6]), expected);
   env.options.rejectMediaWindows = false;
-  env.options.state = [1, 1, ["app", "other"], ["other"], [], ""];
-  env.timers[0].onTimeout();
-  env.timers[0].onTimeout();
+  env.retryTimer.fire();
+  assert.equal(env.retryTimer.active, false);
   const reports = methodCalls(env, "MediaWindows");
   assert.equal(reports.length, 2);
   assert.deepEqual(JSON.parse(reports[1][6]), expected);
@@ -186,7 +235,7 @@ test("a rejected hidden-window report is sent again", () => {
     rejectHidden: true,
   });
   assert.equal(methodCalls(env, "HiddenWindows").length, 1);
-  env.timers.at(-1).onTimeout();
+  env.retryTimer.fire();
   assert.equal(methodCalls(env, "HiddenWindows").length, 2);
 });
 
@@ -199,14 +248,14 @@ test("a rejected focus report is sent again", () => {
     rejectWindowEvent: true,
   });
   assert.equal(methodCalls(env, "WindowEvent").length, 1);
-  env.timers.at(-1).onTimeout();
+  env.retryTimer.fire();
   assert.equal(methodCalls(env, "WindowEvent").length, 2);
 });
 
 test("a wrapped rejection is retried", () => {
   const active = makeWindow("app", "app");
   const env = boot({ locked: ["app"], active, windows: [active], windowEventReply: [false] });
-  env.timers[0].onTimeout();
+  env.retryTimer.fire();
   assert.equal(methodCalls(env, "WindowEvent").length, 2);
 });
 
@@ -219,7 +268,7 @@ test("a refocus in another process supersedes the app's rejected unfocus", () =>
   env.options.rejectWindowEvent = false;
   env.workspace.activeWindow = second;
   env.handlers.activated[0](second);
-  env.timers[0].onTimeout();
+  env.retryTimer.fire();
   assert.equal(methodCalls(env, "WindowEvent").at(-1)[6], "focused");
 });
 
@@ -233,7 +282,7 @@ test("a rejected close report is sent again", () => {
   env.windows.splice(0, 1);
   env.handlers.removed.forEach((fn) => fn(window));
   assert.equal(methodCalls(env, "WindowEvent").length, 1);
-  env.timers.at(-1).onTimeout();
+  env.retryTimer.fire();
   assert.equal(methodCalls(env, "WindowEvent").length, 2);
 });
 
@@ -299,7 +348,7 @@ test("an alias from a new state revision hides a newly matching window", () => {
     "",
     { wechat: "com.tencent.wechat" },
   ];
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(window.opacity, 0);
   assert.equal(window.minimized, true);
 });
@@ -467,7 +516,7 @@ test("a focus change caused by concealing a window does not request a restore", 
       env.handlers.activated[0](terminal);
     },
   });
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(kate.minimized, true);
   assert.equal(terminal.minimized, true);
   assert.equal(methodCalls(env, "RestoreActivatedWindow").length, 0);
@@ -508,7 +557,7 @@ test("a state revision applies a new protection list", () => {
     state: [1, 2, ["org.kde.kate"], [], [], ""],
   });
   assert.equal(kate.opacity, 1);
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(kate.opacity, 0);
   assert.equal(kate.minimized, true);
   const checked = methodCalls(env, "WindowsChecked");
@@ -523,7 +572,7 @@ test("a foreground app is raised and activated", () => {
     state: [1, 2, ["org.kde.kate"], ["org.kde.kate"], [], "org.kde.kate"],
   });
   assert.equal(kate.minimized, true);
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(kate.minimized, false);
   assert.equal(kate.opacity, 1);
   assert.equal(env.workspace.activeWindow, kate);
@@ -605,7 +654,7 @@ test("explicit restore activates a visible window and preserves its minimized si
   const visible = makeWindow("app", "app");
   const env = boot({ locked: ["app"], windows: [minimized, visible],
     state: [1, 2, ["app"], ["app"], [], "app"] });
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(minimized.minimized, true);
   assert.equal(env.workspace.activeWindow, visible);
 });
@@ -624,12 +673,12 @@ test("explicit restore opens one minimized main window when none is visible", ()
   const env = boot({ locked: ["app"], windows });
   // Authentication can restore the snapshot before the activation arrives.
   env.options.state = [1, 2, ["app"], ["app"], [], ""];
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(main.opacity, 1);
   assert.equal(main.minimized, true);
 
   env.options.state = [1, 3, ["app"], ["app"], [], "app"];
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(env.workspace.activeWindow, main);
   assert.equal(main.minimized, false);
   assert.deepEqual([hidden, dialog, sibling].map((window) => window.minimized), [true, true, true]);
@@ -689,9 +738,9 @@ test("a snapshot that cannot be saved still conceals after a bounded retry", () 
   assert.equal(window.opacity, 0.4);
   // Two retries, then the third save attempt gives up and conceals with the
   // captured original still in memory.
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     now += 500;
-    env.timers[0].onTimeout();
+    env.retryTimer.fire();
   }
   assert.equal(window.opacity, 0);
   assert.equal(window.minimized, true);
@@ -700,7 +749,7 @@ test("a snapshot that cannot be saved still conceals after a bounded retry", () 
   // Unlocking in the same generation restores the captured values.
   env.options.state = [1, 2, ["app"], ["app"], [], ""];
   now += 500;
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(window.opacity, 0.4);
   assert.equal(window.minimized, false);
 });
@@ -744,9 +793,9 @@ test("a concealed window missing from a valid journal is recovered when allowed"
   });
   // The save cannot complete, so the fallback conceals with the values in
   // memory while the older empty journal stays on disk.
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 2; i++) {
     now += 500;
-    env.timers[0].onTimeout();
+    env.retryTimer.fire();
   }
   assert.equal(window.opacity, 0);
   assert.equal(window.minimized, true);
@@ -788,7 +837,7 @@ test("a concealed window missing from a valid journal stays hidden while locked"
   assert.notEqual(journal.value, "[]");
 
   env.options.state = [2, 3, ["app"], ["app"], [], ""];
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(window.opacity, 1);
   assert.equal(window.minimized, false);
   assert.equal(journal.value, "[]");
@@ -824,11 +873,11 @@ test("a restore that KWin delays is retried", () => {
   // and schedules a retry.
   env.options.state = [1, 2, ["app"], ["app"], [], ""];
   now += 250;
-  env.timers[0].onTimeout();
+  replyState(env);
   assert.equal(minimized, true);
 
   blockRestore = false;
   now += 500;
-  env.timers[0].onTimeout();
+  env.retryTimer.fire();
   assert.equal(minimized, false);
 });

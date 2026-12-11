@@ -1149,7 +1149,9 @@ dependencies = [
 name = "shisa-agent"
 version = "0.1.14"
 dependencies = [
+ "async-io",
  "futures-channel",
+ "futures-lite",
  "ksni",
  "libc",
  "proptest",
