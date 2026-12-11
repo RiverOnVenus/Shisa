@@ -20,7 +20,7 @@ The agent holds one system-bus connection for its registration, shisad's signals
 
 The script reports focus changes. The agent times focus loss using `RelockSeconds`, cancels the timer on refocus or lock, and checks focus again before calling `Hide`. `Hide` drops the window permission but keeps the app's launch ticket, so a focus-loss hide does not end the grace period. The first focus-loss hide in an agent run sends a notification that the window was hidden and that a left-click on the Shisa tray icon opens the restore panel. Later hides stay silent, and the locked tray icon carries the state. `StateChanged` triggers synchronization. The setting defaults to off. A value of 0 disables it and 1 means immediate hiding. Screen-lock handling is controlled by `clear_on_screen_lock` and applies when all active graphical sessions for that user are locked.
 
-A click on the app's own tray icon can activate a locked window in KWin. The script reapplies concealment and calls [`RestoreActivatedWindow`](../../crates/shisa-agent/src/window.rs). A newly mapped window follows the snapshot and concealment path before the script requests a restore. The signal identifies the window, so other activations of that locked window can also request a restore. Focus changes caused by the script applying window properties are ignored for this purpose. Apps whose tray icons only open a menu can use the menu action that opens their window or the Shisa restore panel.
+A click on the app's own tray icon can activate a locked window in KWin. The script reapplies concealment and calls [`RestoreActivatedWindow`](../../crates/shisa-agent/src/window/service.rs). A newly mapped window follows the snapshot and concealment path before the script requests a restore. The signal identifies the window, so other activations of that locked window can also request a restore. Focus changes caused by the script applying window properties are ignored for this purpose. Apps whose tray icons only open a menu can use the menu action that opens their window or the Shisa restore panel.
 
 The activation and restore panel share [`unlock`](../../crates/shisa-agent/src/main.rs). The agent coalesces restore requests for the same app until the queued or running request finishes. It checks current window allowance and tries `Unhide` with an existing ticket, then calls `Unlock` to prompt through desktop polkit if authorization is needed. A manual lock, a screen lock with `clear_on_screen_lock` enabled, or an expired ticket can make the prompt necessary. With a zero grace period, only an unused one-use ticket from an explicit unlock can cover the next restore. Once the daemon confirms allowance, KWin restores and activates a window of that app. Cancellation or refusal leaves the window concealed and a later activation can retry. The [virtual KWin test](../../crates/shisa-agent/tests/kwin_virtual.rs) drives KWin activation and checks cancellation, successful foreground restoration, ticket reuse, and rejection of a non-KWin caller with a fake daemon. `restores_for_one_app_coalesce_until_the_worker_finishes` checks that the two restore entry points share a pending request.
 
@@ -119,8 +119,17 @@ report no reminder.
 
 ## Implementation and verification
 
-- [Window agent](../../crates/shisa-agent/src/window.rs) owns script revision
-  acknowledgement and the snapshot journal.
+- The [window backend interface](../../crates/shisa-agent/src/window.rs)
+  consumes desktop app IDs and their window permissions from shisad. It
+  reconciles visibility, verifies locks, restores or activates windows, and
+  reapplies permissions after the screen unlocks. The agent owns relock timers,
+  the hidden-window inventory, and the restore queue. New compositors implement
+  `Backend`, publish events through `WindowEvents`, and register at `window::start`.
+- The [KWin backend](../../crates/shisa-agent/src/window/kwin.rs) owns script
+  revisions, acknowledgements and the snapshot journal. The
+  [session bus service](../../crates/shisa-agent/src/window/service.rs) serves
+  the restore panel and CLI and verifies KWin's identity before forwarding its
+  script callbacks.
 - [KWin script tests](../../crates/shisa-agent/tests/gate_script.test.mjs)
   exercise window matching and property changes with a fake workspace.
 - [Virtual KWin](../../crates/shisa-agent/tests/kwin_virtual.rs) exercises

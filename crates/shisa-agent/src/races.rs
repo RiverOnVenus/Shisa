@@ -119,20 +119,45 @@ impl DaemonReads for FakeDaemon {
 
 /// Records the protected and allowed lists the window layer received.
 #[derive(Default)]
-struct FakeGate {
+struct WindowCalls {
     synced: Vec<(Vec<String>, Vec<String>)>,
     restored: Vec<(Vec<String>, Vec<String>, String)>,
 }
 
-impl WindowLayer for FakeGate {
-    fn sync(&mut self, protected: &[String], allowed: &[String]) {
-        self.synced.push((protected.to_vec(), allowed.to_vec()));
+struct FakeBackend(Arc<Mutex<WindowCalls>>);
+
+impl window::Backend for FakeBackend {
+    fn refresh(&mut self, protected: &[String], allowed: &[String]) {
+        self.0
+            .lock()
+            .unwrap()
+            .synced
+            .push((protected.to_vec(), allowed.to_vec()));
+    }
+
+    fn verify(
+        &mut self,
+        _protected: &[String],
+        _allowed: &[String],
+    ) -> (u64, Result<WindowReport, NoReport>) {
+        unreachable!("refresh and restore do not ask for a lock report")
     }
 
     fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool {
-        self.restored
-            .push((protected.to_vec(), allowed.to_vec(), app.to_owned()));
+        self.0.lock().unwrap().restored.push((
+            protected.to_vec(),
+            allowed.to_vec(),
+            app.to_owned(),
+        ));
         true
+    }
+
+    fn activate(&mut self, _app: &str) {
+        unreachable!("these paths do not activate windows separately")
+    }
+
+    fn reapply(&mut self) {
+        unreachable!("these paths do not handle session unlock")
     }
 }
 
@@ -152,7 +177,7 @@ fn a_read_from_before_a_lock_cannot_override_it(first: FirstReader) {
         hidden: 0,
         total: 1,
     }));
-    let gate = Mutex::new(Some(FakeGate::default()));
+    let backend: SharedBackend = Arc::new(Mutex::new(Some(Box::new(FakeBackend(Arc::default())))));
     let tracker = Mutex::new(window::Tracker::default());
     let (ticket_sync, refresh_sync) = (Mutex::new(()), Mutex::new(()));
     let (pause, arrived, resume) = Pause::new();
@@ -183,7 +208,7 @@ fn a_read_from_before_a_lock_cannot_override_it(first: FirstReader) {
         *daemon.apps.lock().unwrap() = vec![row("chat", false)];
         s.spawn(|| {
             let locks = (&ticket_sync, &refresh_sync);
-            refresh_with(&tray, &daemon, &gate, &tracker, locks, |_, _, _| {});
+            refresh_with(&tray, &daemon, &backend, &tracker, locks, |_, _, _| {});
             let _ = done_tx.send(());
         });
         assert!(
@@ -222,7 +247,8 @@ fn a_ticket_read_from_before_a_lock_cannot_override_the_ring() {
 fn a_restore_that_wins_the_race_keeps_the_refresh_protected_apps() {
     let daemon = FakeDaemon::with_apps(vec![row("chat", true)]);
     let tray = tray(None);
-    let gate = Mutex::new(Some(FakeGate::default()));
+    let calls = Arc::new(Mutex::new(WindowCalls::default()));
+    let backend: SharedBackend = Arc::new(Mutex::new(Some(Box::new(FakeBackend(calls.clone())))));
     let tracker = Mutex::new(window::Tracker::default());
     let (ticket_sync, refresh_sync) = (Mutex::new(()), Mutex::new(()));
     let concealer = Mutex::new(Concealer::default());
@@ -244,19 +270,26 @@ fn a_restore_that_wins_the_race_keeps_the_refresh_protected_apps() {
         // Owned here so a failed restore drops it while unwinding, which
         // wakes the waiting refresh instead of leaving it for the timeout.
         let restored_tx = restored_tx;
-        let (tray, daemon, gate, tracker) = (&tray, &daemon, &gate, &tracker);
+        let (tray, daemon, backend, tracker) = (&tray, &daemon, &backend, &tracker);
         let (ticket_sync, refresh_sync, publish) = (&ticket_sync, &refresh_sync, &publish);
         let refresh = s.spawn(move || {
             let locks = (ticket_sync, refresh_sync);
-            refresh_with(tray, daemon, gate, tracker, locks, |read, protected, _| {
-                // The refresh has its read number and released the gate.
-                let _ = at_publish.send(());
-                expect(&restored, "the restore's publish");
-                publish(read, protected);
-            });
+            refresh_with(
+                tray,
+                daemon,
+                backend,
+                tracker,
+                locks,
+                |read, protected, _| {
+                    // The refresh has its read number and released the backend lock.
+                    let _ = at_publish.send(());
+                    expect(&restored, "the restore's publish");
+                    publish(read, protected);
+                },
+            );
         });
         expect(&refresh_waiting, "the refresh reaching its publish");
-        let shown = restore_with("chat", daemon, gate, |read, protected, _| {
+        let shown = restore_with("chat", daemon, backend, |read, protected, _| {
             publish(read, protected)
         });
         assert_eq!(shown, Some(true));
@@ -272,10 +305,10 @@ fn a_restore_that_wins_the_race_keeps_the_refresh_protected_apps() {
         Some(&both),
         "notifications lost the new app"
     );
-    let gate = gate.into_inner().unwrap().unwrap();
-    assert_eq!(gate.synced, vec![(both.clone(), ids(&["chat"]))]);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.synced, vec![(both.clone(), ids(&["chat"]))]);
     assert_eq!(
-        gate.restored,
+        calls.restored,
         vec![(both, ids(&["chat"]), "chat".to_owned())],
         "the window layer lost the new app"
     );

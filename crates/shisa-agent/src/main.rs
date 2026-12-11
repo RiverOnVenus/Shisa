@@ -15,7 +15,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED,
-    LockRefusals, LockReport, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_PATH, method_absent,
+    LockRefusals, LockReport, ManagerProxyBlocking, method_absent,
 };
 use shisa_core::desktop::{Env, display_name};
 use shisa_core::i18n::{self, Language, lock_refusals_text, lock_report_text};
@@ -43,7 +43,7 @@ mod races;
 #[cfg(test)]
 mod tray_properties;
 
-use window::{NoReport, WindowReport};
+use window::{NoReport, SharedBackend, WindowReport};
 
 /// What a menu entry asks the worker thread to do.
 enum Action {
@@ -253,24 +253,6 @@ impl DaemonReads for ManagerProxyBlocking<'_> {
 
     fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
         ManagerProxyBlocking::refusals_since_lock(self)
-    }
-}
-
-/// The window-layer calls a refresh and a restore make on the KWin gate.
-trait WindowLayer {
-    fn sync(&mut self, protected: &[String], allowed: &[String]);
-    fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool;
-}
-
-impl WindowLayer for window::Gate {
-    fn sync(&mut self, protected: &[String], allowed: &[String]) {
-        // The refresh path ignores the report: only a lock verification
-        // waits for one.
-        let _ = window::Gate::sync(self, protected, allowed, false);
-    }
-
-    fn restore(&mut self, protected: &[String], allowed: &[String], app: &str) -> bool {
-        window::Gate::restore(self, protected, allowed, app)
     }
 }
 
@@ -923,11 +905,11 @@ fn main() -> std::process::ExitCode {
     let trusted_actions =
         ActionSender::new(actions_tx.clone(), queued.clone(), ACTION_QUEUE_CAPACITY);
     let tray_actions = ActionSender::new(actions_tx, queued.clone(), ACTION_QUEUE_CAPACITY);
-    // The gate is filled once the session connection is up. The action
+    // The backend is filled once the session connection is up. The action
     // thread uses it to bring windows back after an unlock and to bring an
     // already open settings window to the front. The tracker is shared with
-    // the unix socket service, the refresh and the tray's unlock.
-    let gate: Arc<Mutex<Option<window::Gate>>> = Arc::default();
+    // the window service and the refresh.
+    let backend = SharedBackend::default();
     let tracker: Arc<Mutex<window::Tracker>> = Arc::default();
     // Serializes every read of the daemon's ticket state with the tray update
     // that publishes it. Without it, a read taken before a lock or unlock
@@ -976,7 +958,7 @@ fn main() -> std::process::ExitCode {
             .expect("ticket thread");
     }
     {
-        let gate = gate.clone();
+        let backend = backend.clone();
         let handle = handle.clone();
         let dnd_hinted = Arc::new(AtomicBool::new(false));
         let ticket_sync = ticket_sync.clone();
@@ -987,7 +969,7 @@ fn main() -> std::process::ExitCode {
                 action_loop(
                     actions_rx,
                     queued,
-                    &gate,
+                    &backend,
                     &handle,
                     &dnd_hinted,
                     &ticket_sync,
@@ -1004,25 +986,14 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    // The session connection that serves the focus reporter has to stay
-    // alive. KWin scripting runs on a separate session connection: mixing a
-    // blocking script call and the object server on one connection leaves a
-    // freshly loaded script's signal handlers unconnected.
-    let ready = Arc::new(window::Ready::new());
-    let service = window_service(tracker.clone(), ready.clone(), bus_actions, trusted_actions);
-    if service.is_some()
-        && let Ok(kwin) = Connection::session()
-    {
-        *gate.lock().unwrap() = window::Gate::new(kwin, ready);
-    }
-    if service.is_some() {
+    let session = window::start(&backend, tracker.clone(), bus_actions, trusted_actions);
+    if session.is_some() {
         media::start();
     }
-    let _session = service;
 
     // A window that lost focus longer than its app's delay is hidden
     // without dropping the app's ticket. The timer only asks shisad to hide
-    // it; the StateChanged that follows makes the gate hide it.
+    // it; the StateChanged that follows makes the backend hide it.
     {
         let conn = conn.clone();
         let tracker = tracker.clone();
@@ -1037,40 +1008,32 @@ fn main() -> std::process::ExitCode {
     {
         let conn = conn.clone();
         let handle = handle.clone();
-        let gate = gate.clone();
+        let backend = backend.clone();
         let tracker = tracker.clone();
         let ticket_sync = ticket_sync.clone();
         let refresh_sync = refresh_sync.clone();
         thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
-                signal_loop(&conn, &handle, &gate, &tracker, &ticket_sync, &refresh_sync)
+                signal_loop(
+                    &conn,
+                    &handle,
+                    &backend,
+                    &tracker,
+                    &ticket_sync,
+                    &refresh_sync,
+                )
             })
             .expect("signals thread");
     }
-    supervise(&conn, &handle, &gate, &tracker, &ticket_sync, &refresh_sync);
-}
-
-/// Claim the session name and serve the focus reporter. None when the
-/// session bus is not available.
-fn window_service(
-    tracker: Arc<Mutex<window::Tracker>>,
-    ready: Arc<window::Ready>,
-    actions: ActionSender,
-    trusted_actions: ActionSender,
-) -> Option<Connection> {
-    let service = window::WindowService::new(tracker, ready, actions, trusted_actions);
-    match zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.name(WINDOW_BUS_NAME))
-        .and_then(|builder| builder.serve_at(WINDOW_PATH, service))
-        .and_then(|builder| builder.build())
-    {
-        Ok(conn) => Some(conn),
-        Err(e) => {
-            warn!("window gate: session bus: {e}");
-            None
-        }
-    }
+    supervise(
+        &conn,
+        &handle,
+        &backend,
+        &tracker,
+        &ticket_sync,
+        &refresh_sync,
+    );
 }
 
 /// The bus says when shisad's name gets or loses its owner.
@@ -1091,7 +1054,7 @@ fn owner_changes(conn: &Connection) -> zbus::Result<MessageIterator> {
 fn supervise(
     conn: &Connection,
     handle: &Handle<TrayState>,
-    gate: &Arc<Mutex<Option<window::Gate>>>,
+    backend: &SharedBackend,
     tracker: &Arc<Mutex<window::Tracker>>,
     ticket_sync: &Mutex<()>,
     refresh_sync: &Arc<Mutex<()>>,
@@ -1133,7 +1096,14 @@ fn supervise(
                         let _ = handle.update(|tray| tray.offline = false);
                     }
                     if let Ok(manager) = ManagerProxyBlocking::new(conn) {
-                        refresh(handle, &manager, gate, tracker, ticket_sync, refresh_sync);
+                        refresh(
+                            handle,
+                            &manager,
+                            backend,
+                            tracker,
+                            ticket_sync,
+                            refresh_sync,
+                        );
                     }
                 }
                 Err(e) => warn!("register: {e}"),
@@ -1175,7 +1145,7 @@ fn name_has_owner(conn: &Connection, name: &str) -> bool {
 fn signal_loop(
     conn: &Connection,
     handle: &Handle<TrayState>,
-    gate: &Arc<Mutex<Option<window::Gate>>>,
+    backend: &SharedBackend,
     tracker: &Arc<Mutex<window::Tracker>>,
     ticket_sync: &Arc<Mutex<()>>,
     refresh_sync: &Arc<Mutex<()>>,
@@ -1254,7 +1224,14 @@ fn signal_loop(
                 let _ =
                     handle.update(|tray| apply_state_change(tray, &app, unlocked, Instant::now()));
             }
-            refresh(handle, &manager, gate, tracker, ticket_sync, refresh_sync);
+            refresh(
+                handle,
+                &manager,
+                backend,
+                tracker,
+                ticket_sync,
+                refresh_sync,
+            );
         }
         if member == "LaunchRefused"
             && let Ok((app,)) = message.body().deserialize::<(String,)>()
@@ -1276,10 +1253,10 @@ fn signal_loop(
         if member == "SessionUnlocked" {
             // KWin drops the window changes the script makes while the lock
             // screen is still up. The unlock hint arrives a moment before
-            // the surface is gone, so run the gate again after a short wait,
+            // the surface is gone, so reapply after a short wait,
             // twice to cover a slower fade.
-            info!("screen unlocked, reapplying the window gate");
-            let gate = gate.clone();
+            info!("screen unlocked, reapplying window permissions");
+            let backend = backend.clone();
             let handle = handle.clone();
             let tracker = tracker.clone();
             let conn = conn.clone();
@@ -1292,14 +1269,14 @@ fn signal_loop(
                         refresh(
                             &handle,
                             &manager,
-                            &gate,
+                            &backend,
                             &tracker,
                             &ticket_sync,
                             &refresh_sync,
                         );
                     }
-                    if let Some(gate) = gate.lock().unwrap().as_mut() {
-                        gate.force();
+                    if let Some(backend) = backend.lock().unwrap().as_mut() {
+                        backend.reapply();
                     }
                 }
             });
@@ -1316,7 +1293,7 @@ fn signal_loop(
 fn refresh(
     handle: &Handle<TrayState>,
     manager: &ManagerProxyBlocking<'_>,
-    gate: &Arc<Mutex<Option<window::Gate>>>,
+    backend: &SharedBackend,
     tracker: &Arc<Mutex<window::Tracker>>,
     ticket_sync: &Mutex<()>,
     refresh_sync: &Mutex<()>,
@@ -1324,7 +1301,7 @@ fn refresh(
     refresh_with(
         handle,
         manager,
-        gate,
+        backend,
         tracker,
         (ticket_sync, refresh_sync),
         |read, protected, allowed| {
@@ -1338,10 +1315,10 @@ fn refresh(
 /// notifications. `publish` hands the window state to the notification layer.
 /// The agent passes `notifications::sync`. Tests pass a recorder so the lock
 /// and read-number ordering can run against a fake daemon.
-fn refresh_with<W: WindowLayer>(
+fn refresh_with(
     tray: &impl TrayCell,
     manager: &impl DaemonReads,
-    gate: &Mutex<Option<W>>,
+    backend: &SharedBackend,
     tracker: &Mutex<window::Tracker>,
     (ticket_sync, refresh_sync): (&Mutex<()>, &Mutex<()>),
     publish: impl FnOnce(u64, &[String], &[String]),
@@ -1391,7 +1368,7 @@ fn refresh_with<W: WindowLayer>(
     let protected: Vec<String> = apps.iter().map(|(id, _, _, _)| id.clone()).collect();
     // A failed call is not "nothing is allowed". Keep the window layer as it
     // is rather than hiding every protected window on a transient error.
-    let mut gate = gate.lock().unwrap();
+    let mut backend = backend.lock().unwrap();
     let allowed = match manager.window_states() {
         Ok(allowed) => {
             let read = notifications::next_read();
@@ -1399,8 +1376,8 @@ fn refresh_with<W: WindowLayer>(
             // started before the lock must not survive it, or it would hide
             // the window again shortly after the user unlocks and shows it.
             tracker.lock().unwrap().retain_allowed(&allowed);
-            if let Some(gate) = gate.as_mut() {
-                gate.sync(&protected, &allowed);
+            if let Some(backend) = backend.as_mut() {
+                backend.refresh(&protected, &allowed);
             }
             (read, allowed)
         }
@@ -1409,9 +1386,9 @@ fn refresh_with<W: WindowLayer>(
             return;
         }
     };
-    drop(gate);
+    drop(backend);
     // Notifications follow the window state. This runs after the windows,
-    // outside the gate lock, because each write starts kwriteconfig6. The
+    // outside the backend lock, because each write starts kwriteconfig6. The
     // read number keeps a restore that read earlier from undoing it.
     let (read, allowed) = allowed;
     publish(read, &protected, &allowed);
@@ -1420,7 +1397,7 @@ fn refresh_with<W: WindowLayer>(
 fn action_loop(
     rx: Receiver<Action>,
     queued: Arc<Mutex<usize>>,
-    gate: &Arc<Mutex<Option<window::Gate>>>,
+    backend: &SharedBackend,
     handle: &Handle<TrayState>,
     dnd_hinted: &AtomicBool,
     ticket_sync: &Mutex<()>,
@@ -1431,7 +1408,7 @@ fn action_loop(
         match action {
             Action::LockAll => match lock("") {
                 Ok(()) => {
-                    notify_lock_result(handle, dnd_hinted, &check_lock(gate));
+                    notify_lock_result(handle, dnd_hinted, &check_lock(backend));
                 }
                 Err(e) => {
                     let language = i18n::current();
@@ -1443,22 +1420,22 @@ fn action_loop(
                 }
             },
             Action::VerifyLockReport(reply) => {
-                let report = check_lock(gate);
+                let report = check_lock(backend);
                 // The caller gets its report before the notification, which
                 // can wait on a desktop notification service that stopped
                 // answering.
                 let _ = reply.send(report.clone());
                 notify_lock_result(handle, dnd_hinted, &report);
             }
-            Action::Unlock(request) => unlock(&request.app, gate),
+            Action::Unlock(request) => unlock(&request.app, backend),
             Action::AppWindowClosed(app) => hide_after_window_close(&app),
             Action::HiddenWindows(version, counts) => {
                 report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
                     tickets.read(hidden)
                 });
             }
-            Action::OpenSettings => open_settings(gate, false),
-            Action::OpenRestore => open_settings(gate, true),
+            Action::OpenSettings => open_settings(backend, false),
+            Action::OpenRestore => open_settings(backend, true),
         }
     }
 }
@@ -1468,7 +1445,7 @@ fn lock(app: &str) -> zbus::Result<()> {
     ManagerProxyBlocking::new(&conn)?.lock(app)
 }
 
-/// The KWin script reported that the last window of a protected app closed.
+/// The compositor reported that the last window of a protected app closed.
 /// Drop the app's window permission while keeping its ticket, so a reopen
 /// within the grace period still asks no password. `Hide` is a no-op when
 /// the app has no permission. The daemon's `StateChanged` that follows
@@ -1490,15 +1467,13 @@ fn hide_after_window_close(app: &str) {
 
 /// Run the window check. `None` from the closure means the check could not
 /// run: the system bus or the daemon failed, or an unlock raced the check.
-/// Only a completed sync can tell a desktop without KWin from a KWin that
-/// did not answer.
-fn check_lock(gate: &Mutex<Option<window::Gate>>) -> LockReport {
+fn check_lock(backend: &SharedBackend) -> LockReport {
     let (generation, check) = (|| -> Option<(u64, Result<WindowReport, NoReport>)> {
-        let mut gate = gate.lock().unwrap();
-        // No gate means the agent has no window layer at all, for example
+        let mut backend = backend.lock().unwrap();
+        // No backend means the agent has no window layer at all, for example
         // because the session has no runtime directory. Say so instead of
         // reporting a state that was never checked.
-        let Some(gate) = gate.as_mut() else {
+        let Some(backend) = backend.as_mut() else {
             return Some((0, Err(NoReport::NoWindowLayer)));
         };
         // The daemon reads stay short so a hung shisad does not hold the
@@ -1519,13 +1494,12 @@ fn check_lock(gate: &Mutex<Option<window::Gate>>) -> LockReport {
         if !allowed.is_empty() {
             return None;
         }
-        let report = gate.sync(&protected, &allowed, true);
-        let generation = gate.generation();
-        // An unlock can complete while KWin is compiling the script.
+        let check = backend.verify(&protected, &allowed);
+        // An unlock can complete while the backend is applying the check.
         if !manager.window_states().ok()?.is_empty() {
             return None;
         }
-        Some((generation, report))
+        Some(check)
     })()
     .unwrap_or((0, Err(NoReport::Unconfirmed)));
     lock_report(generation, check)
@@ -1547,7 +1521,7 @@ fn notify_lock_result(handle: &Handle<TrayState>, dnd_hinted: &AtomicBool, repor
     notify_lock(handle, &text.summary, text.hint, concealed, timeout);
 }
 
-/// The D-Bus shape of one check: status, script generation, matched and
+/// The D-Bus shape of one check: status, backend generation, matched and
 /// concealed windows, and the apps with a window that stayed visible.
 fn lock_report(generation: u64, check: Result<WindowReport, NoReport>) -> LockReport {
     match check {
@@ -1762,7 +1736,7 @@ fn should_hint_dnd(shown: &AtomicBool) -> bool {
 /// authentication is enough, so the desktop's polkit box only appears once
 /// the grace period has run out. The action thread is separate, so the menu
 /// stays responsive while the box waits.
-fn unlock(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
+fn unlock(app: &str, backend: &SharedBackend) {
     let result = (|| -> zbus::Result<bool> {
         let conn = Connection::system()?;
         let manager = ManagerProxyBlocking::new(&conn)?;
@@ -1786,17 +1760,17 @@ fn unlock(app: &str, gate: &Arc<Mutex<Option<window::Gate>>>) {
             if authenticated {
                 info!(app, "unlock authenticated");
             }
-            restore_window(app, gate);
+            restore_window(app, backend);
         }
         Err(e) => warn!("unlock: {e}"),
     }
 }
 
-fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
+fn restore_window(app: &str, backend: &SharedBackend) {
     let confirmed = (|| -> Option<bool> {
         let conn = Connection::system().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        restore_with(app, &manager, gate, |read, protected, allowed| {
+        restore_with(app, &manager, backend, |read, protected, allowed| {
             media::publish(read, protected, allowed);
             notifications::sync(read, protected, allowed, &manager)
         })
@@ -1814,7 +1788,7 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
     }
 }
 
-/// Read the protected apps and the window state under the gate lock, bring
+/// Read the protected apps and the window state under the backend lock, bring
 /// `app`'s window back, and hand both reads to `publish`. `None` means a read
 /// failed or there is no window layer.
 ///
@@ -1823,15 +1797,15 @@ fn restore_window(app: &str, gate: &Mutex<Option<window::Gate>>) {
 /// that found a newly protected app and lost the race to this restore cannot
 /// leave that app out (BP-46 in docs/bug-properties.md). Unhide sends no
 /// StateChanged, so no later refresh would repair it.
-fn restore_with<W: WindowLayer>(
+fn restore_with(
     app: &str,
     manager: &impl DaemonReads,
-    gate: &Mutex<Option<W>>,
+    backend: &SharedBackend,
     publish: impl FnOnce(u64, &[String], &[String]),
 ) -> Option<bool> {
     let (read, protected, allowed, shown) = {
-        let mut gate = gate.lock().unwrap();
-        let gate = gate.as_mut()?;
+        let mut backend = backend.lock().unwrap();
+        let backend = backend.as_mut()?;
         let protected = manager
             .list_apps()
             .ok()?
@@ -1840,10 +1814,11 @@ fn restore_with<W: WindowLayer>(
             .collect::<Vec<_>>();
         let allowed = manager.window_states().ok()?;
         let read = notifications::next_read();
-        let shown = allowed.iter().any(|id| id == app) && gate.restore(&protected, &allowed, app);
+        let shown =
+            allowed.iter().any(|id| id == app) && backend.restore(&protected, &allowed, app);
         (read, protected, allowed, shown)
     };
-    // Publish outside the gate lock: the notification writes start
+    // Publish outside the backend lock: the notification writes start
     // kwriteconfig6. The policy is read under the notification journal lock.
     publish(read, &protected, &allowed);
     Some(shown)
@@ -1852,7 +1827,7 @@ fn restore_with<W: WindowLayer>(
 /// Hide an app whose window sat unfocused longer than its configured delay.
 /// This drops the window permission but keeps the app's ticket, so restoring
 /// the window inside the grace period does not ask for authentication again.
-/// The StateChanged that follows makes the resident script hide the window.
+/// The StateChanged that follows makes the backend hide the window.
 fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
     loop {
         // Short enough that the immediate preset feels immediate, cheap
@@ -1932,7 +1907,7 @@ fn select_display_vars(
         .collect()
 }
 
-fn open_settings(gate: &Arc<Mutex<Option<window::Gate>>>, restore: bool) {
+fn open_settings(backend: &SharedBackend, restore: bool) {
     // The absolute settings path keeps a user-writable directory earlier in
     // PATH from supplying the launcher. SHISA_SETTINGS_BIN overrides it for
     // development. Arch, Fedora, and Debian install the settings binary and
@@ -1967,15 +1942,15 @@ fn open_settings(gate: &Arc<Mutex<Option<window::Gate>>>, restore: bool) {
             info!("settings opened");
             // The tray brings an already open settings window forward. Wayland
             // ignores the toolkit's focus request without an activation token,
-            // so ask KWin for it, the same way the window layer restores an
+            // so ask the backend for it, the same way it restores an
             // app. Two tries cover a window that is still being created.
             if !restore {
-                let gate = gate.clone();
+                let backend = backend.clone();
                 thread::spawn(move || {
                     for delay in [Duration::from_millis(300), Duration::from_millis(900)] {
                         thread::sleep(delay);
-                        if let Some(gate) = gate.lock().unwrap().as_mut() {
-                            gate.activate(BUS_NAME);
+                        if let Some(backend) = backend.lock().unwrap().as_mut() {
+                            backend.activate(BUS_NAME);
                         }
                     }
                 });
