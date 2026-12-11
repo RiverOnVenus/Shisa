@@ -50,13 +50,7 @@ pub(super) fn publish(read: u64, protected: &[String], allowed: &[String]) {
     STATE.1.notify_all();
 }
 
-pub(super) fn publish_windows(version: (u64, u64), payload: &str) -> bool {
-    if payload.len() > 128 * 1024 {
-        return false;
-    }
-    let Ok(windows) = serde_json::from_str::<Vec<(u32, String)>>(payload) else {
-        return false;
-    };
+pub(super) fn publish_windows(version: (u64, u64), windows: Vec<(u32, String)>) -> bool {
     let mut windows: HashMap<_, _> = windows
         .into_iter()
         .filter_map(|(pid, app)| Some((pid, (Process::read(pid)?.started, app))))
