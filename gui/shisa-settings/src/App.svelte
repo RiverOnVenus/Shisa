@@ -11,6 +11,8 @@
   import {
     ago,
     detail,
+    formatFaillockBanner,
+    formatFaillockRemaining,
     gracePresets,
     iconPixels,
     isPreset,
@@ -123,6 +125,7 @@
   let appVersion = $state("");
   let agentGeneration = 0;
   let diagGeneration = 0;
+  let faillockGeneration = 0;
   // The general page's search narrows the cards to those whose words it
   // holds. It reads the rendered cards, so it cannot drift from what the page
   // says.
@@ -154,6 +157,10 @@
   // The general page's diagnostics card, read from the daemon. Null when the
   // daemon is too old to answer.
   let diag = $state(null);
+  // Active pam_faillock status for `shisa-lock`. Null when the daemon predates
+  // the method or has not answered yet.
+  let faillock = $state(null);
+  const faillockLocked = $derived(Boolean(faillock?.known && faillock?.locked));
   // After an upgrade the old shisad keeps running until its service is
   // restarted. The two versions can then disagree about D-Bus methods and
   // settings, so say so instead of letting the window fail method by method.
@@ -169,6 +176,7 @@
   const health = $derived.by(() => {
     if (daemon && agent) {
       if (diag?.adminReady === false) return t("health.password");
+      if (faillockLocked) return t("health.faillock");
       if (versionMismatch) return t("health.version");
       return t("health.ok");
     }
@@ -179,7 +187,11 @@
   const healthLevel = $derived(
     !daemon && !agent
       ? "bad"
-      : !daemon || !agent || diag?.adminReady === false || versionMismatch
+      : !daemon ||
+          !agent ||
+          diag?.adminReady === false ||
+          faillockLocked ||
+          versionMismatch
         ? "warn"
         : "ok",
   );
@@ -190,6 +202,7 @@
     ];
     if (!agent) lines.push(t("agent.hint.off"));
     if (daemon && diag?.adminReady === false) lines.push(t("health.hint.password"));
+    if (daemon && faillockLocked) lines.push(t("health.hint.faillock"));
     if (versionMismatch) lines.push(t("health.hint.version"));
     return lines.join("\n");
   });
@@ -408,6 +421,21 @@
     else say(t("password.missing"));
   }
 
+  /// Re-read the daemon's `pam_faillock` status after the user clears it in a
+  /// terminal. A failed read keeps the notice instead of claiming unlocked.
+  async function recheckFaillock() {
+    const previous = faillock;
+    const failure = await loadFaillock();
+    if (failure === undefined) return;
+    if (failure) {
+      faillock = previous;
+      fail(failure);
+      return;
+    }
+    if (faillock?.known && faillock?.locked) say(t("faillock.stillLocked"));
+    else say(t("faillock.cleared"));
+  }
+
   /// Save a new interface language. This is the shell's own preference, so
   /// no authentication is involved. The window re-renders from `lang`, and
   /// the tray follows the same file on its own.
@@ -571,7 +599,7 @@
     globalReady = false;
     settingsQuery = "";
     void resetScroll();
-    await Promise.all([loadGlobal(), loadDiag()]);
+    await Promise.all([loadGlobal(), loadDiag(), loadFaillock()]);
     // The diagnostics rows render after the daemon answers. Apply a query
     // typed while they were loading.
     await tick();
@@ -714,6 +742,20 @@
     }
   }
 
+  async function loadFaillock() {
+    const gen = ++faillockGeneration;
+    try {
+      const reply = await invoke("faillock_status");
+      if (gen !== faillockGeneration) return undefined;
+      faillock = reply ?? null;
+      return null;
+    } catch (e) {
+      if (gen !== faillockGeneration) return undefined;
+      faillock = null;
+      return e;
+    }
+  }
+
   /// Run a change that needs authentication and then reload what it touched.
   /// Both halves report their own error, and `after` runs once either way so
   /// a failed reload cannot leave an unhandled rejection behind.
@@ -728,9 +770,15 @@
     let ok = true;
     try {
       await action();
+      if (faillockLocked) void loadFaillock();
     } catch (e) {
       ok = false;
-      fail(e);
+      const previous = faillock;
+      const faillockError = await loadFaillock();
+      if (faillockError) faillock = previous;
+      const banner = formatFaillockBanner(faillock, adminUser, t);
+      if (banner) error = banner;
+      else fail(e);
     }
     try {
       await after();
@@ -1000,7 +1048,7 @@
     (async () => {
       try {
         await refresh();
-        await loadDiag();
+        await Promise.all([loadDiag(), loadFaillock()]);
         const target = preferredApp();
         // The daemon may answer after the user already chose a page or
         // another row. Initial selection must not pull them back.
@@ -1356,6 +1404,32 @@
             </div>
           </section>
         {/if}
+        {#if faillockLocked}
+          <section class="set notice">
+            <div class="list">
+              <div class="prefrow">
+                <div class="who">
+                  <div class="name">{t("faillock.name")}</div>
+                  <div class="sub">
+                    {#if faillock.failures > 0 && faillock.deny > 0}
+                      {t("faillock.sub.counts", {
+                        failures: faillock.failures,
+                        deny: faillock.deny,
+                        remaining: formatFaillockRemaining(faillock.remainingSeconds, t),
+                      })}
+                    {:else}
+                      {t("faillock.sub.generic", {
+                        remaining: formatFaillockRemaining(faillock.remainingSeconds, t),
+                      })}
+                    {/if}
+                    <code>sudo faillock --user {adminUser} --reset</code>{t("faillock.after")}
+                  </div>
+                </div>
+                <button class="text action" onclick={recheckFaillock}>{t("faillock.recheck")}</button>
+              </div>
+            </div>
+          </section>
+        {/if}
         {#if versionMismatch}
           <section class="set notice">
             <div class="list">
@@ -1460,7 +1534,7 @@
               </div>
             </div>
           </section>
-          <Diagnostics {t} {lang} {diag} onview={selectActivity} />
+          <Diagnostics {t} {lang} {diag} {faillock} onview={selectActivity} />
           </div>
           <div class="empty set-none" hidden>
             <div>{t("settings.empty.match")}</div>

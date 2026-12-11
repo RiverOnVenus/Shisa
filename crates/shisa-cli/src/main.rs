@@ -496,14 +496,16 @@ fn protect(app: String, on: bool, language: Language) -> i32 {
         }
         Err(e) => {
             eprintln!("shisa: {}", shown(e, language));
-            eprintln!(
-                "{}",
-                text(
-                    language,
-                    "认证没有完成。图形会话里会弹出系统的认证框，终端里由 pkttyagent 提示。",
-                    "Authentication did not complete. A desktop session shows the system prompt, and a terminal gets it from pkttyagent.",
-                )
-            );
+            if !print_faillock_hint(&manager, language) {
+                eprintln!(
+                    "{}",
+                    text(
+                        language,
+                        "认证没有完成。图形会话里会弹出系统的认证框，终端里由 pkttyagent 提示。",
+                        "Authentication did not complete. A desktop session shows the system prompt, and a terminal gets it from pkttyagent.",
+                    )
+                );
+            }
             1
         }
     }
@@ -642,9 +644,23 @@ fn unlock_dbus(app: &str, language: Language) -> i32 {
         }
         Err(e) => {
             eprintln!("shisa: {}", shown(e, language));
+            print_faillock_hint(&manager, language);
             1
         }
     }
+}
+
+/// Check whether `shisa-lock` is locked by `pam_faillock` after an
+/// authentication failure and print the reset command when it is.
+fn print_faillock_hint(manager: &ManagerProxyBlocking<'_>, language: Language) -> bool {
+    let Ok(row) = manager.faillock_status() else {
+        return false;
+    };
+    let Some(message) = i18n::faillock_lockout_text(row, language) else {
+        return false;
+    };
+    eprintln!("{message}");
+    true
 }
 
 #[cfg(test)]

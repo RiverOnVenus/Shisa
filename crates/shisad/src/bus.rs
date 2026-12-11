@@ -16,7 +16,7 @@ use crate::policy::{Change, NotificationHidingMode, State};
 use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, DiagRow, INTERFACE, LaunchRow, LockRefusals, OBJECT_PATH,
+    AppRow, BUS_NAME, DiagRow, FaillockRow, INTERFACE, LaunchRow, LockRefusals, OBJECT_PATH,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -761,6 +761,19 @@ impl ManagerIface {
     ) -> zbus::fdo::Result<bool> {
         let uid = caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().clear_clipboard_on_lock(uid))
+    }
+
+    /// Current `pam_faillock` lockout state for `shisa-lock`. Runs on the
+    /// blocking worker pool because reading `/etc/security/faillock.conf` and
+    /// `/var/run/faillock/shisa-lock` touches the filesystem.
+    async fn faillock_status(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<FaillockRow> {
+        let uid = caller_uid(conn, &hdr).await?;
+        self.blocking(uid, || crate::faillock::read_admin_status().into_row())
+            .await
     }
 
     /// The generation a settings window records around its signal

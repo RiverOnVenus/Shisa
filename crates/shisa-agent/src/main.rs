@@ -14,11 +14,13 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED,
-    LockRefusals, LockReport, ManagerProxyBlocking, method_absent,
+    AppRow, BUS_NAME, FaillockRow, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL,
+    LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, method_absent,
 };
 use shisa_core::desktop::{Env, display_name};
-use shisa_core::i18n::{self, Language, lock_refusals_text, lock_report_text};
+use shisa_core::i18n::{
+    self, Language, faillock_lockout_text, lock_refusals_text, lock_report_text,
+};
 use std::collections::HashMap;
 use std::env;
 use std::process::Command;
@@ -154,6 +156,38 @@ static RELOCK_HINTED: AtomicBool = AtomicBool::new(false);
 /// every hide while DND or a broken service suppresses the popup.
 static RELOCK_HINT_ATTEMPTS: AtomicU8 = AtomicU8::new(0);
 const RELOCK_HINT_MAX_ATTEMPTS: u8 = 3;
+/// Cooldown between `pam_faillock` lockout popups so repeated clicks on a
+/// locked app do not spam desktop notifications.
+const FAILLOCK_NOTIFY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Rate-limits `pam_faillock` lockout notifications across launch refusals and
+/// tray unlock failures. Resets immediately once the lockout clears.
+#[derive(Default)]
+struct FaillockNotifier {
+    last_notified: Option<Instant>,
+}
+
+impl FaillockNotifier {
+    fn maybe_message(
+        &mut self,
+        row: FaillockRow,
+        now: Instant,
+        language: Language,
+    ) -> Option<String> {
+        let Some(message) = faillock_lockout_text(row, language) else {
+            self.last_notified = None;
+            return None;
+        };
+        if self
+            .last_notified
+            .is_some_and(|prev| now.saturating_duration_since(prev) < FAILLOCK_NOTIFY_COOLDOWN)
+        {
+            return None;
+        }
+        self.last_notified = Some(now);
+        Some(message)
+    }
+}
 
 /// Ticket state read from the daemon: concealed apps and every protected app
 /// that still has a valid launch ticket.
@@ -920,6 +954,7 @@ fn main() -> std::process::ExitCode {
     // whole refreshes, while ticket_sync stays scoped to the count publish so
     // a slow window-state sync cannot block the ticket poll or a KWin report.
     let refresh_sync: Arc<Mutex<()>> = Arc::default();
+    let faillock_notifier: Arc<Mutex<FaillockNotifier>> = Arc::default();
     let tray = TrayState {
         protected_count: 0,
         hidden_windows: Default::default(),
@@ -963,6 +998,7 @@ fn main() -> std::process::ExitCode {
         let dnd_hinted = Arc::new(AtomicBool::new(false));
         let ticket_sync = ticket_sync.clone();
         let queued = queued.clone();
+        let faillock_notifier = faillock_notifier.clone();
         thread::Builder::new()
             .name("actions".into())
             .spawn(move || {
@@ -973,6 +1009,7 @@ fn main() -> std::process::ExitCode {
                     &handle,
                     &dnd_hinted,
                     &ticket_sync,
+                    &faillock_notifier,
                 )
             })
             .expect("actions thread");
@@ -1012,6 +1049,7 @@ fn main() -> std::process::ExitCode {
         let tracker = tracker.clone();
         let ticket_sync = ticket_sync.clone();
         let refresh_sync = refresh_sync.clone();
+        let faillock_notifier = faillock_notifier.clone();
         thread::Builder::new()
             .name("signals".into())
             .spawn(move || {
@@ -1022,6 +1060,7 @@ fn main() -> std::process::ExitCode {
                     &tracker,
                     &ticket_sync,
                     &refresh_sync,
+                    &faillock_notifier,
                 )
             })
             .expect("signals thread");
@@ -1149,6 +1188,7 @@ fn signal_loop(
     tracker: &Arc<Mutex<window::Tracker>>,
     ticket_sync: &Arc<Mutex<()>>,
     refresh_sync: &Arc<Mutex<()>>,
+    faillock_notifier: &Arc<Mutex<FaillockNotifier>>,
 ) {
     // One worker for the whole life of the process. The thread that receives
     // the signals must not scan the desktop files itself.
@@ -1248,6 +1288,7 @@ fn signal_loop(
                     || read_refusals(manager.refusals_since_lock()),
                     resolve_app_names,
                 );
+                maybe_notify_faillock(&manager, faillock_notifier, true);
             }
         }
         if member == "SessionUnlocked" {
@@ -1401,6 +1442,7 @@ fn action_loop(
     handle: &Handle<TrayState>,
     dnd_hinted: &AtomicBool,
     ticket_sync: &Mutex<()>,
+    faillock_notifier: &Arc<Mutex<FaillockNotifier>>,
 ) {
     let mut tickets = TicketReader::default();
     for action in rx {
@@ -1427,7 +1469,7 @@ fn action_loop(
                 let _ = reply.send(report.clone());
                 notify_lock_result(handle, dnd_hinted, &report);
             }
-            Action::Unlock(request) => unlock(&request.app, backend),
+            Action::Unlock(request) => unlock(&request.app, backend, faillock_notifier),
             Action::AppWindowClosed(app) => hide_after_window_close(&app),
             Action::HiddenWindows(version, counts) => {
                 report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
@@ -1732,11 +1774,39 @@ fn should_hint_dnd(shown: &AtomicBool) -> bool {
     }
 }
 
+/// Notify the desktop when a refused launch or failed unlock happened while
+/// `shisa-lock` is locked by `pam_faillock`. `async_send` moves the D-Bus
+/// notification call off the signal loop so a stalled notification daemon
+/// cannot block incoming `shisad` signals.
+fn maybe_notify_faillock(
+    manager: &ManagerProxyBlocking<'_>,
+    notifier: &Mutex<FaillockNotifier>,
+    async_send: bool,
+) {
+    let Ok(row) = manager.faillock_status() else {
+        return;
+    };
+    let message = notifier
+        .lock()
+        .unwrap()
+        .maybe_message(row, Instant::now(), i18n::current());
+    let Some(message) = message else {
+        return;
+    };
+    if async_send {
+        thread::spawn(move || {
+            notify(&message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON);
+        });
+    } else {
+        notify(&message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON);
+    }
+}
+
 /// Show one hidden app again from the tray. A valid ticket from the last
 /// authentication is enough, so the desktop's polkit box only appears once
 /// the grace period has run out. The action thread is separate, so the menu
 /// stays responsive while the box waits.
-fn unlock(app: &str, backend: &SharedBackend) {
+fn unlock(app: &str, backend: &SharedBackend, faillock_notifier: &Mutex<FaillockNotifier>) {
     let result = (|| -> zbus::Result<bool> {
         let conn = Connection::system()?;
         let manager = ManagerProxyBlocking::new(&conn)?;
@@ -1762,7 +1832,15 @@ fn unlock(app: &str, backend: &SharedBackend) {
             }
             restore_window(app, backend);
         }
-        Err(e) => warn!("unlock: {e}"),
+        Err(e) => {
+            warn!("unlock: {e}");
+            if let Ok(conn) = zbus::blocking::connection::Builder::system()
+                .and_then(|builder| builder.method_timeout(DAEMON_READ_TIMEOUT).build())
+                && let Ok(manager) = ManagerProxyBlocking::new(&conn)
+            {
+                maybe_notify_faillock(&manager, faillock_notifier, false);
+            }
+        }
     }
 }
 
@@ -2018,6 +2096,49 @@ mod tests {
         assert_eq!(
             message.body().deserialize::<(String,)>().unwrap(),
             ("app".to_string(),)
+        );
+    }
+
+    #[test]
+    fn faillock_notifier_rate_limits_and_resets_when_cleared() {
+        let mut notifier = FaillockNotifier::default();
+        let locked = (true, true, 3, 3, 420);
+        let unlocked = (true, false, 0, 3, 0);
+        let t0 = Instant::now();
+
+        let first = notifier.maybe_message(locked, t0, Language::ZhCn);
+        assert!(first.as_deref().is_some_and(|m| m.contains("pam_faillock")));
+        assert_eq!(
+            notifier.maybe_message(locked, t0 + Duration::from_secs(10), Language::ZhCn),
+            None
+        );
+        assert!(
+            notifier
+                .maybe_message(
+                    locked,
+                    t0 + FAILLOCK_NOTIFY_COOLDOWN + Duration::from_secs(1),
+                    Language::En
+                )
+                .as_deref()
+                .is_some_and(|m| m.contains("sudo faillock --user shisa-lock --reset"))
+        );
+        assert_eq!(
+            notifier.maybe_message(
+                unlocked,
+                t0 + FAILLOCK_NOTIFY_COOLDOWN + Duration::from_secs(2),
+                Language::En
+            ),
+            None
+        );
+        // Clearing the lockout lets a subsequent lockout notify immediately.
+        assert!(
+            notifier
+                .maybe_message(
+                    locked,
+                    t0 + FAILLOCK_NOTIFY_COOLDOWN + Duration::from_secs(3),
+                    Language::En
+                )
+                .is_some()
         );
     }
 

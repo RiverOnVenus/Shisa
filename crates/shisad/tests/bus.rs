@@ -196,6 +196,11 @@ fn interface_and_settings_changes() {
     manager.lock("").unwrap();
     assert_eq!(manager.global_config().unwrap(), (300, true, 5));
     assert!(manager.clear_clipboard_on_lock().unwrap());
+    // Unprivileged tests may not have permission on /run/faillock/shisa-lock,
+    // so only require that the method answers and never claims locked when
+    // unreadable.
+    let (faillock_known, faillock_locked, _, _, _) = manager.faillock_status().unwrap();
+    assert!(faillock_known || !faillock_locked);
 
     // A settings change waits until the event loop reports the result.
     let (result_tx, result_rx) = mpsc::channel();

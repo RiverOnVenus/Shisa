@@ -41,8 +41,11 @@ const zh = {
   "health.agentOff": "会话代理未运行",
   "health.bothOff": "应用锁和会话代理都未运行",
   "health.password": "应用锁密码未设置",
+  "health.faillock": "应用锁账号已被锁定",
   "health.version": "shisad 版本不一致",
   "health.hint.password": "设置应用锁密码：sudo passwd shisa-lock",
+  "health.hint.faillock":
+    "应用锁账号已被 pam_faillock 锁定，运行 sudo faillock --user shisa-lock --reset 解除。",
   "health.hint.version":
     "shisad 与设置程序版本不一致，重启 shisad 和 shisa-agent 后再打开设置。",
   "dot.unlocked": "已认证，有效期内启动和恢复不再询问",
@@ -69,6 +72,22 @@ const zh = {
   "password.recheck": "重新检查",
   "password.ready": "应用锁密码已设置。",
   "password.missing": "应用锁密码仍未设置。",
+  "faillock.name": "应用锁账号已被 pam_faillock 锁定",
+  "faillock.sub.counts":
+    "连续 {failures}/{deny} 次认证失败、取消或超时触发了系统锁定（{remaining}）。锁定期间即使输入正确密码也会失败。在终端运行",
+  "faillock.sub.generic":
+    "认证失败、取消或超时触发了系统锁定（{remaining}）。锁定期间即使输入正确密码也会失败。在终端运行",
+  "faillock.after": " 可立即解除，完成后点「重新检查」。",
+  "faillock.recheck": "重新检查",
+  "faillock.cleared": "pam_faillock 锁定已解除。",
+  "faillock.stillLocked": "应用锁账号仍处于 pam_faillock 锁定状态。",
+  "faillock.remaining.manual": "需手动解除",
+  "faillock.remaining.minutes": "约 {count} 分钟后自动解除",
+  "faillock.remaining.seconds": "约 {count} 秒后自动解除",
+  "faillock.banner.counts":
+    "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{failures}/{deny} 次失败，{remaining}），即使密码正确也会失败。运行 {cmd} 解除。",
+  "faillock.banner.generic":
+    "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{remaining}），即使密码正确也会失败。运行 {cmd} 解除。",
   "version.name": "shisad 与设置程序设计版本不一致",
   "version.sub":
     "shisad {daemon}，设置程序 {app}。升级后请运行 sudo systemctl restart shisad.service，并运行 systemctl --user restart shisa-agent.service。",
@@ -112,6 +131,9 @@ const zh = {
   "diag.configFailed.sub":
     "上一次配置没有读出或解析（{ago}），仍在用旧的保护策略。",
   "diag.config": "配置文件",
+  "diag.faillock.name": "pam_faillock 状态",
+  "diag.faillock.locked":
+    "已锁定（{remaining}），运行 sudo faillock --user shisa-lock --reset 解除。",
   "diag.unavailable": "当前守护进程不提供诊断信息，装上新版 shisad 后可用。",
   "settings.empty.match": "没有匹配的设置",
   "settings.empty.clear": "清除搜索",
@@ -274,9 +296,12 @@ const en = {
   "health.agentOff": "Session agent is not running",
   "health.bothOff": "Both services are down",
   "health.password": "App-lock password is not set",
+  "health.faillock": "App-lock account is locked",
   "health.version": "shisad version differs",
   "health.hint.password":
     "Set the app-lock password: translate passwd shisa-lock",
+  "health.hint.faillock":
+    "The app-lock account is locked by pam_faillock. Run sudo faillock --user shisa-lock --reset to clear it.",
   "health.hint.version":
     "shisad and the settings app differ. Restart shisad and shisa-agent, then reopen settings.",
   "dot.unlocked": "Authorized. Launches and restores do not ask while valid.",
@@ -304,6 +329,24 @@ const en = {
   "password.recheck": "Check again",
   "password.ready": "The app-lock password is set.",
   "password.missing": "The app-lock password is still not set.",
+  "faillock.name": "The app-lock account is locked by pam_faillock",
+  "faillock.sub.counts":
+    "Locked after {failures}/{deny} authentication failures, cancellations, or timeouts ({remaining}). Even the correct password will fail until it clears. Run",
+  "faillock.sub.generic":
+    "Locked after repeated authentication failures, cancellations, or timeouts ({remaining}). Even the correct password will fail until it clears. Run",
+  "faillock.after": " in a terminal to clear it now, then choose Check again.",
+  "faillock.recheck": "Check again",
+  "faillock.cleared": "The pam_faillock lockout has cleared.",
+  "faillock.stillLocked": "The app-lock account is still locked by pam_faillock.",
+  "faillock.remaining.manual": "until manually reset",
+  "faillock.remaining.minutes":
+    "about {count} minute remaining|about {count} minutes remaining",
+  "faillock.remaining.seconds":
+    "about {count} second remaining|about {count} seconds remaining",
+  "faillock.banner.counts":
+    "shisa-lock is locked by pam_faillock ({failures}/{deny} failures, {remaining}), so even the correct password will fail. Run {cmd} to clear it.",
+  "faillock.banner.generic":
+    "shisa-lock is locked by pam_faillock ({remaining}), so even the correct password will fail. Run {cmd} to clear it.",
   "version.name": "shisad and the settings app have different versions",
   "version.sub":
     "shisad {daemon}, settings {app}. After an upgrade, run sudo systemctl restart shisad.service and systemctl --user restart shisa-agent.service.",
@@ -351,6 +394,9 @@ const en = {
   "diag.configFailed.sub":
     "The last configuration could not be read or parsed, {ago}. The previous policy is still in effect.",
   "diag.config": "Configuration file",
+  "diag.faillock.name": "pam_faillock status",
+  "diag.faillock.locked":
+    "Locked ({remaining}). Clear with: sudo faillock --user shisa-lock --reset",
   "diag.unavailable":
     "This daemon does not provide diagnostics. Install a newer shisad to see them.",
   "settings.empty.match": "No matching settings",

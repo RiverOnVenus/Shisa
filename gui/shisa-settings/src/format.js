@@ -144,3 +144,29 @@ export function formatLockRefusals(refusals, apps, language, t) {
       : shown;
   return t("restore.refusals", { count, apps: appList });
 }
+
+export function formatFaillockRemaining(remainingSeconds, t) {
+  const secs = Number(remainingSeconds ?? 0);
+  if (secs < 0) return t("faillock.remaining.manual");
+  if (secs >= 60) {
+    return t("faillock.remaining.minutes", { count: Math.ceil(secs / 60) });
+  }
+  return t("faillock.remaining.seconds", {
+    count: Math.max(1, Math.round(secs)),
+  });
+}
+
+export function formatFaillockBanner(faillock, adminUser, t) {
+  if (!faillock?.known || !faillock?.locked) return "";
+  const remaining = formatFaillockRemaining(faillock.remainingSeconds, t);
+  const cmd = `sudo faillock --user ${adminUser} --reset`;
+  if (faillock.failures > 0 && faillock.deny > 0) {
+    return t("faillock.banner.counts", {
+      failures: faillock.failures,
+      deny: faillock.deny,
+      remaining,
+      cmd,
+    });
+  }
+  return t("faillock.banner.generic", { remaining, cmd });
+}

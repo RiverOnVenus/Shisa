@@ -7,7 +7,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { fade, fly } from "svelte/transition";
   import { createTranslator, languageFromTag } from "./i18n.js";
-  import { formatLockRefusals, iconPixels } from "./format.js";
+  import { formatFaillockBanner, formatLockRefusals, iconPixels } from "./format.js";
   import { motionMs, paintTheme } from "./motion.js";
 
   let { language: initialLanguage = "en" } = $props();
@@ -282,7 +282,10 @@
       await load(false);
       opening = "";
       if (!agentMissing && !error && (!confirmed || rows.some((row) => row.id === id))) {
-        error = t("restore.error.restore");
+        const faillock = await invoke("faillock_status").catch(() => null);
+        error =
+          formatFaillockBanner(faillock, "shisa-lock", t) ||
+          t("restore.error.restore");
       }
       // Keep the panel open for the remaining apps. When the last window is
       // back, show the empty state for a beat first: vanishing on the click
@@ -300,11 +303,12 @@
       }
     } catch (reason) {
       const message = typeof reason === "string" ? reason : t("restore.error.restore");
+      const faillock = await invoke("faillock_status").catch(() => null);
       // The window may have closed since the panel listed it. Reload so the
       // row does not stay clickable, then show the reason.
       await load(false);
       opening = "";
-      error = message;
+      error = formatFaillockBanner(faillock, "shisa-lock", t) || message;
       await focusFirst();
     }
   }

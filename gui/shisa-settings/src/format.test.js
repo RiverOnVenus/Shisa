@@ -4,6 +4,8 @@ import {
   ago,
   detail,
   duration,
+  formatFaillockBanner,
+  formatFaillockRemaining,
   formatLockRefusals,
   iconPixels,
   isPreset,
@@ -273,4 +275,30 @@ test("formatLockRefusals formats both languages, resolves names, and caps at thr
     formatLockRefusals({ generation: 1, count: 2, apps: [] }, apps, "zh-CN", zh),
     "上次锁定后有 2 次被拒绝的访问",
   );
+});
+
+test("formatFaillockRemaining and formatFaillockBanner cover timed, manual, and unknown states", () => {
+  assert.equal(formatFaillockRemaining(-1, zh), "需手动解除");
+  assert.equal(formatFaillockRemaining(-1, en), "until manually reset");
+  assert.equal(formatFaillockRemaining(125, zh), "约 3 分钟后自动解除");
+  assert.equal(formatFaillockRemaining(60, en), "about 1 minute remaining");
+  assert.equal(formatFaillockRemaining(45, en), "about 45 seconds remaining");
+
+  assert.equal(formatFaillockBanner(null, "shisa-lock", en), "");
+  assert.equal(
+    formatFaillockBanner({ known: false, locked: true, failures: 3, deny: 3, remainingSeconds: 300 }, "shisa-lock", en),
+    "",
+  );
+  assert.equal(
+    formatFaillockBanner({ known: true, locked: false, failures: 2, deny: 3, remainingSeconds: 0 }, "shisa-lock", zh),
+    "",
+  );
+  const banner = formatFaillockBanner(
+    { known: true, locked: true, failures: 3, deny: 3, remainingSeconds: 420 },
+    "shisa-lock",
+    en,
+  );
+  assert.ok(banner.includes("3/3"));
+  assert.ok(banner.includes("7 minutes"));
+  assert.ok(banner.includes("sudo faillock --user shisa-lock --reset"));
 });

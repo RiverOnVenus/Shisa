@@ -437,6 +437,35 @@ async fn refusals_since_lock(links: State<'_, Links>) -> R<Option<LockRefusalSum
     }
 }
 
+/// `pam_faillock` lockout state for `shisa-lock`. None means the daemon
+/// predates the method.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FaillockStatus {
+    known: bool,
+    locked: bool,
+    failures: u32,
+    deny: u32,
+    remaining_seconds: i64,
+}
+
+#[tauri::command]
+async fn faillock_status(links: State<'_, Links>) -> R<Option<FaillockStatus>> {
+    let conn = links.system().await?;
+    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+    match manager.faillock_status().await {
+        Ok((known, locked, failures, deny, remaining_seconds)) => Ok(Some(FaillockStatus {
+            known,
+            locked,
+            failures,
+            deny,
+            remaining_seconds,
+        })),
+        Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
+        Err(error) => Err(err(error)),
+    }
+}
+
 /// The daemon's own numbers, for the general page's diagnostics card.
 #[tauri::command]
 async fn diagnostics(links: State<'_, Links>) -> R<DiagRow> {
@@ -1007,6 +1036,7 @@ fn main() {
             list_installed,
             recent_launches,
             refusals_since_lock,
+            faillock_status,
             diagnostics,
             unlock,
             hidden_apps,

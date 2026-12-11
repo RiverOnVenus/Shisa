@@ -6,7 +6,9 @@
 //! it and every other user-side program reads it, so the tray, the CLI, the
 //! restore window and the authentication detail all agree.
 
-use crate::dbus::{LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LockReport, lock_status};
+use crate::dbus::{
+    FaillockRow, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LockReport, lock_status,
+};
 use crate::desktop::{Env, display_name};
 use crate::files::{WriteDurability, write_atomic};
 use serde::Deserialize;
@@ -401,6 +403,59 @@ pub fn lock_refusals_text(count: u64, app_names: &[String], language: Language) 
     })
 }
 
+/// The command that clears a `pam_faillock` lockout on the app-lock account.
+pub const FAILLOCK_RESET_CMD: &str = "sudo faillock --user shisa-lock --reset";
+
+/// Format the remaining `pam_faillock` lockout duration. Negative values mean
+/// `unlock_time = 0` / `never`, so the lockout stays until an administrator
+/// resets it manually.
+pub fn faillock_remaining_text(remaining_seconds: i64, language: Language) -> String {
+    if remaining_seconds < 0 {
+        return match language {
+            Language::ZhCn => "需手动解除".into(),
+            Language::En => "until manually reset".into(),
+        };
+    }
+    if remaining_seconds >= 60 {
+        let minutes = (remaining_seconds + 59) / 60;
+        return match language {
+            Language::ZhCn => format!("约 {minutes} 分钟后自动解除"),
+            Language::En if minutes == 1 => "about 1 minute remaining".into(),
+            Language::En => format!("about {minutes} minutes remaining"),
+        };
+    }
+    let seconds = remaining_seconds.max(1);
+    match language {
+        Language::ZhCn => format!("约 {seconds} 秒后自动解除"),
+        Language::En if seconds == 1 => "about 1 second remaining".into(),
+        Language::En => format!("about {seconds} seconds remaining"),
+    }
+}
+
+/// Format an active `pam_faillock` lockout notice for CLI output and desktop
+/// notifications. Returns `None` when the status is unknown or not locked.
+pub fn faillock_lockout_text(row: FaillockRow, language: Language) -> Option<String> {
+    let (known, locked, failures, deny, remaining_seconds) = row;
+    if !known || !locked {
+        return None;
+    }
+    let remaining = faillock_remaining_text(remaining_seconds, language);
+    Some(match language {
+        Language::ZhCn if failures > 0 && deny > 0 => format!(
+            "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{failures}/{deny} 次失败，{remaining}）。即使输入正确密码也会失败。运行 {FAILLOCK_RESET_CMD} 可立即解除。"
+        ),
+        Language::ZhCn => format!(
+            "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{remaining}）。即使输入正确密码也会失败。运行 {FAILLOCK_RESET_CMD} 可立即解除。"
+        ),
+        Language::En if failures > 0 && deny > 0 => format!(
+            "The app-lock account shisa-lock is locked by pam_faillock ({failures}/{deny} failures, {remaining}). Even the correct password will fail. Run {FAILLOCK_RESET_CMD} to clear it now."
+        ),
+        Language::En => format!(
+            "The app-lock account shisa-lock is locked by pam_faillock ({remaining}). Even the correct password will fail. Run {FAILLOCK_RESET_CMD} to clear it now."
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +684,36 @@ mod tests {
         assert_eq!(
             error_text("something new happened", Language::ZhCn),
             "something new happened"
+        );
+    }
+
+    #[test]
+    fn faillock_lockout_text_reports_timed_and_manual_lockouts_only_when_known_and_locked() {
+        assert_eq!(
+            faillock_lockout_text((false, true, 3, 3, 300), Language::En),
+            None
+        );
+        assert_eq!(
+            faillock_lockout_text((true, false, 2, 3, 0), Language::ZhCn),
+            None
+        );
+        let zh = faillock_lockout_text((true, true, 3, 3, 125), Language::ZhCn).unwrap();
+        assert!(zh.contains("3/3"));
+        assert!(zh.contains("约 3 分钟"));
+        assert!(zh.contains(FAILLOCK_RESET_CMD));
+
+        let en = faillock_lockout_text((true, true, 3, 3, -1), Language::En).unwrap();
+        assert!(en.contains("3/3"));
+        assert!(en.contains("until manually reset"));
+        assert!(en.contains(FAILLOCK_RESET_CMD));
+
+        assert_eq!(
+            faillock_remaining_text(45, Language::ZhCn),
+            "约 45 秒后自动解除"
+        );
+        assert_eq!(
+            faillock_remaining_text(1, Language::En),
+            "about 1 second remaining"
         );
     }
 }

@@ -69,6 +69,13 @@ pub type LockRefusals = (u64, u64, Vec<String>);
 /// account's file failed).
 pub type DiagRow = (String, i64, i64, i64, u64, u64, String, bool, i64);
 
+/// `pam_faillock` status for the app-lock account (`shisa-lock`): whether the
+/// tally could be read (`known`), whether the account is currently locked
+/// (`locked`), active failure count (`failures`), configured failure threshold
+/// (`deny`), and remaining lockout seconds (`> 0` for a timed lockout, `-1`
+/// when manual reset is required, `0` when unlocked or unknown).
+pub type FaillockRow = (bool, bool, u32, u32, i64);
+
 /// A lock's window report from the session agent: status, script
 /// generation, matched windows, concealed windows, and the apps with a
 /// window that stayed visible.
@@ -129,6 +136,8 @@ pub trait Manager {
     fn refusals_since_lock(&self) -> zbus::Result<LockRefusals>;
     /// The daemon's numbers for the settings window's diagnostics card.
     fn diagnostics(&self) -> zbus::Result<DiagRow>;
+    /// Current `pam_faillock` lockout state for the app-lock account.
+    fn faillock_status(&self) -> zbus::Result<FaillockRow>;
     /// Protected paths of an installed application, and the caveats.
     fn resolve_app(&self, app_id: &str) -> zbus::Result<(Vec<String>, Vec<String>)>;
     /// Effective grace period, autostart flag, protection state and the
