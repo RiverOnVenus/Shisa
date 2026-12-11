@@ -427,10 +427,8 @@ fn report_hidden_windows(
 
 /// How long a ticket grant may take to show its window. One revision load can
 /// wait up to `SCRIPT_START_TIMEOUT` (3 seconds) for the script
-/// acknowledgement, and the script polls every 250 milliseconds. The hold must
-/// outlast both, or the ring would fall back to its ticket color in the middle
-/// of a restore. It only suppresses the color, and a hidden report that brings
-/// the window back ends it sooner.
+/// acknowledgement. The hold covers that wait so the ring keeps its color
+/// during a restore. A hidden report that brings the window back ends it sooner.
 const TICKET_GRANT_HOLD: Duration = Duration::from_secs(4);
 
 /// Remember a ticket grant that should bring its window back. Only an app the

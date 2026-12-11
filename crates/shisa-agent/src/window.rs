@@ -33,6 +33,7 @@ const MAX_SNAPSHOT_BYTES: u64 = 1 << 20;
 /// retried for about a second before the script falls back to the values it
 /// holds in memory, so the wait must outlast that path, not just the load.
 const SCRIPT_START_TIMEOUT: Duration = Duration::from_millis(3000);
+const WINDOW_STATE_HEARTBEAT: Duration = Duration::from_secs(5);
 /// A cached alias map is rebuilt after this long, so a desktop entry
 /// installed or changed while the agent runs cannot stay behind a stale
 /// collision check. A forced verification also rebuilds it.
@@ -136,12 +137,19 @@ struct Check {
 }
 
 #[derive(Default)]
+struct DesiredState {
+    version: (u64, u64),
+    payload: String,
+    waiter: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
 pub struct Ready {
     check: Mutex<Check>,
     /// The newest generation the agent published. A report above it cannot
     /// come from the script this agent loaded.
     expected: AtomicU64,
-    desired: Mutex<String>,
+    desired: Mutex<DesiredState>,
     inventory: Mutex<Inventory>,
     snapshot_version: Mutex<(u64, u64)>,
     changed: Condvar,
@@ -154,6 +162,40 @@ impl Ready {
 
     fn expect(&self, generation: u64) {
         self.expected.store(generation, Ordering::SeqCst);
+    }
+
+    fn publish_state(&self, version: (u64, u64), payload: String) {
+        let waiter = {
+            let mut desired = self.desired.lock().unwrap();
+            desired.version = version;
+            desired.payload = payload;
+            desired.waiter.take()
+        };
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(());
+        }
+    }
+
+    async fn wait_for_state(&self, version: (u64, u64)) -> String {
+        let wait = {
+            let mut desired = self.desired.lock().unwrap();
+            if desired.version != version {
+                return desired.payload.clone();
+            }
+            let (wake, wait) = oneshot::channel();
+            desired.waiter = Some(wake);
+            wait
+        };
+        futures_lite::future::race(
+            async {
+                let _ = wait.await;
+            },
+            async {
+                async_io::Timer::after(WINDOW_STATE_HEARTBEAT).await;
+            },
+        )
+        .await;
+        self.desired.lock().unwrap().payload.clone()
     }
 
     fn save_snapshots(&self, path: &Path, generation: u64, sequence: u64, snapshots: &str) -> bool {
@@ -367,7 +409,23 @@ impl WindowService {
 #[zbus::interface(name = "io.github.RiverOnVenus.Shisa.Window")]
 impl WindowService {
     fn window_state(&self) -> String {
-        self.ready.desired.lock().unwrap().clone()
+        self.ready.desired.lock().unwrap().payload.clone()
+    }
+
+    async fn wait_window_state(
+        &self,
+        instance: &str,
+        revision: &str,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> String {
+        let (Ok(instance), Ok(revision)) = (instance.parse(), revision.parse()) else {
+            return String::new();
+        };
+        if !from_kwin(conn, &hdr).await {
+            return String::new();
+        }
+        self.ready.wait_for_state((instance, revision)).await
     }
 
     fn hidden_apps(&self) -> HashMap<String, u32> {
@@ -805,7 +863,7 @@ impl Gate {
         restore: &[String],
         aliases: &[(String, String)],
     ) {
-        *self.ready.desired.lock().unwrap() = format!(
+        let payload = format!(
             "[{},{},{},{},{},{},{}]",
             self.instance,
             self.generation,
@@ -815,6 +873,8 @@ impl Gate {
             js_string(&self.foreground),
             js_object(aliases),
         );
+        self.ready
+            .publish_state((self.instance, self.generation), payload);
     }
 
     fn bootstrap(
@@ -1220,6 +1280,25 @@ mod tests {
         assert!(
             matches!(requests.try_recv(), Ok(crate::Action::Unlock(retry)) if retry.app == "app")
         );
+    }
+
+    #[test]
+    fn a_window_state_publish_reaches_waiters_on_either_side_of_the_update() {
+        use futures_lite::future::{block_on, poll_once};
+
+        block_on(async {
+            let ready = Ready::new();
+            ready.publish_state((1, 1), "initial".into());
+            let mut waiting = std::pin::pin!(ready.wait_for_state((1, 1)));
+            assert_eq!(poll_once(waiting.as_mut()).await, None);
+
+            ready.publish_state((1, 2), "updated".into());
+            assert_eq!(poll_once(waiting).await.as_deref(), Some("updated"));
+            assert_eq!(
+                poll_once(ready.wait_for_state((1, 1))).await.as_deref(),
+                Some("updated")
+            );
+        });
     }
 
     // These two compare the generated script's text. They catch a list or an
