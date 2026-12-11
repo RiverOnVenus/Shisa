@@ -165,34 +165,49 @@ pub fn read_status_at(conf_path: &Path, user: &str, now_secs: u64) -> FaillockSt
     evaluate_tally(&bytes, &config, now_secs)
 }
 
+fn valid_tally_time(chunk: &[u8; TALLY_RECORD_SIZE]) -> Option<u64> {
+    let status = u16::from_ne_bytes([chunk[TALLY_STATUS_OFFSET], chunk[TALLY_STATUS_OFFSET + 1]]);
+    if (status & TALLY_STATUS_VALID) == 0 {
+        return None;
+    }
+    Some(u64::from_ne_bytes([
+        chunk[TALLY_TIME_OFFSET],
+        chunk[TALLY_TIME_OFFSET + 1],
+        chunk[TALLY_TIME_OFFSET + 2],
+        chunk[TALLY_TIME_OFFSET + 3],
+        chunk[TALLY_TIME_OFFSET + 4],
+        chunk[TALLY_TIME_OFFSET + 5],
+        chunk[TALLY_TIME_OFFSET + 6],
+        chunk[TALLY_TIME_OFFSET + 7],
+    ]))
+}
+
 /// Evaluate raw `struct tally` bytes against `config` at `now_secs`.
 pub fn evaluate_tally(bytes: &[u8], config: &FaillockConfig, now_secs: u64) -> FaillockStatus {
-    if !bytes.len().is_multiple_of(TALLY_RECORD_SIZE) {
+    let (chunks, remainder) = bytes.as_chunks::<TALLY_RECORD_SIZE>();
+    if !remainder.is_empty() {
         return FaillockStatus::unknown();
     }
+    // Match Linux-PAM's `check_tally`: find the latest valid failure first,
+    // then count valid records within `fail_interval` of that latest failure
+    // rather than `now_secs`. Otherwise `unlock_time = 0` or an `unlock_time`
+    // longer than `fail_interval` would appear unlocked once `fail_interval`
+    // elapses even though PAM still rejects authentication.
+    let Some(latest_time) = chunks.iter().filter_map(valid_tally_time).max() else {
+        return FaillockStatus {
+            known: true,
+            locked: false,
+            failures: 0,
+            deny: config.deny,
+            remaining_seconds: 0,
+        };
+    };
     let mut failures: u32 = 0;
-    let mut latest_time: u64 = 0;
-    for chunk in bytes.chunks_exact(TALLY_RECORD_SIZE) {
-        let status =
-            u16::from_ne_bytes([chunk[TALLY_STATUS_OFFSET], chunk[TALLY_STATUS_OFFSET + 1]]);
-        if (status & TALLY_STATUS_VALID) == 0 {
-            continue;
-        }
-        let time = u64::from_ne_bytes([
-            chunk[TALLY_TIME_OFFSET],
-            chunk[TALLY_TIME_OFFSET + 1],
-            chunk[TALLY_TIME_OFFSET + 2],
-            chunk[TALLY_TIME_OFFSET + 3],
-            chunk[TALLY_TIME_OFFSET + 4],
-            chunk[TALLY_TIME_OFFSET + 5],
-            chunk[TALLY_TIME_OFFSET + 6],
-            chunk[TALLY_TIME_OFFSET + 7],
-        ]);
-        if config.fail_interval > 0 && now_secs.saturating_sub(time) > config.fail_interval {
+    for time in chunks.iter().filter_map(valid_tally_time) {
+        if config.fail_interval > 0 && latest_time.saturating_sub(time) > config.fail_interval {
             continue;
         }
         failures = failures.saturating_add(1);
-        latest_time = latest_time.max(time);
     }
     if config.deny == 0 || failures < config.deny {
         return FaillockStatus {
@@ -386,7 +401,9 @@ unlock_time = never
             (TALLY_STATUS_VALID, 1010),
             (TALLY_STATUS_VALID, 1020),
         ]);
-        let status = evaluate_tally(&bytes, &cfg, 1200);
+        // Remains locked even after `fail_interval` (900s) has elapsed since
+        // the latest failure.
+        let status = evaluate_tally(&bytes, &cfg, 5000);
         assert_eq!(
             status,
             FaillockStatus {
@@ -395,6 +412,33 @@ unlock_time = never
                 failures: 3,
                 deny: 3,
                 remaining_seconds: -1,
+            }
+        );
+    }
+
+    #[test]
+    fn unlock_time_longer_than_fail_interval_stays_locked_until_unlock_time() {
+        let cfg = FaillockConfig {
+            fail_interval: 300,
+            unlock_time: 1200,
+            ..FaillockConfig::default()
+        };
+        let bytes = records(&[
+            (TALLY_STATUS_VALID, 1000),
+            (TALLY_STATUS_VALID, 1010),
+            (TALLY_STATUS_VALID, 1020),
+        ]);
+        // At t=1800, fail_interval (300s) has passed since 1020, but
+        // unlock_time (1200s -> 2220) has not.
+        let status = evaluate_tally(&bytes, &cfg, 1800);
+        assert_eq!(
+            status,
+            FaillockStatus {
+                known: true,
+                locked: true,
+                failures: 3,
+                deny: 3,
+                remaining_seconds: 420,
             }
         );
     }

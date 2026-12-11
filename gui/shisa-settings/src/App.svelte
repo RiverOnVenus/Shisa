@@ -422,7 +422,8 @@
   }
 
   /// Re-read the daemon's `pam_faillock` status after the user clears it in a
-  /// terminal. A failed read keeps the notice instead of claiming unlocked.
+  /// terminal. A failed or unknown read keeps the notice instead of claiming
+  /// unlocked.
   async function recheckFaillock() {
     const previous = faillock;
     const failure = await loadFaillock();
@@ -432,7 +433,12 @@
       fail(failure);
       return;
     }
-    if (faillock?.known && faillock?.locked) say(t("faillock.stillLocked"));
+    if (!faillock?.known) {
+      faillock = previous;
+      fail(t("faillock.unknown"));
+      return;
+    }
+    if (faillock.locked) say(t("faillock.stillLocked"));
     else say(t("faillock.cleared"));
   }
 
@@ -775,7 +781,7 @@
       ok = false;
       const previous = faillock;
       const faillockError = await loadFaillock();
-      if (faillockError) faillock = previous;
+      if (faillockError || !faillock?.known) faillock = previous;
       const banner = formatFaillockBanner(faillock, adminUser, t);
       if (banner) error = banner;
       else fail(e);

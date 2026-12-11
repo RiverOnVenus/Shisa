@@ -1157,3 +1157,42 @@ test("an authentication failure surfaces the pam_faillock reset command in the b
   );
   expect(document.querySelector(".banner").textContent).toContain("约 5 分钟");
 });
+
+test("an unknown faillock recheck keeps the warning instead of confirming clearance", async () => {
+  state.faillock = {
+    known: true,
+    locked: true,
+    failures: 3,
+    deny: 3,
+    remainingSeconds: 420,
+  };
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "The app-lock account is locked by pam_faillock",
+    ),
+  );
+  const card = [...document.querySelectorAll(".set.notice")].find((section) =>
+    section.textContent.includes("pam_faillock"),
+  );
+  state.faillock = {
+    known: false,
+    locked: false,
+    failures: 0,
+    deny: 0,
+    remainingSeconds: 0,
+  };
+  [...card.querySelectorAll("button")]
+    .find((button) => button.textContent === "Check again")
+    .click();
+  await vi.waitFor(() =>
+    expect(document.querySelector(".banner")?.textContent).toContain(
+      "Could not verify pam_faillock status",
+    ),
+  );
+  expect(document.body.textContent).toContain(
+    "The app-lock account is locked by pam_faillock",
+  );
+  expect(document.querySelector(".side-foot .gw.warn")).not.toBeNull();
+});

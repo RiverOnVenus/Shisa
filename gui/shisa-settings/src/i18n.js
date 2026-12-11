@@ -81,6 +81,7 @@ const zh = {
   "faillock.recheck": "重新检查",
   "faillock.cleared": "pam_faillock 锁定已解除。",
   "faillock.stillLocked": "应用锁账号仍处于 pam_faillock 锁定状态。",
+  "faillock.unknown": "无法确认 pam_faillock 状态，请稍后重试。",
   "faillock.remaining.manual": "需手动解除",
   "faillock.remaining.minutes": "约 {count} 分钟后自动解除",
   "faillock.remaining.seconds": "约 {count} 秒后自动解除",
@@ -338,6 +339,7 @@ const en = {
   "faillock.recheck": "Check again",
   "faillock.cleared": "The pam_faillock lockout has cleared.",
   "faillock.stillLocked": "The app-lock account is still locked by pam_faillock.",
+  "faillock.unknown": "Could not verify pam_faillock status. Try again later.",
   "faillock.remaining.manual": "until manually reset",
   "faillock.remaining.minutes":
     "about {count} minute remaining|about {count} minutes remaining",
