@@ -467,12 +467,20 @@ fn window_states_and_relock_seconds_follow_the_policy() {
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
     assert_eq!(manager.window_states().unwrap(), vec!["app"]);
     assert_eq!(
+        manager.window_snapshot().unwrap(),
+        (vec!["app".into()], vec!["app".into()])
+    );
+    assert_eq!(
         manager.relock_seconds().unwrap(),
         vec![("app".to_string(), 300)]
     );
     // Locking drops the window allowance, not the relock setting.
     manager.lock("").unwrap();
     assert!(manager.window_states().unwrap().is_empty());
+    assert_eq!(
+        manager.window_snapshot().unwrap(),
+        (vec!["app".into()], vec![])
+    );
     assert_eq!(
         manager.relock_seconds().unwrap(),
         vec![("app".to_string(), 300)]
@@ -573,7 +581,7 @@ fn hide_keeps_the_ticket_and_unhide_requires_it() {
     // has to ask for authentication.
     manager.hide("app").unwrap();
     assert!(manager.window_states().unwrap().is_empty());
-    assert!(!manager.unhide("app").unwrap());
+    assert!(!manager.unhide("app").unwrap().0);
     assert!(manager.window_states().unwrap().is_empty());
 
     // A ticket survives the hide, and unhide uses it instead of a prompt.
@@ -586,19 +594,59 @@ fn hide_keeps_the_ticket_and_unhide_requires_it() {
             .iter()
             .any(|row| row.0 == "app" && row.1)
     );
-    assert!(manager.unhide("app").unwrap());
+    assert!(manager.unhide("app").unwrap().0);
     assert_eq!(manager.window_states().unwrap(), vec!["app"]);
 
     // A manual lock still drops the ticket, so unhide cannot bypass it.
     manager.hide("app").unwrap();
     manager.lock("app").unwrap();
-    assert!(!manager.unhide("app").unwrap());
+    assert!(!manager.unhide("app").unwrap().0);
     assert!(manager.window_states().unwrap().is_empty());
 
     // Only Lock addresses every app.
     assert!(manager.hide("").is_err());
     assert!(manager.hide("bad/id").is_err());
     assert!(manager.unhide("bad/id").is_err());
+}
+
+#[test]
+fn a_restore_pinned_before_a_lock_cannot_register_after_it() {
+    let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let _bus = PrivateBus::start("pinned");
+    let state = state();
+    state.lock().unwrap().allow_window(uid(), "app");
+    let (events, tx) = start_daemon(state);
+    let conn = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&conn).unwrap();
+
+    // A restore reads its generations with the ticket check and is then held
+    // up until after a lock. The pinned request must be refused without a
+    // prompt, so the lock's revocation cannot be undone.
+    let (restored, seen) = manager.unhide("app").unwrap();
+    assert!(!restored);
+    manager.lock("").unwrap();
+    assert!(manager.unlock_if_current("app", seen).is_err());
+    assert!(events.drain().is_empty());
+
+    // Generations read after the lock are current, so the request registers
+    // like a plain unlock.
+    let (restored, current) = manager.unhide("app").unwrap();
+    assert!(!restored);
+    let (result_tx, result_rx) = mpsc::channel();
+    let caller = conn.clone();
+    std::thread::spawn(move || {
+        let manager = ManagerProxyBlocking::new(&caller).unwrap();
+        let _ = result_tx.send(manager.unlock_if_current("app", current));
+    });
+    let (id, _, app) = wait_unlock(&events);
+    assert_eq!(app, "app");
+    tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok()
+    );
 }
 
 #[test]

@@ -17,6 +17,7 @@ use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, DiagRow, FaillockRow, INTERFACE, LaunchRow, LockRefusals, OBJECT_PATH,
+    UnhideReply, WindowSnapshot,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -563,18 +564,16 @@ impl ManagerIface {
         app_id: &str,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
-    ) -> zbus::fdo::Result<bool> {
+    ) -> zbus::fdo::Result<UnhideReply> {
         let uid = caller_uid(conn, &hdr).await?;
         if !valid_app_id(app_id) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid app id {app_id:?}"
             )));
         }
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .unhide_app(uid, app_id, Instant::now()))
+        let mut state = self.state.lock().unwrap();
+        let restored = state.unhide_app(uid, app_id, Instant::now());
+        Ok((restored, state.revocation(uid, app_id)))
     }
 
     /// Authenticate for an app and leave a ticket, as `shisa unlock` does.
@@ -584,47 +583,23 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
-        if !valid_app_id(app_id) {
-            return Err(zbus::fdo::Error::InvalidArgs(format!(
-                "invalid app id {app_id:?}"
-            )));
-        }
-        if !self.state.lock().unwrap().is_protected(uid, app_id) {
-            return Err(zbus::fdo::Error::Failed(format!(
-                "{app_id} is not protected"
-            )));
-        }
-        let sender = hdr
-            .sender()
-            .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
-            .to_string();
-        // Capture the lock generation before the request can wait. A lock
-        // that starts after this point bumps it, and the answer is refused
-        // instead of leaving a ticket the user already revoked.
-        let revocation = {
-            let _commit = self.commit.lock().unwrap();
-            self.state.lock().unwrap().revocation(uid, app_id)
-        };
-        let id = self.events.next_id();
-        let (tx, rx) = oneshot::channel();
-        if !register_waiter(&self.waiting, id, uid, tx) {
-            return Err(zbus::fdo::Error::Failed(
-                "too many pending authentication requests".into(),
-            ));
-        }
-        self.events.push(Event::UnlockRequest {
-            id,
-            uid,
-            app: app_id.to_string(),
-            sender,
-            revocation,
-        });
-        match rx.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(zbus::fdo::Error::Failed(message)),
-            Err(_) => Err(zbus::fdo::Error::Failed("request dropped".into())),
-        }
+        self.authenticate(app_id, None, hdr, conn).await
+    }
+
+    /// Authenticate like `Unlock`, but refuse the request when the lock
+    /// generations the caller read before it decided to authenticate are no
+    /// longer current. A session-agent restore pins them, so a lock that
+    /// starts while the restore waits in its queue cannot leave the ticket
+    /// that lock was meant to revoke.
+    async fn unlock_if_current(
+        &self,
+        app_id: &str,
+        generations: (u64, u64),
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<()> {
+        self.authenticate(app_id, Some(generations), hdr, conn)
+            .await
     }
 
     /// Apps whose windows may show. This is not the ticket set: a ticket
@@ -638,6 +613,24 @@ impl ManagerIface {
     ) -> zbus::fdo::Result<Vec<String>> {
         let uid = caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().window_allowed(uid))
+    }
+
+    async fn window_snapshot(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<WindowSnapshot> {
+        let uid = caller_uid(conn, &hdr).await?;
+        let state = self.state.lock().unwrap();
+        let protected = state
+            .policy()
+            .users
+            .get(&uid)
+            .into_iter()
+            .flat_map(|user| &user.apps)
+            .map(|app| app.id.clone())
+            .collect();
+        Ok((protected, state.window_allowed(uid)))
     }
 
     /// Installed applications for the settings list: id, name, icon.
@@ -941,6 +934,66 @@ impl ManagerIface {
         }
         rx.await
             .map_err(|_| zbus::fdo::Error::Failed("worker exited".into()))
+    }
+
+    /// The body of `Unlock` and `UnlockIfCurrent`. A pinned request carries
+    /// the lock generations its caller read before it decided to
+    /// authenticate, and is refused when those are no longer current. Both
+    /// paths capture the generation under the mutex a lock takes, before the
+    /// request can wait, so a lock that starts after this point makes the
+    /// answer fail at commit time instead of leaving a ticket the user
+    /// already revoked.
+    async fn authenticate(
+        &self,
+        app_id: &str,
+        pin: Option<(u64, u64)>,
+        hdr: Header<'_>,
+        conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<()> {
+        let uid = caller_uid(conn, &hdr).await?;
+        if !valid_app_id(app_id) {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "invalid app id {app_id:?}"
+            )));
+        }
+        if !self.state.lock().unwrap().is_protected(uid, app_id) {
+            return Err(zbus::fdo::Error::Failed(format!(
+                "{app_id} is not protected"
+            )));
+        }
+        let sender = hdr
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
+            .to_string();
+        let revocation = {
+            let _commit = self.commit.lock().unwrap();
+            let current = self.state.lock().unwrap().revocation(uid, app_id);
+            if pin.is_some_and(|seen| seen != current) {
+                return Err(zbus::fdo::Error::Failed(
+                    "locked before the authorization started".into(),
+                ));
+            }
+            current
+        };
+        let id = self.events.next_id();
+        let (tx, rx) = oneshot::channel();
+        if !register_waiter(&self.waiting, id, uid, tx) {
+            return Err(zbus::fdo::Error::Failed(
+                "too many pending authentication requests".into(),
+            ));
+        }
+        self.events.push(Event::UnlockRequest {
+            id,
+            uid,
+            app: app_id.to_string(),
+            sender,
+            revocation,
+        });
+        match rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(message)) => Err(zbus::fdo::Error::Failed(message)),
+            Err(_) => Err(zbus::fdo::Error::Failed("request dropped".into())),
+        }
     }
 
     /// Hand the change to the event loop and wait for the result. The loop

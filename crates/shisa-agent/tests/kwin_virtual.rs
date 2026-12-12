@@ -5,7 +5,8 @@
 
 use futures_channel::oneshot;
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, INTERFACE, OBJECT_PATH, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH,
+    AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LockReport, OBJECT_PATH, WINDOW_BUS_NAME,
+    WINDOW_INTERFACE, WINDOW_PATH, WindowSnapshot, lock_status,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -92,16 +93,24 @@ impl FakeManager {
         self.state.lock().unwrap().allowed.clone()
     }
 
-    fn unhide(&self, app: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if !state.ticket {
-            return false;
-        }
-        state.allowed.push(app.to_string());
-        true
+    fn window_snapshot(&self) -> WindowSnapshot {
+        let state = self.state.lock().unwrap();
+        (
+            state.apps.iter().map(|row| row.0.clone()).collect(),
+            state.allowed.clone(),
+        )
     }
 
-    async fn unlock(&self, app: &str) -> zbus::fdo::Result<()> {
+    fn unhide(&self, app: &str) -> (bool, (u64, u64)) {
+        let mut state = self.state.lock().unwrap();
+        let restored = state.ticket;
+        if restored {
+            state.allowed.push(app.to_string());
+        }
+        (restored, (0, 0))
+    }
+
+    async fn unlock_if_current(&self, app: &str, _seen: (u64, u64)) -> zbus::fdo::Result<()> {
         let (reply, decision) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
@@ -670,6 +679,20 @@ workspace.activeWindow = parent;
             let state = self.manager.lock().unwrap();
             state.unlock_attempts == attempts && state.unlock_reply.is_some()
         })?;
+        if !approved {
+            let conn = zbus::blocking::connection::Builder::session()
+                .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
+                .map_err(|e| e.to_string())?;
+            let report: LockReport =
+                Proxy::new(&conn, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE)
+                    .and_then(|proxy| proxy.call("VerifyLockReport", &()))
+                    .map_err(|e| format!("checking a lock while authentication is pending: {e}"))?;
+            if lock_status(&report) != LOCK_CONFIRMED || report.2 == 0 {
+                return Err(format!(
+                    "unexpected pending-authentication lock report: {report:?}"
+                ));
+            }
+        }
         let hidden = self
             .probe_state()
             .is_some_and(|(parent, dialog, _)| concealed(&parent) && concealed(&dialog));

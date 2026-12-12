@@ -62,6 +62,7 @@ retired because the legacy full-restore journal path was removed.
 - **BP-34** 2026-11-26: an activity answer that arrived after its waiting row was evicted was not counted, so the totals lost the request.
 - **BP-35** 2026-11-22: a settings change whose authorization answer crossed a lock could still commit.
 - **BP-36** 2026-11-22: a pending launch's answer could commit after a lock because the generations were not recorded.
+- **BP-60** 2026-12-12: a tray restore that a lock invalidated while it waited in the agent's queue still registered its unlock after the lock, so the daemon granted a ticket under the generation that lock created.
 
 ## Session and authentication liveness
 

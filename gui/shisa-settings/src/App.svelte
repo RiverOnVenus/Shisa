@@ -6,6 +6,7 @@
   import { cubicOut } from "svelte/easing";
   import { onMount, tick, untrack } from "svelte";
   import { fade, fly, slide } from "svelte/transition";
+  import { applyProtection, readApps } from "./apps.js";
   import Diagnostics from "./Diagnostics.svelte";
   import FileChanges from "./FileChanges.svelte";
   import {
@@ -487,38 +488,15 @@
 
   async function refresh() {
     const gen = ++generation;
-    let installed;
-    let protectedList;
+    let rows;
     try {
-      [installed, protectedList] = await Promise.all([
-        invoke("list_installed"),
-        invoke("list_apps"),
-      ]);
+      rows = await readApps(invoke);
     } catch (error) {
       if (gen === generation) throw error;
       return false;
     }
     if (gen !== generation) return false;
     daemon = true;
-    const rows = [];
-    const byId = new Map();
-    for (const [id, name, icon] of installed) {
-      const row = { id, name: name || id, icon, protected: false, unlocked: false, paths: [], effective: [] };
-      rows.push(row);
-      byId.set(id, row);
-    }
-    for (const [id, unlocked, paths, effective] of protectedList) {
-      let row = byId.get(id);
-      if (!row) {
-        row = { id, name: id, icon: "", protected: false, unlocked: false, paths: [], effective: [] };
-        rows.push(row);
-        byId.set(id, row);
-      }
-      row.protected = true;
-      row.unlocked = unlocked;
-      row.paths = paths;
-      row.effective = effective;
-    }
     apps = rows;
     appsReady = true;
     loadIcons(rows);
@@ -983,31 +961,8 @@
       // A full refresh or a change finished while this poll was in flight.
       if (gen !== generation || poll !== ticketGeneration) return;
       daemon = true;
-      const protectedIds = new Set();
-      let missing = false;
-      for (const [id, unlocked, paths, effective] of list) {
-        protectedIds.add(id);
-        const row = apps.find((a) => a.id === id);
-        if (row) {
-          row.protected = true;
-          row.unlocked = unlocked;
-          row.paths = paths;
-          row.effective = effective;
-        } else {
-          // Protected from the CLI or another window while this window was
-          // open: the row does not exist yet.
-          missing = true;
-        }
-      }
-      for (const row of apps) {
-        if (!protectedIds.has(row.id)) {
-          row.protected = false;
-          row.unlocked = false;
-          row.paths = [];
-          row.effective = [];
-        }
-      }
-      if (missing && gen === generation && poll === ticketGeneration) await refresh();
+      const missing = applyProtection(apps, list);
+      if (missing.size && !(await refresh())) return;
       // Someone else changed protection or this page is simply older than
       // the daemon. Reload it rather than leave a switch that does the
       // opposite of what it shows.

@@ -47,6 +47,13 @@ pub fn method_absent(error: &zbus::Error) -> bool {
 /// the paths that were actually marked.
 pub type AppRow = (String, bool, Vec<String>, Vec<String>);
 
+/// Protected app IDs and window allowances from the same policy read.
+pub type WindowSnapshot = (Vec<String>, Vec<String>);
+
+/// Whether a ticket restored the window, and the user's and the app's lock
+/// generations read in the same locked read.
+pub type UnhideReply = (bool, (u64, u64));
+
 /// One launch decision for the activity page: id, unix milliseconds, app id,
 /// pid, kind, for a request that waits for the user, when its box gives up
 /// (unix milliseconds, 0 when not waiting), and when it was answered
@@ -117,10 +124,16 @@ pub trait Manager {
     /// reuse the current grace period. An empty app id is refused.
     fn hide(&self, app_id: &str) -> zbus::Result<()>;
     /// Show a hidden app's windows again without authentication when its
-    /// ticket is still valid. False means the caller has to authenticate.
-    fn unhide(&self, app_id: &str) -> zbus::Result<bool>;
+    /// ticket is still valid. False means the caller has to authenticate,
+    /// and the generations are the lock generations read with that answer.
+    fn unhide(&self, app_id: &str) -> zbus::Result<UnhideReply>;
     /// Authenticate for an app and leave a ticket, as `shisa unlock` does.
     fn unlock(&self, app_id: &str) -> zbus::Result<()>;
+    /// `Unlock`, but only when the given lock generations are still current.
+    /// The session agent pins a restore with the generations it read from
+    /// `Unhide`, so a lock that starts before the request registers cannot
+    /// leave the ticket that lock was meant to revoke.
+    fn unlock_if_current(&self, app_id: &str, generations: (u64, u64)) -> zbus::Result<()>;
     /// Announce this process as the user's agent, for state changes.
     fn register_agent(&self) -> zbus::Result<()>;
     /// Announce this connection as a settings window. A global lock or a
@@ -156,6 +169,7 @@ pub trait Manager {
     /// Apps whose windows may show. This is not the ticket set: a ticket
     /// expiring only affects the next launch (docs/subsystems/window-management.md).
     fn window_states(&self) -> zbus::Result<Vec<String>>;
+    fn window_snapshot(&self) -> zbus::Result<WindowSnapshot>;
     /// Per-app unfocus relock delays, apps with the feature off left out.
     fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
     /// Apps whose notifications are hidden, with `true` when the hiding

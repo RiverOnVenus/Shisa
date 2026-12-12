@@ -9,23 +9,20 @@
 //! When shisad restarts or goes away the agent keeps running, marks itself
 //! offline and registers again.
 
-use futures_channel::oneshot;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::{MenuItem, StandardItem};
-use ksni::{Category, Status, Tray};
+#[cfg(test)]
+use ksni::{Tray, menu::MenuItem};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, FaillockRow, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL,
     LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, method_absent,
 };
 use shisa_core::desktop::{Env, display_name};
-use shisa_core::i18n::{
-    self, Language, faillock_lockout_text, lock_refusals_text, lock_report_text,
-};
+use shisa_core::i18n::{self, Language, faillock_lockout_text, lock_report_text};
 use std::collections::HashMap;
 use std::env;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,11 +31,20 @@ use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator, Proxy};
 use zbus::message::Type;
 
+mod actions;
 mod clipboard;
 mod media;
 mod notifications;
 mod portable;
+mod reconcile;
+mod tray;
 mod window;
+
+use actions::{
+    ACTION_QUEUE_CAPACITY, Action, ActionSender, QueueState, RestoreRequest,
+    TRUSTED_ACTION_RESERVE, dispatch_actions,
+};
+use reconcile::{RefreshQueue, check_lock, restore_with};
 
 #[cfg(test)]
 mod races;
@@ -46,69 +52,6 @@ mod races;
 mod tray_properties;
 
 use window::{NoReport, SharedBackend, WindowReport};
-
-/// What a menu entry asks the worker thread to do.
-enum Action {
-    LockAll,
-    /// A caller needs the report for this check, not only the notification.
-    VerifyLockReport(oneshot::Sender<LockReport>),
-    Unlock(window::RestoreRequest),
-    /// The last window of a protected app closed. The agent drops its window
-    /// permission while keeping its ticket.
-    AppWindowClosed(String),
-    HiddenWindows((u64, u64), HashMap<String, u32>),
-    OpenSettings,
-    OpenRestore,
-}
-
-/// Bound the work that session-bus clients can leave waiting behind a slow
-/// ticket read or authentication prompt. KWin reports, tray actions, and the
-/// session-bus methods share one queue, and the untrusted methods may not
-/// take the slots reserved for the other two.
-const ACTION_QUEUE_CAPACITY: usize = 64;
-/// Slots the untrusted session-bus methods cannot occupy, so a tray click or
-/// a KWin close report still reaches the action loop during a flood.
-const TRUSTED_ACTION_RESERVE: usize = 8;
-
-/// A sender that admits work against a shared queued-action count. The
-/// channel's own bound is the hard cap, and the count is released when the
-/// action loop takes an action.
-#[derive(Clone)]
-pub(crate) struct ActionSender {
-    tx: SyncSender<Action>,
-    queued: Arc<Mutex<usize>>,
-    limit: usize,
-}
-
-impl ActionSender {
-    pub(crate) fn new(tx: SyncSender<Action>, queued: Arc<Mutex<usize>>, limit: usize) -> Self {
-        Self { tx, queued, limit }
-    }
-
-    pub(crate) fn send(&self, action: Action) -> Result<(), &'static str> {
-        // The check and the claim happen under one lock, so an untrusted
-        // flood cannot race past its limit and take a reserved slot. The
-        // channel's own bound is the hard cap.
-        {
-            let mut queued = self.queued.lock().unwrap();
-            if *queued >= self.limit {
-                return Err("too many pending window actions");
-            }
-            *queued += 1;
-        }
-        match self.tx.try_send(action) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                *self.queued.lock().unwrap() -= 1;
-                Err("too many pending window actions")
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                *self.queued.lock().unwrap() -= 1;
-                Err("window action loop stopped")
-            }
-        }
-    }
-}
 
 const OFFLINE_ICON: &str = "shisa-tray-offline-symbolic";
 /// Used while at least one concealed window would ask for the app-lock
@@ -263,33 +206,6 @@ impl TrayCell for Handle<TrayState> {
     }
 }
 
-/// The daemon reads a refresh and a restore make. Tests answer them from a
-/// fake daemon that can pause between calls.
-trait DaemonReads {
-    fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
-    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
-    fn window_states(&self) -> zbus::Result<Vec<String>>;
-    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals>;
-}
-
-impl DaemonReads for ManagerProxyBlocking<'_> {
-    fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
-        ManagerProxyBlocking::list_apps(self)
-    }
-
-    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>> {
-        ManagerProxyBlocking::relock_seconds(self)
-    }
-
-    fn window_states(&self) -> zbus::Result<Vec<String>> {
-        ManagerProxyBlocking::window_states(self)
-    }
-
-    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
-        ManagerProxyBlocking::refusals_since_lock(self)
-    }
-}
-
 /// Pick between the two texts for the interface language.
 fn text(language: Language, zh: &'static str, en: &'static str) -> &'static str {
     match language {
@@ -375,9 +291,7 @@ impl TicketReader {
             // and the restore panel, under the same lock as the ticket poll
             // and the refresh. The connection's default timeout would hold
             // all of them for seconds when shisad hangs.
-            self.0 = zbus::blocking::connection::Builder::system()
-                .and_then(|builder| builder.method_timeout(DAEMON_READ_TIMEOUT).build())
-                .ok();
+            self.0 = daemon_reads().ok();
         }
         let apps = self
             .0
@@ -579,7 +493,7 @@ fn watch_ticket_state(handle: Handle<TrayState>, ticket_sync: &Mutex<()>) {
         thread::sleep(Duration::from_secs(2));
         let poll = poll_tickets(&handle, ticket_sync, || {
             if connection.is_none() {
-                connection = Connection::system().ok();
+                connection = daemon_reads().ok();
             }
             connection
                 .as_ref()
@@ -636,235 +550,6 @@ fn poll_tickets(
         tray.update(|tray| apply_ticket_poll(tray, poll))?;
     }
     Some(poll)
-}
-
-impl Tray for TrayState {
-    fn id(&self) -> String {
-        "shisa-agent".into()
-    }
-
-    fn title(&self) -> String {
-        "Shisa".into()
-    }
-
-    fn category(&self) -> Category {
-        Category::SystemServices
-    }
-
-    fn status(&self) -> Status {
-        if self.offline {
-            Status::NeedsAttention
-        } else {
-            Status::Active
-        }
-    }
-
-    fn icon_name(&self) -> String {
-        if self.offline {
-            return OFFLINE_ICON.into();
-        }
-        if let Some(counts) = self.ticketed
-            && let Some(step) = mixed_ring_step(self.locked_app_count(counts), counts.total)
-        {
-            return mixed_ring_icon(step);
-        }
-        match self.ticketed {
-            Some(counts) if counts.total > 0 => RESTORABLE_ICON,
-            _ if self.hidden_count() > 0 => LOCKED_ICON,
-            Some(_) => "shisa-tray-symbolic",
-            None => RESTORABLE_ICON,
-        }
-        .into()
-    }
-
-    fn attention_icon_name(&self) -> String {
-        OFFLINE_ICON.into()
-    }
-
-    fn tool_tip(&self) -> ksni::ToolTip {
-        let mut description = if self.offline {
-            text(
-                self.language,
-                "shisad 不在线，保护暂停",
-                "shisad is offline, protection paused",
-            )
-            .to_string()
-        } else {
-            match (self.protected_count, self.language) {
-                (1, Language::ZhCn) => "1 个应用受保护".to_string(),
-                (count, Language::ZhCn) => format!("{count} 个应用受保护"),
-                (1, Language::En) => "1 app protected".to_string(),
-                (count, Language::En) => format!("{count} apps protected"),
-            }
-        };
-        if let Some(last_lock) = &self.last_lock {
-            description.push_str(&match self.language {
-                Language::ZhCn => format!("\n上次上锁：{last_lock}"),
-                Language::En => format!("\nLast lock: {last_lock}"),
-            });
-        }
-        if !self.offline
-            && let Some(refusals) =
-                lock_refusals_text(self.refusals.count, &self.refusals.app_names, self.language)
-        {
-            description.push('\n');
-            description.push_str(&refusals);
-        }
-        let hidden = self.hidden_count();
-        if hidden > 0 {
-            description.push_str(&match (hidden, self.language) {
-                (1, Language::ZhCn) => "\nShisa 已隐藏 1 个窗口".to_string(),
-                (hidden, Language::ZhCn) => format!("\nShisa 已隐藏 {hidden} 个窗口"),
-                (1, Language::En) => "\nShisa hid 1 window".to_string(),
-                (hidden, Language::En) => format!("\nShisa hid {hidden} windows"),
-            });
-            match self.ticketed {
-                Some(counts) if counts.hidden > 0 => {
-                    description.push_str(&match (counts.hidden, self.language) {
-                        (1, Language::ZhCn) => "\n其中 1 个应用可免密还原".to_string(),
-                        (counts, Language::ZhCn) => format!("\n其中 {counts} 个应用可免密还原"),
-                        (1, Language::En) => {
-                            "\n1 app can restore without the app-lock password".to_string()
-                        }
-                        (counts, Language::En) => {
-                            format!("\n{counts} apps can restore without the app-lock password")
-                        }
-                    });
-                }
-                Some(_) => {
-                    description.push_str(text(
-                        self.language,
-                        "\n恢复需要应用锁密码",
-                        "\nRestoring asks for the app-lock password",
-                    ));
-                }
-                // `None` means no daemon read has confirmed the ticket state.
-                // Saying the password is required would turn an unknown state
-                // into a claim the tray cannot support.
-                None => {
-                    description.push_str(text(
-                        self.language,
-                        "\n还原凭证状态未确认",
-                        "\nThe restore ticket state is unconfirmed",
-                    ));
-                }
-            }
-            if let Some(counts) = self.ticketed {
-                let others = counts.total.saturating_sub(counts.hidden);
-                if others > 0 {
-                    description.push_str(&match (others, self.language) {
-                        (1, Language::ZhCn) => {
-                            "\n另有 1 个应用可在宽限期内免密启动".to_string()
-                        }
-                        (others, Language::ZhCn) => {
-                            format!("\n另有 {others} 个应用可在宽限期内免密启动")
-                        }
-                        (1, Language::En) => {
-                            "\n1 more app can launch without the app-lock password in its grace period"
-                                .to_string()
-                        }
-                        (others, Language::En) => {
-                            format!(
-                                "\n{others} more apps can launch without the app-lock password in their grace period"
-                            )
-                        }
-                    });
-                }
-            }
-        } else {
-            match self.ticketed {
-                Some(counts) if counts.total > 0 => {
-                    description.push_str(&match (counts.total, self.language) {
-                        (1, Language::ZhCn) => {
-                            "\n1 个应用可在宽限期内免密启动".to_string()
-                        }
-                        (counts, Language::ZhCn) => {
-                            format!("\n{counts} 个应用可在宽限期内免密启动")
-                        }
-                        (1, Language::En) => {
-                            "\n1 app can launch without the app-lock password in its grace period"
-                                .to_string()
-                        }
-                        (counts, Language::En) => {
-                            format!(
-                                "\n{counts} apps can launch without the app-lock password in their grace period"
-                            )
-                        }
-                    });
-                }
-                // No concealed window and no confirmed read. The ring stays
-                // out of the safe state, and the tooltip says why.
-                None => {
-                    description.push_str(text(
-                        self.language,
-                        "\n免密状态未确认",
-                        "\nThe password-free state is unconfirmed",
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-        ksni::ToolTip {
-            icon_name: self.icon_name(),
-            title: "Shisa".into(),
-            description,
-            ..Default::default()
-        }
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        if let Err(error) = self.actions.send(Action::OpenRestore) {
-            warn!("tray: {error}");
-        }
-    }
-
-    fn menu(&self) -> Vec<MenuItem<Self>> {
-        use ksni::menu::MenuItem::Separator;
-        let send = |action: fn() -> Action| -> Box<dyn Fn(&mut TrayState) + Send> {
-            let actions = self.actions.clone();
-            Box::new(move |_this: &mut TrayState| {
-                if let Err(error) = actions.send(action()) {
-                    warn!("tray: {error}");
-                }
-            })
-        };
-        // A disabled row that only says "Lock protected apps" leaves the
-        // reason to the tooltip. The menu is read on its own, so the reason
-        // belongs in the label.
-        let lock_label = if self.offline {
-            text(
-                self.language,
-                "锁定受保护应用（离线）",
-                "Lock protected apps (offline)",
-            )
-        } else if self.protected_count == 0 {
-            text(self.language, "没有受保护的应用", "No protected apps")
-        } else {
-            text(self.language, "锁定受保护应用", "Lock protected apps")
-        };
-        vec![
-            StandardItem {
-                label: text(self.language, "恢复窗口…", "Restore windows…").into(),
-                activate: send(|| Action::OpenRestore),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: lock_label.into(),
-                enabled: !self.offline && self.protected_count > 0,
-                activate: send(|| Action::LockAll),
-                ..Default::default()
-            }
-            .into(),
-            Separator,
-            StandardItem {
-                label: text(self.language, "打开设置", "Open settings").into(),
-                activate: send(|| Action::OpenSettings),
-                ..Default::default()
-            }
-            .into(),
-        ]
-    }
 }
 
 /// What the process arguments ask for. The agent has no argument of its own,
@@ -930,7 +615,7 @@ fn main() -> std::process::ExitCode {
     }
 
     let (actions_tx, actions_rx) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
-    let queued = Arc::new(Mutex::new(0));
+    let queued = Arc::<Mutex<QueueState>>::default();
     let bus_actions = ActionSender::new(
         actions_tx.clone(),
         queued.clone(),
@@ -950,10 +635,6 @@ fn main() -> std::process::ExitCode {
     // could land after a fresher read and leave the ring on the wrong color
     // until the next poll (docs/subsystems/window-management.md).
     let ticket_sync: Arc<Mutex<()>> = Arc::default();
-    // Two refreshes must read and publish in the same order. This serializes
-    // whole refreshes, while ticket_sync stays scoped to the count publish so
-    // a slow window-state sync cannot block the ticket poll or a KWin report.
-    let refresh_sync: Arc<Mutex<()>> = Arc::default();
     let faillock_notifier: Arc<Mutex<FaillockNotifier>> = Arc::default();
     let tray = TrayState {
         protected_count: 0,
@@ -995,7 +676,7 @@ fn main() -> std::process::ExitCode {
     {
         let backend = backend.clone();
         let handle = handle.clone();
-        let dnd_hinted = Arc::new(AtomicBool::new(false));
+        let dnd_hinted = AtomicBool::new(false);
         let ticket_sync = ticket_sync.clone();
         let queued = queued.clone();
         let faillock_notifier = faillock_notifier.clone();
@@ -1015,7 +696,7 @@ fn main() -> std::process::ExitCode {
             .expect("actions thread");
     }
 
-    let conn = match Connection::system() {
+    let conn = match daemon_reads() {
         Ok(conn) => conn,
         Err(e) => {
             error!("system bus: {e}");
@@ -1040,15 +721,20 @@ fn main() -> std::process::ExitCode {
             .expect("relock thread");
     }
 
+    let refresh = RefreshQueue::start(
+        conn.clone(),
+        handle.clone(),
+        backend,
+        tracker,
+        ticket_sync.clone(),
+    );
     // One connection carries everything: the registration, the signals shisad
     // sends to this unique name, and the checks on shisad's bus name.
     {
         let conn = conn.clone();
         let handle = handle.clone();
-        let backend = backend.clone();
-        let tracker = tracker.clone();
         let ticket_sync = ticket_sync.clone();
-        let refresh_sync = refresh_sync.clone();
+        let refresh = refresh.clone();
         let faillock_notifier = faillock_notifier.clone();
         thread::Builder::new()
             .name("signals".into())
@@ -1056,23 +742,15 @@ fn main() -> std::process::ExitCode {
                 signal_loop(
                     &conn,
                     &handle,
-                    &backend,
-                    &tracker,
                     &ticket_sync,
-                    &refresh_sync,
+                    &refresh,
+                    &queued,
                     &faillock_notifier,
                 )
             })
             .expect("signals thread");
     }
-    supervise(
-        &conn,
-        &handle,
-        &backend,
-        &tracker,
-        &ticket_sync,
-        &refresh_sync,
-    );
+    supervise(&conn, &handle, &refresh);
 }
 
 /// The bus says when shisad's name gets or loses its owner.
@@ -1090,14 +768,7 @@ fn owner_changes(conn: &Connection) -> zbus::Result<MessageIterator> {
 /// Register whenever shisad appears, and say so when it goes away. The bus
 /// announces both, so the loop sleeps in between. Without that signal it
 /// falls back to asking every few seconds.
-fn supervise(
-    conn: &Connection,
-    handle: &Handle<TrayState>,
-    backend: &SharedBackend,
-    tracker: &Arc<Mutex<window::Tracker>>,
-    ticket_sync: &Mutex<()>,
-    refresh_sync: &Arc<Mutex<()>>,
-) -> ! {
+fn supervise(conn: &Connection, handle: &Handle<TrayState>, refresh: &RefreshQueue) -> ! {
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let subscribed = match owner_changes(conn) {
         Ok(stream) => thread::Builder::new()
@@ -1134,16 +805,7 @@ fn supervise(
                         online = true;
                         let _ = handle.update(|tray| tray.offline = false);
                     }
-                    if let Ok(manager) = ManagerProxyBlocking::new(conn) {
-                        refresh(
-                            handle,
-                            &manager,
-                            backend,
-                            tracker,
-                            ticket_sync,
-                            refresh_sync,
-                        );
-                    }
+                    refresh.request(false);
                 }
                 Err(e) => warn!("register: {e}"),
             }
@@ -1184,11 +846,10 @@ fn name_has_owner(conn: &Connection, name: &str) -> bool {
 fn signal_loop(
     conn: &Connection,
     handle: &Handle<TrayState>,
-    backend: &SharedBackend,
-    tracker: &Arc<Mutex<window::Tracker>>,
-    ticket_sync: &Arc<Mutex<()>>,
-    refresh_sync: &Arc<Mutex<()>>,
-    faillock_notifier: &Arc<Mutex<FaillockNotifier>>,
+    ticket_sync: &Mutex<()>,
+    refresh: &RefreshQueue,
+    queued: &Mutex<QueueState>,
+    faillock_notifier: &Mutex<FaillockNotifier>,
 ) {
     // One worker for the whole life of the process. The thread that receives
     // the signals must not scan the desktop files itself.
@@ -1237,9 +898,12 @@ fn signal_loop(
         let Some(member) = message.header().member().map(|m| m.as_str().to_string()) else {
             continue;
         };
-        if member == "GlobalLocked"
-            && let Ok(manager) = ManagerProxyBlocking::new(conn)
-        {
+        if member == "GlobalLocked" {
+            queued.lock().unwrap().invalidate_restores();
+            refresh.request(false);
+            let Ok(manager) = ManagerProxyBlocking::new(conn) else {
+                continue;
+            };
             sync_refusals(
                 handle,
                 ticket_sync,
@@ -1254,9 +918,7 @@ fn signal_loop(
                 Err(error) => debug!("clipboard cleanup setting: {error}"),
             }
         }
-        if member == "StateChanged"
-            && let Ok(manager) = ManagerProxyBlocking::new(conn)
-        {
+        if member == "StateChanged" {
             // A grant that brings a concealed window back shows it within a
             // script poll and at most one revision load. Hold the ring's
             // previous color until the hidden report confirms the restore.
@@ -1264,14 +926,7 @@ fn signal_loop(
                 let _ =
                     handle.update(|tray| apply_state_change(tray, &app, unlocked, Instant::now()));
             }
-            refresh(
-                handle,
-                &manager,
-                backend,
-                tracker,
-                ticket_sync,
-                refresh_sync,
-            );
+            refresh.request(false);
         }
         if member == "LaunchRefused"
             && let Ok((app,)) = message.body().deserialize::<(String,)>()
@@ -1297,28 +952,11 @@ fn signal_loop(
             // the surface is gone, so reapply after a short wait,
             // twice to cover a slower fade.
             info!("screen unlocked, reapplying window permissions");
-            let backend = backend.clone();
-            let handle = handle.clone();
-            let tracker = tracker.clone();
-            let conn = conn.clone();
-            let ticket_sync = ticket_sync.clone();
-            let refresh_sync = refresh_sync.clone();
+            let refresh = refresh.clone();
             thread::spawn(move || {
                 for delay in [Duration::from_millis(300), Duration::from_millis(1200)] {
                     thread::sleep(delay);
-                    if let Ok(manager) = ManagerProxyBlocking::new(&conn) {
-                        refresh(
-                            &handle,
-                            &manager,
-                            &backend,
-                            &tracker,
-                            &ticket_sync,
-                            &refresh_sync,
-                        );
-                    }
-                    if let Some(backend) = backend.lock().unwrap().as_mut() {
-                        backend.reapply();
-                    }
+                    refresh.request(true);
                 }
             });
         }
@@ -1331,155 +969,61 @@ fn signal_loop(
     std::process::exit(1);
 }
 
-fn refresh(
-    handle: &Handle<TrayState>,
-    manager: &ManagerProxyBlocking<'_>,
-    backend: &SharedBackend,
-    tracker: &Arc<Mutex<window::Tracker>>,
-    ticket_sync: &Mutex<()>,
-    refresh_sync: &Mutex<()>,
-) {
-    refresh_with(
-        handle,
-        manager,
-        backend,
-        tracker,
-        (ticket_sync, refresh_sync),
-        |read, protected, allowed| {
-            media::publish(read, protected, allowed);
-            notifications::sync(read, protected, allowed, manager);
-        },
-    );
-}
-
-/// Read the daemon and apply its state to the tray, the window layer, and the
-/// notifications. `publish` hands the window state to the notification layer.
-/// The agent passes `notifications::sync`. Tests pass a recorder so the lock
-/// and read-number ordering can run against a fake daemon.
-fn refresh_with(
-    tray: &impl TrayCell,
-    manager: &impl DaemonReads,
-    backend: &SharedBackend,
-    tracker: &Mutex<window::Tracker>,
-    (ticket_sync, refresh_sync): (&Mutex<()>, &Mutex<()>),
-    publish: impl FnOnce(u64, &[String], &[String]),
-) {
-    // Two refreshes must read and publish in the same order. Serialize the
-    // whole sequence, and keep ticket_sync only around the count publication
-    // so a slow window-state sync cannot block the ticket poll or a KWin
-    // report.
-    let _refresh = refresh_sync.lock().unwrap();
-    let apps = {
-        // Publish the protected and ticket counts under the ticket lock, from
-        // one daemon read, before the window-state sync. A failed WindowStates
-        // call must not leave the tray's lock action disabled with a stale
-        // zero. The lock keeps a read taken before a lock or unlock from
-        // landing after a fresher read.
-        let _sync = ticket_sync.lock().unwrap();
-        let Ok(apps) = manager.list_apps() else {
-            return;
-        };
-        let _ = tray.update(|tray| {
-            let ticketed = ticketed_counts(&apps, &tray.hidden_windows.1);
-            tray.protected_count = apps.len();
-            publish_ticket_state(tray, Some(ticketed));
-        });
-        apps
-    };
-    sync_refusals(
-        tray,
-        ticket_sync,
-        || read_refusals(manager.refusals_since_lock()),
-        resolve_app_names,
-    );
-    // The unfocus delays change with the settings, which a `StateChanged`
-    // does not cover. Read them on every refresh. A failed call keeps the
-    // last good map: a transient bus error is not a reason to drop the clock
-    // of every app.
-    match manager.relock_seconds() {
-        Ok(relock) => {
-            tracker.lock().unwrap().relock = relock.into_iter().collect();
-        }
-        Err(e) => warn!("relock seconds: {e}"),
-    }
-    // Hide or show the windows of the protected apps to match the window
-    // state shisad just reported. Locks and activations land here. The
-    // window state is separate from the tickets, so an expiring ticket does
-    // not hide a window that is still in use.
-    let protected: Vec<String> = apps.iter().map(|(id, _, _, _)| id.clone()).collect();
-    // A failed call is not "nothing is allowed". Keep the window layer as it
-    // is rather than hiding every protected window on a transient error.
-    let mut backend = backend.lock().unwrap();
-    let allowed = match manager.window_states() {
-        Ok(allowed) => {
-            let read = notifications::next_read();
-            // A window that is not allowed any more is hidden. A relock clock
-            // started before the lock must not survive it, or it would hide
-            // the window again shortly after the user unlocks and shows it.
-            tracker.lock().unwrap().retain_allowed(&allowed);
-            if let Some(backend) = backend.as_mut() {
-                backend.refresh(&protected, &allowed);
-            }
-            (read, allowed)
-        }
-        Err(e) => {
-            warn!("window states: {e}");
-            return;
-        }
-    };
-    drop(backend);
-    // Notifications follow the window state. This runs after the windows,
-    // outside the backend lock, because each write starts kwriteconfig6. The
-    // read number keeps a restore that read earlier from undoing it.
-    let (read, allowed) = allowed;
-    publish(read, &protected, &allowed);
-}
-
 fn action_loop(
     rx: Receiver<Action>,
-    queued: Arc<Mutex<usize>>,
+    queued: Arc<Mutex<QueueState>>,
     backend: &SharedBackend,
     handle: &Handle<TrayState>,
     dnd_hinted: &AtomicBool,
     ticket_sync: &Mutex<()>,
-    faillock_notifier: &Arc<Mutex<FaillockNotifier>>,
+    faillock_notifier: &Mutex<FaillockNotifier>,
 ) {
     let mut tickets = TicketReader::default();
-    for action in rx {
-        *queued.lock().unwrap() -= 1;
-        match action {
-            Action::LockAll => match lock("") {
-                Ok(()) => {
-                    notify_lock_result(handle, dnd_hinted, &check_lock(backend));
+    dispatch_actions(
+        rx,
+        &queued,
+        |request| unlock(request, backend, faillock_notifier),
+        |action| {
+            match action {
+                Action::LockAll => match lock("") {
+                    Ok(()) => {
+                        notify_lock_result(handle, dnd_hinted, &check_lock(backend));
+                    }
+                    Err(e) => {
+                        let language = i18n::current();
+                        let message = match language {
+                            Language::ZhCn => format!("锁定受保护应用失败：{e}"),
+                            Language::En => format!("Locking protected apps failed: {e}"),
+                        };
+                        notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
+                    }
+                },
+                Action::VerifyLockReport(reply) => {
+                    let report = check_lock(backend);
+                    // The caller gets its report before the notification, which
+                    // can wait on a desktop notification service that stopped
+                    // answering.
+                    let _ = reply.send(report.clone());
+                    notify_lock_result(handle, dnd_hinted, &report);
                 }
-                Err(e) => {
-                    let language = i18n::current();
-                    let message = match language {
-                        Language::ZhCn => format!("锁定受保护应用失败：{e}"),
-                        Language::En => format!("Locking protected apps failed: {e}"),
-                    };
-                    notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
+                Action::Unlock(_) => unreachable!(),
+                Action::AppWindowClosed(app) => hide_after_window_close(&app),
+                Action::HiddenWindows(version, counts) => {
+                    report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
+                        tickets.read(hidden)
+                    });
                 }
-            },
-            Action::VerifyLockReport(reply) => {
-                let report = check_lock(backend);
-                // The caller gets its report before the notification, which
-                // can wait on a desktop notification service that stopped
-                // answering.
-                let _ = reply.send(report.clone());
-                notify_lock_result(handle, dnd_hinted, &report);
+                Action::OpenSettings => open_settings(backend, false),
+                Action::OpenRestore => open_settings(backend, true),
             }
-            Action::Unlock(request) => unlock(&request.app, backend, faillock_notifier),
-            Action::AppWindowClosed(app) => hide_after_window_close(&app),
-            Action::HiddenWindows(version, counts) => {
-                report_hidden_windows(handle, ticket_sync, version, counts, |hidden| {
-                    tickets.read(hidden)
-                });
-            }
-            Action::OpenSettings => open_settings(backend, false),
-            Action::OpenRestore => open_settings(backend, true),
-        }
-    }
+        },
+    );
+}
+
+fn daemon_reads() -> zbus::Result<Connection> {
+    zbus::blocking::connection::Builder::system()?
+        .method_timeout(DAEMON_READ_TIMEOUT)
+        .build()
 }
 
 fn lock(app: &str) -> zbus::Result<()> {
@@ -1496,9 +1040,7 @@ fn hide_after_window_close(app: &str) {
     let result = (|| -> zbus::Result<()> {
         // Keep a hung shisad from holding the action thread, which also
         // serves the tray menu and restores.
-        let conn = zbus::blocking::connection::Builder::system()?
-            .method_timeout(DAEMON_READ_TIMEOUT)
-            .build()?;
+        let conn = daemon_reads()?;
         ManagerProxyBlocking::new(&conn)?.hide(app)
     })();
     match result {
@@ -1509,44 +1051,6 @@ fn hide_after_window_close(app: &str) {
 
 /// Run the window check. `None` from the closure means the check could not
 /// run: the system bus or the daemon failed, or an unlock raced the check.
-fn check_lock(backend: &SharedBackend) -> LockReport {
-    let (generation, check) = (|| -> Option<(u64, Result<WindowReport, NoReport>)> {
-        let mut backend = backend.lock().unwrap();
-        // No backend means the agent has no window layer at all, for example
-        // because the session has no runtime directory. Say so instead of
-        // reporting a state that was never checked.
-        let Some(backend) = backend.as_mut() else {
-            return Some((0, Err(NoReport::NoWindowLayer)));
-        };
-        // The daemon reads stay short so a hung shisad does not hold the
-        // action thread and the caller's report.
-        let conn = zbus::blocking::connection::Builder::system()
-            .ok()?
-            .method_timeout(DAEMON_READ_TIMEOUT)
-            .build()
-            .ok()?;
-        let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        let protected = manager
-            .list_apps()
-            .ok()?
-            .into_iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>();
-        let allowed = manager.window_states().ok()?;
-        if !allowed.is_empty() {
-            return None;
-        }
-        let check = backend.verify(&protected, &allowed);
-        // An unlock can complete while the backend is applying the check.
-        if !manager.window_states().ok()?.is_empty() {
-            return None;
-        }
-        Some(check)
-    })()
-    .unwrap_or((0, Err(NoReport::Unconfirmed)));
-    lock_report(generation, check)
-}
-
 /// Put a check's result in the tray and a notification. The report caller
 /// sends the result over the bus before this runs.
 fn notify_lock_result(handle: &Handle<TrayState>, dnd_hinted: &AtomicBool, report: &LockReport) {
@@ -1804,27 +1308,38 @@ fn maybe_notify_faillock(
 
 /// Show one hidden app again from the tray. A valid ticket from the last
 /// authentication is enough, so the desktop's polkit box only appears once
-/// the grace period has run out. The action thread is separate, so the menu
-/// stays responsive while the box waits.
-fn unlock(app: &str, backend: &SharedBackend, faillock_notifier: &Mutex<FaillockNotifier>) {
+/// the grace period has run out. The unlock pins the lock generations the
+/// ticket check read, so a lock that invalidates this restore after that
+/// check still refuses the ticket instead of granting the one it revoked.
+fn unlock(
+    request: &RestoreRequest,
+    backend: &SharedBackend,
+    faillock_notifier: &Mutex<FaillockNotifier>,
+) {
+    let app = request.app.as_str();
     let result = (|| -> zbus::Result<bool> {
         let conn = Connection::system()?;
         let manager = ManagerProxyBlocking::new(&conn)?;
         if manager.window_states()?.iter().any(|id| id == app) {
             return Ok(false);
         }
-        // Restore the window from its current ticket when possible.
-        match manager.unhide(app) {
-            Ok(true) => {
-                info!(app, "window permission restored from its current ticket");
-                return Ok(false);
-            }
-            Ok(false) => {}
-            Err(e) => return Err(e),
+        if !request.is_current() {
+            return Ok(false);
         }
-        manager.unlock(app)?;
+        let (restored, generations) = manager.unhide(app)?;
+        if restored {
+            info!(app, "window permission restored from its current ticket");
+            return Ok(false);
+        }
+        if !request.is_current() {
+            return Ok(false);
+        }
+        manager.unlock_if_current(app, generations)?;
         Ok(true)
     })();
+    if !request.is_current() {
+        return;
+    }
     match result {
         Ok(authenticated) => {
             if authenticated {
@@ -1834,8 +1349,7 @@ fn unlock(app: &str, backend: &SharedBackend, faillock_notifier: &Mutex<Faillock
         }
         Err(e) => {
             warn!("unlock: {e}");
-            if let Ok(conn) = zbus::blocking::connection::Builder::system()
-                .and_then(|builder| builder.method_timeout(DAEMON_READ_TIMEOUT).build())
+            if let Ok(conn) = daemon_reads()
                 && let Ok(manager) = ManagerProxyBlocking::new(&conn)
             {
                 maybe_notify_faillock(&manager, faillock_notifier, false);
@@ -1846,7 +1360,7 @@ fn unlock(app: &str, backend: &SharedBackend, faillock_notifier: &Mutex<Faillock
 
 fn restore_window(app: &str, backend: &SharedBackend) {
     let confirmed = (|| -> Option<bool> {
-        let conn = Connection::system().ok()?;
+        let conn = daemon_reads().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
         restore_with(app, &manager, backend, |read, protected, allowed| {
             media::publish(read, protected, allowed);
@@ -1864,42 +1378,6 @@ fn restore_window(app: &str, backend: &SharedBackend) {
             "shisa-tray-symbolic",
         );
     }
-}
-
-/// Read the protected apps and the window state under the backend lock, bring
-/// `app`'s window back, and hand both reads to `publish`. `None` means a read
-/// failed or there is no window layer.
-///
-/// The restore publishes the protected apps it read together with the
-/// allowance. A newer read number replaces an older one whole, so a refresh
-/// that found a newly protected app and lost the race to this restore cannot
-/// leave that app out (BP-46 in docs/bug-properties.md). Unhide sends no
-/// StateChanged, so no later refresh would repair it.
-fn restore_with(
-    app: &str,
-    manager: &impl DaemonReads,
-    backend: &SharedBackend,
-    publish: impl FnOnce(u64, &[String], &[String]),
-) -> Option<bool> {
-    let (read, protected, allowed, shown) = {
-        let mut backend = backend.lock().unwrap();
-        let backend = backend.as_mut()?;
-        let protected = manager
-            .list_apps()
-            .ok()?
-            .into_iter()
-            .map(|row| row.0)
-            .collect::<Vec<_>>();
-        let allowed = manager.window_states().ok()?;
-        let read = notifications::next_read();
-        let shown =
-            allowed.iter().any(|id| id == app) && backend.restore(&protected, &allowed, app);
-        (read, protected, allowed, shown)
-    };
-    // Publish outside the backend lock: the notification writes start
-    // kwriteconfig6. The policy is read under the notification journal lock.
-    publish(read, &protected, &allowed);
-    Some(shown)
 }
 
 /// Hide an app whose window sat unfocused longer than its configured delay.
@@ -2082,7 +1560,11 @@ mod tests {
     fn tray_action_channel() -> (ActionSender, Receiver<Action>) {
         let (tx, rx) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
         (
-            ActionSender::new(tx, Arc::new(Mutex::new(0)), ACTION_QUEUE_CAPACITY),
+            ActionSender::new(
+                tx,
+                Arc::<Mutex<QueueState>>::default(),
+                ACTION_QUEUE_CAPACITY,
+            ),
             rx,
         )
     }
@@ -2145,7 +1627,7 @@ mod tests {
     #[test]
     fn the_action_queue_refuses_work_when_it_is_full() {
         let (tx, requests) = mpsc::sync_channel(1);
-        let queued = Arc::new(Mutex::new(0));
+        let queued = Arc::<Mutex<QueueState>>::default();
         let actions = ActionSender::new(tx, queued.clone(), 1);
         assert!(actions.send(Action::OpenSettings).is_ok());
         assert_eq!(
@@ -2153,14 +1635,14 @@ mod tests {
             Err("too many pending window actions")
         );
         assert!(matches!(requests.recv(), Ok(Action::OpenSettings)));
-        *queued.lock().unwrap() -= 1;
+        queued.lock().unwrap().pending -= 1;
         assert!(actions.send(Action::OpenRestore).is_ok());
     }
 
     #[test]
     fn the_tray_keeps_a_reserve_when_bus_callers_fill_the_queue() {
         let (tx, requests) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
-        let queued = Arc::new(Mutex::new(0));
+        let queued = Arc::<Mutex<QueueState>>::default();
         let bus = ActionSender::new(
             tx.clone(),
             queued.clone(),
@@ -2177,7 +1659,7 @@ mod tests {
         assert!(tray.send(Action::LockAll).is_ok());
         for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE + 1) {
             assert!(requests.try_recv().is_ok());
-            *queued.lock().unwrap() -= 1;
+            queued.lock().unwrap().pending -= 1;
         }
     }
 
