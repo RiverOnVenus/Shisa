@@ -467,12 +467,20 @@ fn window_states_and_relock_seconds_follow_the_policy() {
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
     assert_eq!(manager.window_states().unwrap(), vec!["app"]);
     assert_eq!(
+        manager.window_snapshot().unwrap(),
+        (vec!["app".into()], vec!["app".into()])
+    );
+    assert_eq!(
         manager.relock_seconds().unwrap(),
         vec![("app".to_string(), 300)]
     );
     // Locking drops the window allowance, not the relock setting.
     manager.lock("").unwrap();
     assert!(manager.window_states().unwrap().is_empty());
+    assert_eq!(
+        manager.window_snapshot().unwrap(),
+        (vec!["app".into()], vec![])
+    );
     assert_eq!(
         manager.relock_seconds().unwrap(),
         vec![("app".to_string(), 300)]

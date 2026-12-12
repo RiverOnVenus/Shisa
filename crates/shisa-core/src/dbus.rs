@@ -47,6 +47,9 @@ pub fn method_absent(error: &zbus::Error) -> bool {
 /// the paths that were actually marked.
 pub type AppRow = (String, bool, Vec<String>, Vec<String>);
 
+/// Protected app IDs and window allowances from the same policy read.
+pub type WindowSnapshot = (Vec<String>, Vec<String>);
+
 /// One launch decision for the activity page: id, unix milliseconds, app id,
 /// pid, kind, for a request that waits for the user, when its box gives up
 /// (unix milliseconds, 0 when not waiting), and when it was answered
@@ -156,6 +159,7 @@ pub trait Manager {
     /// Apps whose windows may show. This is not the ticket set: a ticket
     /// expiring only affects the next launch (docs/subsystems/window-management.md).
     fn window_states(&self) -> zbus::Result<Vec<String>>;
+    fn window_snapshot(&self) -> zbus::Result<WindowSnapshot>;
     /// Per-app unfocus relock delays, apps with the feature off left out.
     fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
     /// Apps whose notifications are hidden, with `true` when the hiding

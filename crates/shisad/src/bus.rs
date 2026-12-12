@@ -17,6 +17,7 @@ use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, DiagRow, FaillockRow, INTERFACE, LaunchRow, LockRefusals, OBJECT_PATH,
+    WindowSnapshot,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -638,6 +639,24 @@ impl ManagerIface {
     ) -> zbus::fdo::Result<Vec<String>> {
         let uid = caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().window_allowed(uid))
+    }
+
+    async fn window_snapshot(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<WindowSnapshot> {
+        let uid = caller_uid(conn, &hdr).await?;
+        let state = self.state.lock().unwrap();
+        let protected = state
+            .policy()
+            .users
+            .get(&uid)
+            .into_iter()
+            .flat_map(|user| &user.apps)
+            .map(|app| app.id.clone())
+            .collect();
+        Ok((protected, state.window_allowed(uid)))
     }
 
     /// Installed applications for the settings list: id, name, icon.
