@@ -1,7 +1,7 @@
 //! The compositor boundary for the session agent.
 
 use crate::{Action, ActionSender};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::debug;
@@ -121,17 +121,6 @@ impl Tracker {
     }
 }
 
-pub(super) struct RestoreRequest {
-    pub(super) app: String,
-    pending: Arc<Mutex<HashSet<String>>>,
-}
-
-impl Drop for RestoreRequest {
-    fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.app);
-    }
-}
-
 #[derive(Clone, Default)]
 struct Inventory {
     version: (u64, u64),
@@ -149,7 +138,6 @@ enum WindowEvent {
 struct WindowEvents {
     tracker: Arc<Mutex<Tracker>>,
     trusted_actions: ActionSender,
-    pending_restores: Arc<Mutex<HashSet<String>>>,
     inventory: Mutex<Inventory>,
 }
 
@@ -158,19 +146,8 @@ impl WindowEvents {
         Self {
             tracker,
             trusted_actions,
-            pending_restores: Arc::default(),
             inventory: Mutex::default(),
         }
-    }
-
-    fn queue_restore(&self, app: String, actions: &ActionSender) -> Result<(), &'static str> {
-        if !self.pending_restores.lock().unwrap().insert(app.clone()) {
-            return Ok(());
-        }
-        actions.send(Action::Unlock(RestoreRequest {
-            app,
-            pending: self.pending_restores.clone(),
-        }))
     }
 
     fn apply(&self, app_id: &str, event: WindowEvent) -> bool {
@@ -243,7 +220,7 @@ mod tests {
         tracker: Arc<Mutex<Tracker>>,
     ) -> (WindowEvents, ActionSender, Receiver<Action>) {
         let (actions, requests) = mpsc::sync_channel(crate::ACTION_QUEUE_CAPACITY);
-        let queued = Arc::new(Mutex::new(0));
+        let queued = Arc::<Mutex<crate::QueueState>>::default();
         let bus = ActionSender::new(
             actions.clone(),
             queued.clone(),
@@ -251,32 +228,6 @@ mod tests {
         );
         let trusted = ActionSender::new(actions, queued, crate::ACTION_QUEUE_CAPACITY);
         (WindowEvents::new(tracker, trusted), bus, requests)
-    }
-
-    #[test]
-    fn restores_for_one_app_coalesce_until_the_worker_finishes() {
-        let (events, bus, requests) = events_with_actions(Arc::default());
-        events
-            .queue_restore("app".into(), &events.trusted_actions)
-            .unwrap();
-        events.queue_restore("app".into(), &bus).unwrap();
-
-        let Action::Unlock(active) = requests.try_recv().unwrap() else {
-            panic!("expected an unlock request");
-        };
-        assert_eq!(active.app, "app");
-        events
-            .queue_restore("app".into(), &events.trusted_actions)
-            .unwrap();
-        assert!(requests.try_recv().is_err());
-
-        events.queue_restore("other.app".into(), &bus).unwrap();
-        assert!(
-            matches!(requests.try_recv(), Ok(Action::Unlock(other)) if other.app == "other.app")
-        );
-        drop(active);
-        events.queue_restore("app".into(), &bus).unwrap();
-        assert!(matches!(requests.try_recv(), Ok(Action::Unlock(retry)) if retry.app == "app"));
     }
 
     #[test]
@@ -364,7 +315,7 @@ mod tests {
     #[test]
     fn an_unqueued_hidden_report_keeps_the_last_inventory_and_can_be_retried() {
         let (actions, requests) = mpsc::sync_channel(1);
-        let queued = Arc::new(Mutex::new(0));
+        let queued = Arc::<Mutex<crate::QueueState>>::default();
         let events = WindowEvents::new(
             Arc::default(),
             ActionSender::new(actions, queued.clone(), 1),
@@ -378,7 +329,7 @@ mod tests {
             requests.try_recv(),
             Ok(Action::HiddenWindows((1, 1), _))
         ));
-        *queued.lock().unwrap() -= 1;
+        queued.lock().unwrap().pending -= 1;
         assert!(events.publish_hidden((1, 2), HashMap::new()));
         assert!(!events.publish_hidden((1, 1), counts));
         assert!(events.hidden_apps().is_empty());

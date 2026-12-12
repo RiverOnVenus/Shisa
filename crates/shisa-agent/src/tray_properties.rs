@@ -10,7 +10,11 @@ use proptest::prelude::*;
 
 fn tray(hidden: u64, ticketed: Option<TicketCounts>, offline: bool) -> TrayState {
     let (tx, _requests) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
-    let actions = ActionSender::new(tx, Arc::new(Mutex::new(0)), ACTION_QUEUE_CAPACITY);
+    let actions = ActionSender::new(
+        tx,
+        Arc::<Mutex<crate::QueueState>>::default(),
+        ACTION_QUEUE_CAPACITY,
+    );
     let mut windows = HashMap::new();
     if hidden > 0 {
         windows.insert("org.kde.kate".to_owned(), hidden as u32);

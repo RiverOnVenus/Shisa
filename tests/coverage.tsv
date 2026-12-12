@@ -92,13 +92,13 @@ BP-36	rust	a_pending_exec_records_the_lock_generation a_lock_invalidates_the_gen
 BP-37	rust	invalid_ids_do_not_select_an_app_or_global_lock no_invalid_byte_sequence_is_read_as_an_app_id an_accepted_app_id_is_never_empty
 BP-38	manual	docs/bug-properties.md
 BP-39	js	crates/shisa-agent/tests/gate_script.test.mjs:a rejected close report is sent again
-BP-40	rust	the_action_queue_refuses_work_when_it_is_full the_tray_keeps_a_reserve_when_bus_callers_fill_the_queue
+BP-40	rust	the_action_queue_refuses_work_when_it_is_full the_tray_keeps_a_reserve_when_bus_callers_fill_the_queue rejected_restores_release_their_pending_entry locking_during_authentication_cancels_active_and_queued_restores
 BP-41	rust	a_virtual_kwin_session_keeps_the_window_journal
 BP-42	source	.github/workflows/test.yml:Check KWin script syntax with Qt
 BP-43	rust	a_virtual_kwin_session_keeps_the_window_journal
 BP-44	rust	a_report_above_the_expected_generation_is_ignored
 BP-45	rust	only_the_latest_window_read_can_change_notifications
-BP-46	rust	a_restore_that_wins_the_race_keeps_the_refresh_protected_apps
+BP-46	rust	a_restore_that_wins_the_race_keeps_the_refresh_protected_apps a_slow_tray_read_cannot_undo_a_newer_restore
 BP-47	rust	the_dnd_hint_follows_a_lock_that_hid_something
 BP-48	manual	docs/bug-properties.md
 BP-49	js	gui/shisa-settings/tests/App.test.js:an older read of the same app cannot replace a newer selection

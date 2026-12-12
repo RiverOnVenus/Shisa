@@ -55,9 +55,7 @@ impl WindowService {
     }
 
     fn restore_window(&self, app: String) -> zbus::fdo::Result<()> {
-        self.events
-            .queue_restore(app, &self.actions)
-            .map_err(action_error)
+        self.actions.queue_restore(app).map_err(action_error)
     }
 
     /// The result of this call's fresh window check, for the panel and CLI.
@@ -104,7 +102,8 @@ impl WindowService {
             ));
         }
         self.events
-            .queue_restore(app, &self.events.trusted_actions)
+            .trusted_actions
+            .queue_restore(app)
             .map_err(action_error)
     }
 

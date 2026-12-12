@@ -7,6 +7,7 @@
 //! docs/bug-properties.md).
 
 use super::*;
+use crate::reconcile::{DaemonReads, refresh_with};
 use notifications::{Concealer, Coverage};
 
 /// How long a test waits to see whether a caller that must be blocked got
@@ -31,7 +32,11 @@ fn tray(ticketed: Option<TicketCounts>) -> Mutex<TrayState> {
         offline: false,
         ticket_grants: HashMap::new(),
         language: Language::En,
-        actions: ActionSender::new(tx, Arc::new(Mutex::new(0)), ACTION_QUEUE_CAPACITY),
+        actions: ActionSender::new(
+            tx,
+            Arc::<Mutex<crate::QueueState>>::default(),
+            ACTION_QUEUE_CAPACITY,
+        ),
     })
 }
 
@@ -80,6 +85,7 @@ struct FakeDaemon {
     apps: Mutex<Vec<AppRow>>,
     allowed: Mutex<Vec<String>>,
     pause: Mutex<Option<Pause>>,
+    fail_snapshot: AtomicBool,
 }
 
 impl FakeDaemon {
@@ -108,8 +114,15 @@ impl DaemonReads for FakeDaemon {
         Ok(Vec::new())
     }
 
-    fn window_states(&self) -> zbus::Result<Vec<String>> {
-        Ok(self.allowed.lock().unwrap().clone())
+    fn snapshot(&self) -> zbus::Result<shisa_core::dbus::WindowSnapshot> {
+        if self.fail_snapshot.load(Ordering::Relaxed) {
+            return Err(zbus::Error::Failure("snapshot failed".into()));
+        }
+        let apps = self.apps.lock().unwrap();
+        Ok((
+            apps.iter().map(|row| row.0.clone()).collect(),
+            self.allowed.lock().unwrap().clone(),
+        ))
     }
 
     fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
@@ -179,7 +192,7 @@ fn a_read_from_before_a_lock_cannot_override_it(first: FirstReader) {
     }));
     let backend: SharedBackend = Arc::new(Mutex::new(Some(Box::new(FakeBackend(Arc::default())))));
     let tracker = Mutex::new(window::Tracker::default());
-    let (ticket_sync, refresh_sync) = (Mutex::new(()), Mutex::new(()));
+    let ticket_sync = Mutex::new(());
     let (pause, arrived, resume) = Pause::new();
     daemon.arm(pause);
     let (done_tx, done) = mpsc::channel();
@@ -207,8 +220,14 @@ fn a_read_from_before_a_lock_cannot_override_it(first: FirstReader) {
         // The user locks while the older answer is still on its way.
         *daemon.apps.lock().unwrap() = vec![row("chat", false)];
         s.spawn(|| {
-            let locks = (&ticket_sync, &refresh_sync);
-            refresh_with(&tray, &daemon, &backend, &tracker, locks, |_, _, _| {});
+            refresh_with(
+                &tray,
+                &daemon,
+                &backend,
+                &tracker,
+                &ticket_sync,
+                |_, _, _| {},
+            );
             let _ = done_tx.send(());
         });
         assert!(
@@ -250,7 +269,7 @@ fn a_restore_that_wins_the_race_keeps_the_refresh_protected_apps() {
     let calls = Arc::new(Mutex::new(WindowCalls::default()));
     let backend: SharedBackend = Arc::new(Mutex::new(Some(Box::new(FakeBackend(calls.clone())))));
     let tracker = Mutex::new(window::Tracker::default());
-    let (ticket_sync, refresh_sync) = (Mutex::new(()), Mutex::new(()));
+    let ticket_sync = Mutex::new(());
     let concealer = Mutex::new(Concealer::default());
     let applied: Mutex<Vec<Vec<String>>> = Mutex::default();
     let publish = |read: u64, protected: &[String]| {
@@ -271,15 +290,14 @@ fn a_restore_that_wins_the_race_keeps_the_refresh_protected_apps() {
         // wakes the waiting refresh instead of leaving it for the timeout.
         let restored_tx = restored_tx;
         let (tray, daemon, backend, tracker) = (&tray, &daemon, &backend, &tracker);
-        let (ticket_sync, refresh_sync, publish) = (&ticket_sync, &refresh_sync, &publish);
+        let (ticket_sync, publish) = (&ticket_sync, &publish);
         let refresh = s.spawn(move || {
-            let locks = (ticket_sync, refresh_sync);
             refresh_with(
                 tray,
                 daemon,
                 backend,
                 tracker,
-                locks,
+                ticket_sync,
                 |read, protected, _| {
                     // The refresh has its read number and released the backend lock.
                     let _ = at_publish.send(());
@@ -312,4 +330,77 @@ fn a_restore_that_wins_the_race_keeps_the_refresh_protected_apps() {
         vec![(both, ids(&["chat"]), "chat".to_owned())],
         "the window layer lost the new app"
     );
+}
+
+#[test]
+fn a_slow_tray_read_cannot_undo_a_newer_restore() {
+    let daemon = FakeDaemon::with_apps(vec![row("chat", true)]);
+    let tray = tray(None);
+    let calls = Arc::new(Mutex::new(WindowCalls::default()));
+    let backend: SharedBackend = Arc::new(Mutex::new(Some(Box::new(FakeBackend(calls.clone())))));
+    let tracker = Mutex::new(window::Tracker::default());
+    let ticket_sync = Mutex::new(());
+    let publications = Mutex::new(Vec::new());
+    let publish = |_: u64, protected: &[String], allowed: &[String]| {
+        publications
+            .lock()
+            .unwrap()
+            .push((protected.to_vec(), allowed.to_vec()));
+    };
+    let (pause, arrived, resume) = Pause::new();
+    daemon.arm(pause);
+    thread::scope(|s| {
+        let resume = resume;
+        let refresh =
+            s.spawn(|| refresh_with(&tray, &daemon, &backend, &tracker, &ticket_sync, publish));
+        expect(&arrived, "the old app list");
+        *daemon.apps.lock().unwrap() = vec![row("chat", true), row("mail", false)];
+        *daemon.allowed.lock().unwrap() = ids(&["chat"]);
+        assert_eq!(restore_with("chat", &daemon, &backend, publish), Some(true));
+        resume.send(()).unwrap();
+        refresh.join().unwrap();
+    });
+    let current = (ids(&["chat", "mail"]), ids(&["chat"]));
+    assert_eq!(calls.lock().unwrap().synced, vec![current.clone()]);
+    assert_eq!(
+        publications.into_inner().unwrap(),
+        vec![current.clone(), current]
+    );
+}
+
+#[test]
+fn a_failed_snapshot_preserves_windows_and_keeps_lock_available() {
+    let daemon = FakeDaemon::with_apps(vec![row("mail", false)]);
+    let tray = tray(None);
+    tray.lock().unwrap().protected_count = 0;
+    let calls = Arc::new(Mutex::new(WindowCalls::default()));
+    let backend: SharedBackend = Arc::new(Mutex::new(Some(Box::new(FakeBackend(calls.clone())))));
+    let tracker = Mutex::new(window::Tracker::default());
+    let tickets = Mutex::new(());
+    daemon.fail_snapshot.store(true, Ordering::Relaxed);
+    refresh_with(&tray, &daemon, &backend, &tracker, &tickets, |_, _, _| {
+        panic!("invalid publication")
+    });
+    assert_eq!(tray.lock().unwrap().protected_count, 1);
+    assert_eq!(
+        restore_with("mail", &daemon, &backend, |_, _, _| panic!(
+            "invalid restore"
+        )),
+        None
+    );
+    assert!(calls.lock().unwrap().synced.is_empty());
+    assert!(calls.lock().unwrap().restored.is_empty());
+    daemon.fail_snapshot.store(false, Ordering::Relaxed);
+    refresh_with(
+        &tray,
+        &daemon,
+        &backend,
+        &tracker,
+        &tickets,
+        |_, protected, allowed| {
+            assert_eq!(protected, ids(&["mail"]));
+            assert!(allowed.is_empty());
+        },
+    );
+    assert_eq!(calls.lock().unwrap().synced, vec![(ids(&["mail"]), vec![])]);
 }
