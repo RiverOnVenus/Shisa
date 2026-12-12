@@ -10,6 +10,8 @@ const { state, close } = vi.hoisted(() => ({
     installed: [],
     hidden: {},
     refusals: null,
+    faillock: null,
+    restoreError: null,
     restoreLeavesHidden: false,
     schemeRead: null,
     listeners: [],
@@ -28,6 +30,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "hidden_apps":
         return { ...state.hidden };
       case "restore_hidden":
+        if (state.restoreError) throw state.restoreError;
         if (!state.restoreLeavesHidden) delete state.hidden[args.appId];
         return null;
       case "list_installed":
@@ -36,6 +39,8 @@ vi.mock("@tauri-apps/api/core", () => ({
         return state.installed.map(([id]) => [id, false, [], []]);
       case "refusals_since_lock":
         return state.refusals;
+      case "faillock_status":
+        return state.faillock;
       case "agent_status":
         return true;
       case "color_scheme":
@@ -73,6 +78,8 @@ beforeEach(() => {
   document.documentElement.dataset.theme = "";
   state.schemeRead = null;
   state.refusals = null;
+  state.faillock = null;
+  state.restoreError = null;
   state.restoreLeavesHidden = false;
   state.listeners = [];
   close.mockClear();
@@ -428,4 +435,25 @@ test("post-lock refusals also appear when no window is hidden and clear on lock"
   } finally {
     invoke.mockImplementation(original);
   }
+});
+
+test("a failed restore while pam_faillock is locked shows the reset command", async () => {
+  state.installed = [["org.example.editor", "Text Editor", ""]];
+  state.hidden = { "org.example.editor": 1 };
+  state.restoreError = "authentication was rejected";
+  state.faillock = {
+    known: true,
+    locked: true,
+    failures: 3,
+    deny: 3,
+    remainingSeconds: 600,
+  };
+  await render("en");
+  document.querySelector(".row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "sudo faillock --user shisa-lock --reset",
+    ),
+  );
+  expect(document.body.textContent).toContain("10 minutes");
 });

@@ -2,9 +2,19 @@
 Type=Application
 Name=Shisa
 GenericName=Application Lock
+GenericName[zh_CN]=应用锁
 Comment=Require authentication before a protected application starts
+Comment[zh_CN]=启动受保护的应用前要求验证
 Exec=shisa-settings
 Icon=io.github.RiverOnVenus.Shisa-launcher
 Terminal=false
 Categories=System;Security;
 Keywords=lock;security;authentication;password;
+Keywords[zh_CN]=锁;安全;验证;密码;
+Actions=Lock;
+
+[Desktop Action Lock]
+Name=Lock protected apps
+Name[zh_CN]=锁定受保护应用
+Exec=shisa lock
+Icon=io.github.RiverOnVenus.Shisa-launcher

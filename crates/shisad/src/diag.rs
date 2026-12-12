@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 /// The account that holds the app-lock password. It is created by
 /// `data/shisa-lock.sysusers` and named by
 /// `data/49-shisa-admin.rules`, so it has to match both.
-const ADMIN_USER: &str = "shisa-lock";
+pub(crate) const ADMIN_USER: &str = "shisa-lock";
 
 /// Where a system without a readable shadow file stands. Reporting "no
 /// password" would send a working installation to the terminal.

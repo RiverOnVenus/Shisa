@@ -12,6 +12,15 @@ const { calls, languageWrites, state } = vi.hoisted(() => ({
     agentOnline: true,
     daemonOnline: true,
     diagFails: false,
+    faillock: {
+      known: true,
+      locked: false,
+      failures: 0,
+      deny: 3,
+      remainingSeconds: 0,
+    },
+    faillockFails: false,
+    unlockError: null,
     pendingDiagnostics: null,
     agentReads: [],
     listReads: [],
@@ -52,6 +61,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         "clipboard_on_lock",
         "recent_launches",
         "diagnostics",
+        "faillock_status",
       ].includes(command)
     ) {
       throw "app lock is not responding";
@@ -116,6 +126,12 @@ vi.mock("@tauri-apps/api/core", () => ({
         if (state.pendingDiagnostics) return state.pendingDiagnostics;
         if (state.diagFails) throw "daemon unavailable";
         return state.diagnostics;
+      case "faillock_status":
+        if (state.faillockFails) throw "daemon unavailable";
+        return state.faillock;
+      case "unlock":
+        if (state.unlockError) throw state.unlockError;
+        return null;
       case "agent_status":
         if (state.agentReads.length) return state.agentReads.shift();
         return state.agentOnline;
@@ -161,6 +177,15 @@ beforeEach(() => {
   state.agentOnline = true;
   state.daemonOnline = true;
   state.diagFails = false;
+  state.faillock = {
+    known: true,
+    locked: false,
+    failures: 0,
+    deny: 3,
+    remainingSeconds: 0,
+  };
+  state.faillockFails = false;
+  state.unlockError = null;
   state.pendingDiagnostics = null;
   state.agentReads = [];
   state.listReads = [];
@@ -1057,6 +1082,117 @@ test("a failed password recheck keeps the warning", async () => {
   );
   expect(document.body.textContent).toContain(
     "The app-lock password is not set",
+  );
+  expect(document.querySelector(".side-foot .gw.warn")).not.toBeNull();
+});
+
+test("a pam_faillock lockout warns in health, general notice, diagnostics, and clears on recheck", async () => {
+  state.faillock = {
+    known: true,
+    locked: true,
+    failures: 3,
+    deny: 3,
+    remainingSeconds: 420,
+  };
+  await render();
+  await vi.waitFor(() =>
+    expect(document.querySelector(".side-foot .gw.warn")?.textContent).toContain(
+      "App-lock account is locked",
+    ),
+  );
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "The app-lock account is locked by pam_faillock",
+    ),
+  );
+  const card = [...document.querySelectorAll(".set.notice")].find((section) =>
+    section.textContent.includes("pam_faillock"),
+  );
+  expect(card.textContent).toContain("sudo faillock --user shisa-lock --reset");
+  expect(card.textContent).toContain("7 minutes");
+
+  state.faillock = {
+    known: true,
+    locked: false,
+    failures: 0,
+    deny: 3,
+    remainingSeconds: 0,
+  };
+  [...card.querySelectorAll("button")]
+    .find((button) => button.textContent === "Check again")
+    .click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).not.toContain(
+      "The app-lock account is locked by pam_faillock",
+    ),
+  );
+  expect(document.querySelector(".side-foot .gw.ok")).not.toBeNull();
+});
+
+test("an authentication failure surfaces the pam_faillock reset command in the banner", async () => {
+  state.listReads.push([
+    ["org.kde.kate", false, ["/usr/bin/kate"], ["/usr/bin/kate"]],
+  ]);
+  await render("zh-CN");
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain("现在认证"),
+  );
+  state.unlockError = "认证没有通过，改动没有生效。";
+  state.faillock = {
+    known: true,
+    locked: true,
+    failures: 3,
+    deny: 3,
+    remainingSeconds: 300,
+  };
+  const unlockBtn = [...document.querySelectorAll("button")].find(
+    (b) => b.textContent.trim() === "现在认证",
+  );
+  unlockBtn.click();
+  await vi.waitFor(() =>
+    expect(document.querySelector(".banner")?.textContent).toContain(
+      "sudo faillock --user shisa-lock --reset",
+    ),
+  );
+  expect(document.querySelector(".banner").textContent).toContain("约 5 分钟");
+});
+
+test("an unknown faillock recheck keeps the warning instead of confirming clearance", async () => {
+  state.faillock = {
+    known: true,
+    locked: true,
+    failures: 3,
+    deny: 3,
+    remainingSeconds: 420,
+  };
+  await render();
+  document.querySelector(".side-foot button.row").click();
+  await vi.waitFor(() =>
+    expect(document.body.textContent).toContain(
+      "The app-lock account is locked by pam_faillock",
+    ),
+  );
+  const card = [...document.querySelectorAll(".set.notice")].find((section) =>
+    section.textContent.includes("pam_faillock"),
+  );
+  state.faillock = {
+    known: false,
+    locked: false,
+    failures: 0,
+    deny: 0,
+    remainingSeconds: 0,
+  };
+  [...card.querySelectorAll("button")]
+    .find((button) => button.textContent === "Check again")
+    .click();
+  await vi.waitFor(() =>
+    expect(document.querySelector(".banner")?.textContent).toContain(
+      "Could not verify pam_faillock status",
+    ),
+  );
+  expect(document.body.textContent).toContain(
+    "The app-lock account is locked by pam_faillock",
   );
   expect(document.querySelector(".side-foot .gw.warn")).not.toBeNull();
 });

@@ -6,8 +6,10 @@
 //! The password flag only says a hash is set. It does not prove that PAM
 //! accepts it, and the CLI never reads the credential files to find out.
 
-use shisa_core::dbus::{DiagRow, ManagerProxyBlocking, WINDOW_BUS_NAME, service_absent};
-use shisa_core::i18n::Language;
+use shisa_core::dbus::{
+    DiagRow, FaillockRow, ManagerProxyBlocking, WINDOW_BUS_NAME, method_absent, service_absent,
+};
+use shisa_core::i18n::{FAILLOCK_RESET_CMD, Language, faillock_remaining_text};
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,9 +20,11 @@ use crate::{shown, text};
 const KWRITECONFIG: &str = "/usr/bin/kwriteconfig6";
 
 /// What the checks found. `daemon` is the `Diagnostics` reply, or the
-/// error text. `agent` is `None` when the session bus could not be asked.
+/// error text. `faillock` is `None` when the daemon is unreachable or predates
+/// `FaillockStatus`. `agent` is `None` when the session bus could not be asked.
 pub(crate) struct Findings {
     pub daemon: Result<DiagRow, DaemonError>,
+    pub faillock: Option<FaillockRow>,
     pub agent: Option<bool>,
     pub editor: bool,
 }
@@ -41,8 +45,10 @@ pub(crate) fn run(language: Language) -> i32 {
 }
 
 pub(crate) fn collect(language: Language) -> Findings {
+    let (daemon, faillock) = read_daemon(language);
     Findings {
-        daemon: read_daemon(language),
+        daemon,
+        faillock,
         agent: agent_running(),
         editor: Path::new(KWRITECONFIG).is_file(),
     }
@@ -59,15 +65,28 @@ pub(crate) fn connect() -> zbus::Result<ManagerProxyBlocking<'static>> {
     ManagerProxyBlocking::new(&conn)
 }
 
-fn read_daemon(language: Language) -> Result<DiagRow, DaemonError> {
-    let manager = connect().map_err(|e| DaemonError::Other(shown(e, language)))?;
-    manager.diagnostics().map_err(|e| {
+fn read_daemon(language: Language) -> (Result<DiagRow, DaemonError>, Option<FaillockRow>) {
+    let manager = match connect() {
+        Ok(manager) => manager,
+        Err(e) => return (Err(DaemonError::Other(shown(e, language))), None),
+    };
+    let diag = manager.diagnostics().map_err(|e| {
         if service_absent(&e) {
             DaemonError::Absent
         } else {
             DaemonError::Other(shown(e, language))
         }
-    })
+    });
+    let faillock = if diag.is_ok() {
+        match manager.faillock_status() {
+            Ok(row) => Some(row),
+            Err(e) if method_absent(&e) => None,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    (diag, faillock)
 }
 
 /// Whether the session agent owns its window name. `None` when there is no
@@ -169,6 +188,25 @@ pub(crate) fn report(
                     Some("sudo passwd shisa-lock"),
                     language,
                 );
+            }
+            if let Some((true, true, failures, deny, remaining_seconds)) = findings.faillock {
+                healthy = false;
+                let remaining = faillock_remaining_text(remaining_seconds, language);
+                let what = match language {
+                    Language::ZhCn if failures > 0 && deny > 0 => format!(
+                        "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{failures}/{deny} 次失败，{remaining}），此时正确密码也会被拒绝"
+                    ),
+                    Language::ZhCn => format!(
+                        "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{remaining}），此时正确密码也会被拒绝"
+                    ),
+                    Language::En if failures > 0 && deny > 0 => format!(
+                        "the app-lock account shisa-lock is locked by pam_faillock ({failures}/{deny} failures, {remaining}), so even the correct password will fail"
+                    ),
+                    Language::En => format!(
+                        "the app-lock account shisa-lock is locked by pam_faillock ({remaining}), so even the correct password will fail"
+                    ),
+                };
+                line(&mut lines, false, what, Some(FAILLOCK_RESET_CMD), language);
             }
             if *config_failed != 0 {
                 healthy = false;
@@ -287,6 +325,7 @@ mod tests {
     fn findings(daemon: Result<DiagRow, DaemonError>, agent: Option<bool>) -> Findings {
         Findings {
             daemon,
+            faillock: Some((true, false, 0, 3, 0)),
             agent,
             editor: true,
         }
@@ -363,5 +402,32 @@ mod tests {
             assert!(healthy, "{lines:#?}");
             assert!(lines.join("\n").contains("libkf6config-bin"), "{lines:#?}");
         }
+    }
+
+    #[test]
+    fn a_faillock_lockout_is_reported_as_a_problem_with_reset_command() {
+        let mut timed = findings(Ok(healthy_daemon()), Some(true));
+        timed.faillock = Some((true, true, 3, 3, 420));
+        for language in [Language::En, Language::ZhCn] {
+            let (lines, healthy) = report(&timed, "1.0.0", language);
+            assert!(!healthy, "{lines:#?}");
+            let all = lines.join("\n");
+            assert!(all.contains("pam_faillock"), "{all}");
+            assert!(all.contains(FAILLOCK_RESET_CMD), "{all}");
+        }
+
+        let mut permanent = findings(Ok(healthy_daemon()), Some(true));
+        permanent.faillock = Some((true, true, 3, 3, -1));
+        let (lines, healthy) = report(&permanent, "1.0.0", Language::ZhCn);
+        assert!(!healthy, "{lines:#?}");
+        assert!(lines.join("\n").contains("需手动解除"), "{lines:#?}");
+
+        let mut unknown = findings(Ok(healthy_daemon()), Some(true));
+        unknown.faillock = Some((false, false, 0, 0, 0));
+        assert!(report(&unknown, "1.0.0", Language::En).1);
+
+        let mut old_daemon = findings(Ok(healthy_daemon()), Some(true));
+        old_daemon.faillock = None;
+        assert!(report(&old_daemon, "1.0.0", Language::En).1);
     }
 }

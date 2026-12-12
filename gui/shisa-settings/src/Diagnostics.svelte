@@ -2,11 +2,12 @@
   // Renders the general page's diagnostics card. The parent reads the daemon,
   // polls it and derives the health state. This component only displays
   // `diag`, which is null when the daemon is too old to answer.
-  import { ago, duration } from "./format.js";
+  import { ago, duration, formatFaillockRemaining } from "./format.js";
   import { plural } from "./i18n.js";
   import { fold } from "./motion.js";
 
-  let { t, lang, diag, onview } = $props();
+  let { t, lang, diag, faillock = null, onview } = $props();
+  const faillockLocked = $derived(Boolean(faillock?.known && faillock?.locked));
 </script>
 
 <section class="set">
@@ -25,6 +26,13 @@
           {/if}
           {#if diag?.failed > 0}
             <span class="sub bad">{t("diag.last.failed", { ago: ago(diag.failed, Date.now(), t) })}</span>
+          {/if}
+          {#if faillockLocked}
+            <span class="sub bad">
+              {t("diag.faillock.locked", {
+                remaining: formatFaillockRemaining(faillock.remainingSeconds, t),
+              })}
+            </span>
           {/if}
         </span>
         <svg class="chev" viewBox="0 0 16 16" aria-hidden="true">
@@ -64,6 +72,18 @@
             <div class="who">
               <div class="name">{t("diag.config")}</div>
               <div class="sub mono">{diag.config}</div>
+            </div>
+          </div>
+        {/if}
+        {#if faillockLocked}
+          <div class="prefrow">
+            <div class="who">
+              <div class="name">{t("diag.faillock.name")}</div>
+              <div class="sub bad">
+                {t("diag.faillock.locked", {
+                  remaining: formatFaillockRemaining(faillock.remainingSeconds, t),
+                })}
+              </div>
             </div>
           </div>
         {/if}

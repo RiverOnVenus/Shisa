@@ -77,6 +77,9 @@ package() {
     install -Dm644 data/shisa-remark.hook "$pkgdir/usr/share/libalpm/hooks/90-shisa-remark.hook"
     install -Dm644 data/io.github.RiverOnVenus.Shisa.desktop \
         "$pkgdir/usr/share/applications/io.github.RiverOnVenus.Shisa.desktop"
+    install -d "$pkgdir/usr/share/kglobalaccel"
+    ln -s /usr/share/applications/io.github.RiverOnVenus.Shisa.desktop \
+        "$pkgdir/usr/share/kglobalaccel/io.github.RiverOnVenus.Shisa.desktop"
 
     install -Dm644 data/icons/shisa.svg \
         "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.RiverOnVenus.Shisa.svg"

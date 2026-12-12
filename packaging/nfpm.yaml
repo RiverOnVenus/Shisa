@@ -69,6 +69,9 @@ contents:
     dst: /usr/share/applications/io.github.RiverOnVenus.Shisa.desktop
     file_info:
       mode: 0644
+  - src: /usr/share/applications/io.github.RiverOnVenus.Shisa.desktop
+    dst: /usr/share/kglobalaccel/io.github.RiverOnVenus.Shisa.desktop
+    type: symlink
 
   - src: data/icons/shisa.svg
     dst: /usr/share/icons/hicolor/scalable/apps/io.github.RiverOnVenus.Shisa.svg

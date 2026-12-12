@@ -61,6 +61,8 @@ budgets are independent.
 
 The system PAM policy controls failure accounting. On systems using `pam_faillock`, incorrect passwords, cancellation, and timeout can count against the separate `shisa-lock` account. The threshold and lockout duration depend on the system. On Arch, `pam_faillock` defaults to `deny=3` and `unlock_time=600`, so an untouched lockout ends after about ten minutes. To clear the count immediately, run `sudo faillock --user shisa-lock --reset`. The reset changes neither the password nor the login account.
 
+`shisad` exposes `FaillockStatus` on the manager D-Bus interface by reading `/etc/security/faillock.conf` and `/var/run/faillock/shisa-lock` (Linux-PAM `struct tally` records, verified on `pam 1.7.3-1`) on its blocking worker pool. If the tally or config file cannot be read or parsed, it reports `known = false` rather than claiming unlocked. `shisa doctor`, `shisa-settings` (health indicator, General notice, Diagnostics, and authentication error banners), `Restore`, `shisa-cli` (`unlock`/`protect`/`unprotect`), and `shisa-agent` (rate-limited desktop notification on launch refusal or tray unlock failure) check this status and show the remaining duration alongside `sudo faillock --user shisa-lock --reset`.
+
 When there is no graphical authentication agent, `shisa unlock <app-id>` can start `/usr/bin/pkttyagent --process <its-pid> --notify-fd <fd>` for terminal authentication. The absolute path keeps a user-writable directory earlier in PATH from supplying the helper, and Arch, Fedora, and Debian install it there. Unlock applies only to protected apps. The ticket cannot authorize a settings change.
 
 ## Verification
