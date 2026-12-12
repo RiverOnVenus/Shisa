@@ -53,6 +53,15 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-12 — 0.1.15 release
+
+- Tag `v0.1.15` points to `b9e8c39`. [Packages workflow run 48959184948](https://github.com/RiverOnVenus/Shisa/actions/runs/48959184948) passed all five jobs: frontend, Arch, Fedora, Debian, and upload.
+- The release attached `shisa-0.1.15-1-x86_64.pkg.tar.zst` (sha256 `891a24e31a781ae2756031200e32602d635c26001541505f96e19b340150f533`), `shisa-0.1.15-1.x86_64.rpm` (`4edb87269d2b36ec71c30766f14d7cf813335ba6218b9b51722c3f1539481f80`), `shisa_0.1.15-1_amd64.deb` (`094dd71201e335f3732b348c89dd5dc62f84c0f142eaa743a2534bd25e3b0bbc`), `SHA256SUMS` (`5a4b3ba4912533f4584691a9c5643558e543acc7d678679f0322284d96ce0f7f`), and `shisa-0.1.15.tar.gz` (`0a88c37cabf82d0e2e418d0824a419fce5745374d8444ac95ba9bc2b5bcab32e`).
+- All three packages passed `sha256sum -c SHA256SUMS`, and the downloaded source archive matched the PKGBUILD checksum.
+- Before publication, the uploaded archive was downloaded again from the draft release and matched the local copy byte for byte. `makepkg` built it including `check()`, and the resulting `0.1.15-1` package installed over `0.1.14-1.1` with 0 altered files out of 78 in `pacman -Qkk`. Both services restarted active, and `shisa doctor` reported shisad 0.1.15 running with four protected apps and four effective paths, the app-lock password set, `shisa-agent` running, and `kwriteconfig6` available.
+- The generated notes list pull requests #103 to #116 and exclude release pull request #117.
+- Not run: live KDE window, tray, and settings checks on 0.1.15, the Fedora and Debian live package checks, `tests/auth.sh`, `tests/settings.sh`, and `tests/gate.sh`. The AUR update was skipped and remains at 0.1.14-1.
+
 ### 2026-12-12 — Pinned restore generations
 
 - A review of the serialized window updates found that a restore invalidated by a lock could still leave a ticket (BP-60). The restore worker ran on its own thread, so it could pass its last currency check, be descheduled, and call `Unlock` only after the action loop's lock had completed. The daemon captured the generation when the call arrived, which was the one the lock had just created, so the answer was accepted and the `StateChanged` that followed showed the window again.

@@ -19,7 +19,7 @@ install=shisa.install
 # The release tarball is built by make-source.sh from tag v$pkgver.
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 # prepare-build.sh or release.sh fills this from the source archive.
-sha256sums=('9206213f97ff537f9ecfc55b4f7f9d93724b0e727b8ab45f177ee00e71916d47')
+sha256sums=('0a88c37cabf82d0e2e418d0824a419fce5745374d8444ac95ba9bc2b5bcab32e')
 
 prepare() {
     cd "$pkgname-$pkgver" || return 1
