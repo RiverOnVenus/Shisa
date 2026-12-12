@@ -53,6 +53,16 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-12 — Pinned restore generations
+
+- A review of the serialized window updates found that a restore invalidated by a lock could still leave a ticket (BP-60). The restore worker ran on its own thread, so it could pass its last currency check, be descheduled, and call `Unlock` only after the action loop's lock had completed. The daemon captured the generation when the call arrived, which was the one the lock had just created, so the answer was accepted and the `StateChanged` that followed showed the window again.
+- `Unhide` now returns the user and app generations read under the same state lock as its ticket check, and the agent and the settings window's restore panel pass them to `UnlockIfCurrent` instead of `Unlock`. The daemon compares the pin with the current generation under the commit mutex a lock takes and refuses a stale request without a prompt. The agent's lock invalidation runs before its daemon lock call, so a restore that reads a post-lock generation has already been invalidated locally, and one that reads the older generation is refused when it registers. `Unlock` keeps capturing at arrival, which is correct for `shisa unlock` and the settings window because their intent is the call itself.
+- `a_restore_pinned_before_a_lock_cannot_register_after_it` covers the stale refusal and the acceptance of generations read after the lock. With the pin check removed, the stale call registers and the test hangs waiting for an answer it never gets.
+- `cargo fmt --all -- --check` (including the settings shell and `fuzz` manifests), `cargo test --workspace --locked` (105 `shisa-agent`, 22 `shisa-cli`, 79 `shisa-core`, 6 `config_properties`, 1 `file_properties`, 146 `shisad`, 13 `bus`, 10 `config_owner`, and 2 `policy` tests passed, with one agent test and the virtual KWin test ignored), and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `tests/docs.sh` resolved 114 rows, `tests/meta.sh` passed 84 checks with 147 local links and 38 anchors, and the KWin script passed 48 Node tests. The settings frontend passed 61 Vitest tests.
+- The opt-in virtual KWin test passed in 13.00 seconds against the fake daemon, which now implements `UnlockIfCurrent`, so cancellation, foreground restoration, and ticket reuse still work through the new method.
+- The settings shell passed its formatting check, `cargo check`, and 9 tests.
+- Not run: a live tray click racing a lock, `tests/auth.sh`, `tests/settings.sh`, `tests/gate.sh`, the package builds, and a live Plasma window check.
+
 ### 2026-12-05 — Repository instruction ablation
 
 Nine fresh checkouts ran the same restore-panel task with identical non-text
@@ -62,11 +72,11 @@ notes were removed. The six hidden stress checks, original frontend suite,
 and build supplied eight of ten points. A separate post-hoc stress suite
 did not enter the scores.
 
-| Bundle | Scores | Median | Median cumulative input tokens |
-| --- | --- | ---: | ---: |
-| A, full | 10, 10, 10 | 10 | 219,241 |
-| B, domain | 10, 10, 10 | 10 | 103,908 |
-| C, minimal | 10, 9, 10 | 10 | 93,927 |
+| Bundle     | Scores     | Median | Median cumulative input tokens |
+| ---------- | ---------- | -----: | -----------------------------: |
+| A, full    | 10, 10, 10 |     10 |                        219,241 |
+| B, domain  | 10, 10, 10 |     10 |                        103,908 |
+| C, minimal | 10, 9, 10  |     10 |                         93,927 |
 
 The preregistered two-point improvement rule selected C. All runs received
 their root instructions in the prompt. Tool traces distinguished files
@@ -91,6 +101,7 @@ and distribution packages were outside this run.
 - The real agent in virtual KWin 6.8.3 received the activation of a concealed Wayland test window. The fake daemon held the authorization open while the window was concealed. Cancelling left both the main window and its dialog hidden. A new activation followed by approval brought the main window to the foreground and restored notification settings. With a valid ticket the window returned without another `Unlock`. The session bus refused `RestoreActivatedWindow` from a non-KWin sender. The same test with the previous agent timed out waiting for `Unlock`.
 - Workspace tests passed 349 checks with the virtual KWin test run separately. All 43 KWin script tests and the Qt syntax check passed. The settings frontend passed 10 Node tests and 49 Vitest tests. Formatting, Clippy with warnings denied, `tests/docs.sh`, and `tests/meta.sh` passed. The coalescing test caught all three targeted mutations.
 - The `0.1.14-1.1` worktree package installed over `0.1.14-1`, with 0 altered files out of 76 in `pacman -Qkk`. `shisad` and `shisa-agent` restarted active, and `shisa doctor` reported both services, the password, four protected apps, four effective paths, and `kwriteconfig6` as normal. The user confirmed that clicking a protected app's own tray icon prompted through the real KDE polkit agent and restored the window.
+
 ### 2026-12-05 — Recent launch decisions in feedback reports
 
 - `cargo test --workspace --locked` passed 348 tests in 23 suites, with 1 ignored. Workspace formatting and Clippy with warnings denied passed. `tests/docs.sh` resolved 117 check names, and `tests/meta.sh` passed 83 checks. The updated issue form also passed a separate YAML parse.
@@ -105,6 +116,7 @@ and distribution packages were outside this run.
 - The worktree CLI wrote an English report at the default path and a Chinese report at a path supplied with `-o` on Arch Plasma Wayland. Both files were mode 0600 and had every section, with 235 system journal lines and 196 user journal lines from the current boot. Fixed-string searches for the local username, home path, and hostname found no matches.
 - With both bus addresses unavailable and a fake `journalctl`, the Chinese `doctor` section matched the standalone output after redaction. The report exited 0 with both logs marked missing and printed the manual sudo hint without calling sudo. An existing destination returned 1 and kept its contents. A new destination was mode 0600 under umask 0777.
 - Not run: Fedora and Debian live package queries, privileged daemon scripts, and frontend or virtual KWin suites.
+
 ### 2026-12-05 — 0.1.14 release
 
 - Tag `v0.1.14` points to `5ba4193`. [Packages workflow run 47467864854](https://github.com/RiverOnVenus/Shisa/actions/runs/47467864854) passed all five jobs: frontend, Arch, Fedora, Debian, and upload.

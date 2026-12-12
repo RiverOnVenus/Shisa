@@ -101,16 +101,16 @@ impl FakeManager {
         )
     }
 
-    fn unhide(&self, app: &str) -> bool {
+    fn unhide(&self, app: &str) -> (bool, (u64, u64)) {
         let mut state = self.state.lock().unwrap();
-        if !state.ticket {
-            return false;
+        let restored = state.ticket;
+        if restored {
+            state.allowed.push(app.to_string());
         }
-        state.allowed.push(app.to_string());
-        true
+        (restored, (0, 0))
     }
 
-    async fn unlock(&self, app: &str) -> zbus::fdo::Result<()> {
+    async fn unlock_if_current(&self, app: &str, _seen: (u64, u64)) -> zbus::fdo::Result<()> {
         let (reply, decision) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();

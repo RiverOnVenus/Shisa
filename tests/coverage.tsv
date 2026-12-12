@@ -112,3 +112,4 @@ BP-56	rust	flatpak_nondefault_selection_is_flagged flatpak_system_selection_skip
 BP-57	rust	mixed_notification_settings_report_partial_coverage the_dnd_hint_follows_a_lock_that_hid_something
 BP-58	rust	flatpak_user_deployments_follow_the_xdg_data_home
 BP-59	js	gui/shisa-settings/tests/Restore.test.js:a settings error during the restore refresh stays visible
+BP-60	rust	a_restore_pinned_before_a_lock_cannot_register_after_it

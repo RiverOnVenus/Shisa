@@ -247,6 +247,10 @@ const ERROR_TEXT: &[(&str, &str)] = &[
         "锁定发生在这个认证完成之前，应用仍然处于锁定状态。",
     ),
     (
+        "locked before the authorization started",
+        "锁定发生在这个认证开始之前，应用仍然处于锁定状态。",
+    ),
+    (
         "settings locked",
         "设置已上锁，关闭并重新打开 Shisa 设置后再试。",
     ),

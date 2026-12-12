@@ -1308,7 +1308,9 @@ fn maybe_notify_faillock(
 
 /// Show one hidden app again from the tray. A valid ticket from the last
 /// authentication is enough, so the desktop's polkit box only appears once
-/// the grace period has run out.
+/// the grace period has run out. The unlock pins the lock generations the
+/// ticket check read, so a lock that invalidates this restore after that
+/// check still refuses the ticket instead of granting the one it revoked.
 fn unlock(
     request: &RestoreRequest,
     backend: &SharedBackend,
@@ -1324,18 +1326,15 @@ fn unlock(
         if !request.is_current() {
             return Ok(false);
         }
-        match manager.unhide(app) {
-            Ok(true) => {
-                info!(app, "window permission restored from its current ticket");
-                return Ok(false);
-            }
-            Ok(false) => {}
-            Err(e) => return Err(e),
+        let (restored, generations) = manager.unhide(app)?;
+        if restored {
+            info!(app, "window permission restored from its current ticket");
+            return Ok(false);
         }
         if !request.is_current() {
             return Ok(false);
         }
-        manager.unlock(app)?;
+        manager.unlock_if_current(app, generations)?;
         Ok(true)
     })();
     if !request.is_current() {

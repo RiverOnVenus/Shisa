@@ -886,9 +886,12 @@ async fn restore_hidden(bus: State<'_, Bus>, links: State<'_, Links>, app_id: St
         .map_err(err)?
         .contains(&app_id)
     {
-        let restored = manager.unhide(&app_id).await.map_err(err)?;
+        let (restored, generations) = manager.unhide(&app_id).await.map_err(err)?;
         if !restored {
-            manager.unlock(&app_id).await.map_err(err)?;
+            manager
+                .unlock_if_current(&app_id, generations)
+                .await
+                .map_err(err)?;
         }
     }
     agent.restore_window(&app_id).await.map_err(err)
