@@ -142,7 +142,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         return null;
       case "lock":
         return {
-          summary: "启动已上锁，已收起 2/2 个受保护窗口",
+          summary: "已锁定，已隐藏 2/2 个受保护窗口",
           waitForInventory: true,
         };
       default:
@@ -251,7 +251,7 @@ test("a global lock shows the shell's summary in the window language", async () 
   lockButton().click();
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain(
-      "启动已上锁，已收起 2/2 个受保护窗口",
+      "已锁定，已隐藏 2/2 个受保护窗口",
     ),
   );
   expect(calls).toContainEqual(["lock", { appId: "", language: "zh-CN" }]);
@@ -507,7 +507,7 @@ test("undo confirms once and can be retried after a failure", async () => {
     expect(document.body.textContent).toContain(`${undoChanges}?`),
   );
   expect(document.body.textContent).toContain(
-    "Turns off notification hiding and muting for all apps and restores the notification settings still managed by Shisa.",
+    "Turns off notification hiding for all apps and restores the notification settings still managed by Shisa.",
   );
   expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
     false,
@@ -542,17 +542,21 @@ test("the undo action is disabled when hiding is off and there are no changes", 
   state.notificationStatus = { undoPending: false, restorePhase: "none" };
   await render("zh-CN");
   document.querySelector(".side-foot button.row").click();
-  await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("没有需要撤销的改动"),
-  );
-  const button = [...document.querySelectorAll("button")].find(
-    (element) => element.textContent.trim() === "撤销改动",
-  );
+  const button = await vi.waitFor(() => {
+    const found = [...document.querySelectorAll("button")].find(
+      (element) => element.textContent.trim() === "撤销改动",
+    );
+    expect(found).toBeDefined();
+    return found;
+  });
   expect(button.disabled).toBe(true);
   expect(
     document.querySelector('[aria-labelledby="file-changes-title"] code')
       ?.textContent,
   ).toBe("$XDG_CONFIG_HOME/plasmanotifyrc");
+  expect(
+    document.querySelector('[aria-labelledby="file-changes-title"] .feedback'),
+  ).toBeNull();
 });
 
 test("the file row shows the affected app count separately", async () => {
@@ -641,25 +645,16 @@ test.each([
   },
 );
 
-test("file changes help explains undo even when there are no changes", async () => {
-  await render("zh-CN");
-  document.querySelector(".side-foot button.row").click();
-  const help = await vi.waitFor(() => {
-    const popup = document.getElementById("help-file-changes");
-    expect(popup?.hidden).toBe(true);
-    return popup;
+test("every-time grace period relock help does not claim authorization stays", async () => {
+  state.configReads.push([0, false, true, 60]);
+  await render();
+  const relockPopup = await vi.waitFor(() => {
+    const node = document.getElementById("help-relock");
+    expect(node).not.toBeNull();
+    return node;
   });
-  const trigger = document.querySelector('[aria-controls="help-file-changes"]');
-  trigger.click();
-  await vi.waitFor(() => expect(help.hidden).toBe(false));
-  expect(help.textContent).toContain("撤销会关闭相关功能");
-  trigger.dispatchEvent(
-    new KeyboardEvent("keydown", { bubbles: true, key: "Escape" }),
-  );
-  await vi.waitFor(() => expect(help.hidden).toBe(true));
-  expect(calls.some(([command]) => command === "undo_file_changes")).toBe(
-    false,
-  );
+  expect(relockPopup.textContent).toContain("asks for authentication");
+  expect(relockPopup.textContent).not.toContain("Restore without a password");
 });
 
 test("a marking failure shows without opening the diagnostics fold", async () => {
@@ -831,11 +826,9 @@ test("the notification control selects Off, With windows, or Always", async () =
   );
   await vi.waitFor(() => expect(pressed("With windows")).toBe("true"));
   await vi.waitFor(() => expect(helpButton()).not.toBeNull());
-  expect(document.querySelector(".notification-pref .sub").textContent).toContain(
-    "Recognized by Plasma",
-  );
+  expect(document.querySelector(".notification-pref .sub")).toBeNull();
   expect(document.body.textContent).toContain(
-    "Hidden only while the windows are hidden",
+    "Applies only while the windows are hidden.",
   );
 
   button("Always").click();
@@ -848,7 +841,7 @@ test("the notification control selects Off, With windows, or Always", async () =
   await vi.waitFor(() => expect(pressed("Always")).toBe("true"));
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain(
-      "Hidden even while the windows are visible",
+      "Applies even while the windows are visible.",
     ),
   );
 

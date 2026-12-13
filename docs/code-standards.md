@@ -42,6 +42,15 @@ judgment. Each rule names evidence a reviewer can check.
   documentation, source, or a focused probe. Record versions when behavior is
   version-dependent.
 
+## User interface
+
+- Make UI design self-evident. Omit any text that is optional or adds no
+  information. Every word kept in the interface must convey concrete
+  information or guide the user's action.
+  **Check:** Review every new or changed label, subtitle, helper text, and
+  empty state against its surrounding controls. Remove copy that only repeats a
+  heading, control label, or obvious state.
+
 ## Tests and verification
 
 - A regression test must fail on the old behavior for the reported reason and

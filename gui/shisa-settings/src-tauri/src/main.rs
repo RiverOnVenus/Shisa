@@ -1102,7 +1102,7 @@ mod tests {
         use shisa_core::dbus::{LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL};
 
         let full = LockResult::from_reply(&(LOCK_CONFIRMED, 7, 2, 2, Vec::new()), Language::ZhCn);
-        assert_eq!(full.summary, "启动已上锁，已收起 2/2 个受保护窗口");
+        assert_eq!(full.summary, "已锁定，已隐藏 2/2 个受保护窗口");
         assert!(full.wait_for_inventory);
 
         for report in [

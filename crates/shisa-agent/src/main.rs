@@ -1117,17 +1117,17 @@ fn lock_notification(
         (_, Disabled, Language::En) => Some(
             "Consider Do Not Disturb to silence popups. New notifications still appear in history.",
         ),
-        (_, Partial, Language::ZhCn) => Some(
-            "仅部分受保护应用开启了通知隐藏或静音。勿扰期间，这些应用的新通知仍会出现在通知历史中。",
-        ),
+        (_, Partial, Language::ZhCn) => {
+            Some("仅部分受保护应用已开启通知隐藏。开启勿扰时，已开启应用的新通知仍会进入通知历史。")
+        }
         (_, Partial, Language::En) => Some(
-            "Only some protected apps have notification hiding or muting enabled. During Do Not Disturb, their new notifications still appear in history.",
+            "Only some protected apps have notification hiding enabled. During Do Not Disturb, notifications from those apps still appear in history.",
         ),
         (_, Unconfirmed, Language::ZhCn) => {
-            Some("未能确认通知隐藏或静音状态。受保护应用的通知可能仍然可见。")
+            Some("未能确认通知隐藏状态，受保护应用的通知可能仍然可见。")
         }
         (_, Unconfirmed, Language::En) => Some(
-            "Notification hiding or muting could not be confirmed. Protected apps’ notifications may still be visible.",
+            "Notification hiding could not be confirmed. Protected apps’ notifications may still be visible.",
         ),
     };
     LockNotification {
@@ -1222,10 +1222,8 @@ fn hint_relock_once() {
             return;
         }
         let message = match i18n::current() {
-            Language::ZhCn => "窗口失焦后已自动隐藏。左键点击 Shisa 托盘图标可以打开恢复面板。",
-            Language::En => {
-                "The window was hidden after losing focus. Left-click the Shisa tray icon to open the restore panel."
-            }
+            Language::ZhCn => "窗口失焦后已隐藏，左键托盘图标可恢复。",
+            Language::En => "Window hidden on focus loss. Left-click the tray icon to restore.",
         };
         if !notify(message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON) {
             RELOCK_HINTED.store(false, Ordering::Relaxed);
@@ -1810,8 +1808,8 @@ mod tests {
         };
         let description = tray.tool_tip().description;
         assert!(description.contains("已隐藏 3 个窗口"));
-        assert!(description.contains("其中 1 个应用可免密还原"));
-        assert!(description.contains("另有 1 个应用可在宽限期内免密启动"));
+        assert!(description.contains("其中 1 个应用可免密恢复"));
+        assert!(description.contains("另有 1 个应用处于免密期"));
         tray.ticketed = Some(TicketCounts {
             hidden: 0,
             total: 0,
@@ -1825,7 +1823,7 @@ mod tests {
         assert!(
             tray.tool_tip()
                 .description
-                .contains("2 apps can restore without the app-lock password")
+                .contains("2 apps can restore without a password")
         );
     }
 
@@ -1836,16 +1834,12 @@ mod tests {
             hidden: 0,
             total: 1,
         });
-        assert!(
-            tray.tool_tip()
-                .description
-                .contains("1 个应用可在宽限期内免密启动")
-        );
+        assert!(tray.tool_tip().description.contains("1 个应用处于免密期"));
         tray.language = Language::En;
         assert!(
             tray.tool_tip()
                 .description
-                .contains("1 app can launch without the app-lock password")
+                .contains("1 app in grace period")
         );
         tray.ticketed = None;
         assert!(
@@ -1871,7 +1865,7 @@ mod tests {
         };
         let description = tray.tool_tip().description;
         assert!(description.contains("已隐藏 2 个窗口"));
-        assert!(description.contains("还原凭证状态未确认"));
+        assert!(description.contains("恢复凭证状态未确认"));
         assert!(!description.contains("恢复需要应用锁密码"));
         tray.language = Language::En;
         let description = tray.tool_tip().description;
@@ -2187,7 +2181,7 @@ mod tests {
                 || true
             )
             .summary,
-            "启动已上锁，已收起 2/2 个受保护窗口"
+            "已锁定，已隐藏 2/2 个受保护窗口"
         );
         assert_eq!(
             lock_notification(
@@ -2231,7 +2225,7 @@ mod tests {
         use notifications::Coverage::*;
         let full = lock_report(1, Ok(report(2, 2, &[])));
         let text = |coverage| lock_notification(&full, Language::ZhCn, coverage, || true);
-        assert!(text(Disabled).summary.contains("已收起 2"));
+        assert!(text(Disabled).summary.contains("已隐藏 2"));
         assert!(text(Disabled).hint.unwrap().contains("可开启勿扰"));
         assert!(text(Partial).hint.unwrap().contains("通知历史"));
         assert!(text(Unconfirmed).hint.unwrap().contains("可能仍然可见"));

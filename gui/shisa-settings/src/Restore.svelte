@@ -455,19 +455,23 @@
       {#if !rows.length}
       <div class="blank" in:fade={{ duration: motionMs(160) }}>
         {#if !error}
-          <div class="blank-name">{t("restore.empty")}</div>
-          <div class="blank-sub">
-            {hasProtected === false ? t("restore.empty.none") : t("restore.empty.sub")}
-          </div>
+          {#if notice === t("restore.restored")}
+            <div class="blank-name">{notice}</div>
+          {:else}
+            <div class="blank-name">{t("restore.empty")}</div>
+            <div class="blank-sub">
+              {hasProtected === false ? t("restore.empty.none") : t("restore.empty.sub")}
+            </div>
+            {#if notice}<div class="blank-sub">{notice}</div>{/if}
+          {/if}
         {/if}
-        {#if notice}<div class="blank-sub">{notice}</div>{/if}
         <div class="blank-actions">
           <button class="text action" onclick={openSettings}>{t("restore.openSettings")}</button>
           {#if hasProtected !== false}
             <button
               class="text"
               disabled={busyLock || hasProtected !== true}
-              title={hasProtected === true ? t("restore.lockAllHint") : t("daemon.offline")}
+              title={hasProtected !== true ? t("daemon.offline") : undefined}
               onclick={lockAll}
             >{t("restore.lockAll")}</button>
           {/if}
@@ -475,7 +479,9 @@
       </div>
       {:else}
       <section class="set" in:fade={{ duration: motionMs(160) }}>
-        <div class="label">{t("restore.windows", { count: total })}</div>
+        {#if rows.length > 1}
+          <div class="label">{t("restore.windows", { count: total })}</div>
+        {/if}
         <div class="list">
           {#each rows as row (row.id)}
             <button

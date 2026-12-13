@@ -78,7 +78,7 @@ proptest! {
         let description = tray.tool_tip().description;
         match language {
             Language::ZhCn => {
-                prop_assert!(description.contains("还原凭证状态未确认"));
+                prop_assert!(description.contains("恢复凭证状态未确认"));
                 prop_assert!(!description.contains("恢复需要应用锁密码"));
             }
             Language::En => {
