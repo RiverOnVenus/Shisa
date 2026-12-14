@@ -24,7 +24,6 @@ const zh = {
   "filters.protected": "受保护",
   "filters.unlocked": "已认证",
   "sidebar.search": "搜索应用",
-  "sidebar.group": "应用",
   "sidebar.empty.match": "没有匹配的应用",
   "sidebar.empty.none": "没有可显示的应用",
   "sidebar.empty.clear": "清除筛选",
@@ -63,21 +62,21 @@ const zh = {
   "top.close": "关闭",
 
   "busy.auth": "等待认证…",
-  "busy.lock": "正在上锁…",
+  "busy.lock": "正在锁定…",
 
   "password.name": "还没设置应用锁密码",
   "password.sub":
-    "受保护的应用要输入应用锁密码，这个密码还没设，现在所有认证都会失败。请管理员在终端运行",
-  "password.after": "，完成后点「重新检查」。",
+    "未设置前所有认证都会失败。在终端运行",
+  "password.after": "，完成后点击「重新检查」。",
   "password.recheck": "重新检查",
   "password.ready": "应用锁密码已设置。",
   "password.missing": "应用锁密码仍未设置。",
   "faillock.name": "应用锁账号已被 pam_faillock 锁定",
   "faillock.sub.counts":
-    "连续 {failures}/{deny} 次认证失败、取消或超时触发了系统锁定（{remaining}）。锁定期间即使输入正确密码也会失败。在终端运行",
+    "连续 {failures}/{deny} 次认证失败（含取消或超时），{remaining}。锁定期间输入正确密码也会失败。运行",
   "faillock.sub.generic":
-    "认证失败、取消或超时触发了系统锁定（{remaining}）。锁定期间即使输入正确密码也会失败。在终端运行",
-  "faillock.after": " 可立即解除，完成后点「重新检查」。",
+    "多次认证失败（含取消或超时），{remaining}。锁定期间输入正确密码也会失败。运行",
+  "faillock.after": " 可立即解除，完成后点击「重新检查」。",
   "faillock.recheck": "重新检查",
   "faillock.cleared": "pam_faillock 锁定已解除。",
   "faillock.stillLocked": "应用锁账号仍处于 pam_faillock 锁定状态。",
@@ -89,7 +88,7 @@ const zh = {
     "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{failures}/{deny} 次失败，{remaining}），即使密码正确也会失败。运行 {cmd} 解除。",
   "faillock.banner.generic":
     "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{remaining}），即使密码正确也会失败。运行 {cmd} 解除。",
-  "version.name": "shisad 与设置程序设计版本不一致",
+  "version.name": "shisad 与设置程序版本不一致",
   "version.sub":
     "shisad {daemon}，设置程序 {app}。升级后请运行 sudo systemctl restart shisad.service，并运行 systemctl --user restart shisa-agent.service。",
 
@@ -98,22 +97,19 @@ const zh = {
   "general.clear.note": "开启后，锁屏也会隐藏受保护窗口。",
   "general.clipboard.name": "锁定时清理剪贴板",
   "general.clipboard.note":
-    "点「锁定受保护应用」时清空当前剪贴板和 Klipper 历史，避免借用者直接粘贴。仅在 Plasma 的 Klipper 运行时生效。",
+    "全局锁定时清空剪贴板与 Klipper 历史（需运行 Plasma Klipper）。",
   "general.timeout.name": "认证超时",
   "general.timeout.note":
-    "超时会拒绝启动。Arch 默认连续 3 次认证失败（可含取消与超时）会暂停应用锁约 10 分钟，不影响登录。使用 pam_faillock 时可运行",
-  "general.timeout.after": "。",
+    "超时将拒绝启动并计入失败次数，连续失败可能触发 pam_faillock 临时锁定（不影响系统登录）。",
   "general.timeout.unit": "秒 · 5 到 85",
   "general.custom": "自定义",
   "general.language.name": "语言",
   "fileChanges.title": "文件改动",
-  "fileChanges.help": "撤销会关闭相关功能，并恢复仍由 Shisa 管理的设置。",
   "fileChanges.notifications.name": "隐藏通知",
   "fileChanges.notifications.count": "涉及 {count} 个应用",
   "fileChanges.notifications.effects":
-    "关闭所有应用的通知隐藏和静音，并恢复仍由 Shisa 管理的通知设置。",
+    "关闭所有应用的通知隐藏，并恢复仍由 Shisa 管理的通知设置。",
   "fileChanges.action": "撤销改动",
-  "fileChanges.empty": "没有需要撤销的改动。",
   "fileChanges.conflict": "上次撤销中断后文件又发生了变化。当前文件已保留。",
   "fileChanges.restored": "已撤销 Shisa 的改动。",
   "fileChanges.error": "未能完成撤销。请稍后重试。",
@@ -133,22 +129,19 @@ const zh = {
     "上一次配置没有读出或解析（{ago}），仍在用旧的保护策略。",
   "diag.config": "配置文件",
   "diag.faillock.name": "pam_faillock 状态",
-  "diag.faillock.locked":
-    "已锁定（{remaining}），运行 sudo faillock --user shisa-lock --reset 解除。",
-  "diag.unavailable": "当前守护进程不提供诊断信息，装上新版 shisad 后可用。",
+  "diag.faillock.locked": "已锁定（{remaining}）",
+  "diag.unavailable": "当前 shisad 版本不提供诊断信息，升级后可用。",
   "settings.empty.match": "没有匹配的设置",
   "settings.empty.clear": "清除搜索",
   "settings.loading": "正在读取设置…",
 
-  "activity.title": "最近启动",
   "activity.all": "全部",
   "activity.denied": "只看拒绝",
   "activity.summary":
-    "本次运行 {requests} 次启动，{allowed} 次放行，{denied} 次拒绝。记录只保存在 shisad 的内存里，重启后清空。",
-  "activity.note.old": "当前守护进程不提供活动记录，装上新版 shisad 后可用。",
+    "本次运行 {requests} 次启动（{allowed} 放行，{denied} 拒绝），重启后清空。",
+  "activity.note.old": "当前 shisad 版本不提供启动记录，升级后可用。",
   "activity.note.offline": "应用锁没有响应，等它恢复后这一页会自动更新。",
-  "activity.empty.none":
-    "还没有启动记录。打开一个受保护的应用，它的裁决会出现在这里。",
+  "activity.empty.none": "暂无启动记录，打开受保护应用后将显示在此。",
   "activity.empty.denied": "没有拒绝的记录。",
   "activity.open": "打开这个应用的页面",
 
@@ -162,28 +155,23 @@ const zh = {
   "app.inactive.count": "{count} 条保护路径未生效，启动拦截不完整。",
   "app.grace.name": "免密时长",
   "app.relock.name": "失焦后隐藏",
-  "app.relock.help": "窗口失焦后隐藏，应用认证仍然保留。",
-  "app.relock.warn": "免密时长内可直接恢复。借出前请先锁定受保护应用。",
-  "app.relock.note": "可从恢复面板或应用自己的托盘图标恢复窗口。",
-  "app.relock.authOnly": "免密时长为「每次认证」时，恢复窗口需要重新认证。",
+  "app.relock.help": "仅隐藏窗口，免密期内可从恢复面板或应用托盘免密恢复。",
+  "app.relock.warn": "借出设备前请先锁定受保护应用。",
+  "app.relock.authOnly": "仅隐藏窗口。当前为「每次认证」，恢复时需重新输入密码。",
   "app.notifications.name": "隐藏通知",
   "app.notifications.mode.off": "不隐藏",
   "app.notifications.mode.withWindows": "随窗口",
   "app.notifications.mode.always": "始终",
-  "app.notifications.recognized": "Plasma 已识别",
   "app.notifications.unconfirmed": "尚未确认可匹配，通知可能无法隐藏",
-  "app.notifications.help": "控制 Plasma 匹配到此应用的通知弹窗、通知历史和任务栏角标。",
-  "app.notifications.note.withWindows":
-    "只在窗口被隐藏时隐藏，窗口恢复后通知会重新出现。",
-  "app.notifications.note.always":
-    "窗口可见时也隐藏，通知不会弹出、不会进入历史，也不显示角标。",
+  "app.notifications.help": "隐藏 Plasma 匹配到此应用的通知弹窗、通知历史和任务栏角标。",
+  "app.notifications.note.withWindows": "仅在窗口隐藏期间生效，恢复后重新显示。",
+  "app.notifications.note.always": "窗口可见时也持续隐藏。",
   "app.notifications.warn": "勿扰模式下，新通知仍会进入通知历史。",
   "app.advanced": "高级设置与保护范围",
   "app.customRelock": "自定义失焦时长",
   "app.autostart.name": "自启动",
-  "app.autostart.sub": "放行后，登录 30 秒内的自启动免认证。",
-  "app.autostart.warn":
-    "单元名同账号可以伪造，只在你信任自己登录后的前 30 秒时使用。",
+  "app.autostart.sub": "登录 30 秒内自启动免认证。",
+  "app.autostart.warn": "同账号进程可伪造单元名，仅在信任该时段时开启。",
   "app.autostart.prompt": "要求认证",
   "app.autostart.allow": "放行",
   "app.path.inactive":
@@ -195,8 +183,6 @@ const zh = {
   "app.coverage.name": "保护范围",
   "app.paths.name": "启动入口",
   "app.paths.noneEffective": "当前没有路径在生效。",
-  "app.windows.note":
-    "锁定受保护应用时会隐藏窗口并收回认证。同账号的程序可以绕过窗口隐藏。",
   "app.coverage.empty": "没有从 desktop 文件解析到可保护的入口。",
   "app.none": "选择左侧的应用",
   "app.addPath.absolute": "保护路径要写绝对路径，例如 /usr/bin/程序。",
@@ -205,11 +191,11 @@ const zh = {
   "toast.authorized": "{app} 已认证",
 
   "restore.windows": "{count} 个窗口",
-  "restore.ticketed": "点击恢复，不需要密码 · {count} 个窗口",
-  "restore.auth": "点击恢复，需要应用锁密码 · {count} 个窗口",
+  "restore.ticketed": "免密 · {count} 个窗口",
+  "restore.auth": "需密码 · {count} 个窗口",
   "restore.loading": "正在查找窗口…",
   "restore.empty": "没有隐藏的窗口",
-  "restore.empty.sub": "这里只列出受保护的应用。窗口在锁屏或失焦隐藏后出现。",
+  "restore.empty.sub": "锁屏或失焦隐藏的受保护窗口会显示在此。",
   "restore.empty.none": "还没有受保护的应用。",
   "restore.agentMissing": "会话代理没有运行",
   "restore.agentMissing.sub":
@@ -217,16 +203,15 @@ const zh = {
   "restore.retry": "重试",
   "restore.openSettings": "打开设置",
   "restore.settings": "设置",
-  "restore.lockAll": "立即锁定",
-  "restore.lockAllHint": "只锁定受保护的应用，未受保护的应用不受影响。",
-  "restore.restored": "已恢复，窗口马上回来。",
+  "restore.lockAll": "锁定受保护应用",
+  "restore.restored": "已恢复",
   "restore.waiting": "正在恢复…",
   "restore.refusals": "上次锁定后有 {count} 次被拒绝的访问：{apps}",
   "restore.refusals.noApps": "上次锁定后有 {count} 次被拒绝的访问",
   "restore.refusals.more": "{apps} 等 {count} 个应用",
   "restore.error.read": "无法读取隐藏窗口。",
   "restore.error.restore": "无法恢复窗口，请重试。",
-  "restore.error.lock": "无法上锁，请重试。",
+  "restore.error.lock": "无法锁定，请重试。",
   "restore.error.settings": "无法打开设置。",
 
   "grace.every": "每次认证",
@@ -279,7 +264,6 @@ const en = {
   "filters.protected": "Protected",
   "filters.unlocked": "Authorized",
   "sidebar.search": "Search apps",
-  "sidebar.group": "Apps",
   "sidebar.empty.match": "No matching apps",
   "sidebar.empty.none": "No apps to show",
   "sidebar.empty.clear": "Clear filters",
@@ -299,8 +283,7 @@ const en = {
   "health.password": "App-lock password is not set",
   "health.faillock": "App-lock account is locked",
   "health.version": "shisad version differs",
-  "health.hint.password":
-    "Set the app-lock password: translate passwd shisa-lock",
+  "health.hint.password": "Set the app-lock password: sudo passwd shisa-lock",
   "health.hint.faillock":
     "The app-lock account is locked by pam_faillock. Run sudo faillock --user shisa-lock --reset to clear it.",
   "health.hint.version":
@@ -324,18 +307,17 @@ const en = {
   "busy.lock": "Locking…",
 
   "password.name": "The app-lock password is not set",
-  "password.sub":
-    "Protected apps ask for the app-lock password, which has not been set, so every authentication will fail. Ask an administrator to run",
+  "password.sub": "All authentications fail until set. Run",
   "password.after": " in a terminal, then choose Check again.",
   "password.recheck": "Check again",
   "password.ready": "The app-lock password is set.",
   "password.missing": "The app-lock password is still not set.",
   "faillock.name": "The app-lock account is locked by pam_faillock",
   "faillock.sub.counts":
-    "Locked after {failures}/{deny} authentication failures, cancellations, or timeouts ({remaining}). Even the correct password will fail until it clears. Run",
+    "Locked after {failures}/{deny} failures, cancellations, or timeouts ({remaining}). Even the correct password fails until cleared. Run",
   "faillock.sub.generic":
-    "Locked after repeated authentication failures, cancellations, or timeouts ({remaining}). Even the correct password will fail until it clears. Run",
-  "faillock.after": " in a terminal to clear it now, then choose Check again.",
+    "Locked after repeated failures, cancellations, or timeouts ({remaining}). Even the correct password fails until cleared. Run",
+  "faillock.after": " to clear it now, then choose Check again.",
   "faillock.recheck": "Check again",
   "faillock.cleared": "The pam_faillock lockout has cleared.",
   "faillock.stillLocked": "The app-lock account is still locked by pam_faillock.",
@@ -359,23 +341,19 @@ const en = {
     "Screen lock also hides protected windows when enabled.",
   "general.clipboard.name": "Clear clipboard on lock",
   "general.clipboard.note":
-    "Lock protected apps clears the current clipboard and Klipper history, so whoever borrows the desktop cannot paste them. Applies when Plasma's Klipper is running.",
+    "Clears the clipboard and Klipper history on global lock. Requires Plasma's Klipper.",
   "general.timeout.name": "Authentication timeout",
   "general.timeout.note":
-    "A timeout refuses the launch. On Arch, the default is a 10-minute app-lock pause after three failures, which can include cancellations and timeouts. Login is unaffected. With pam_faillock, clear the pause by running",
-  "general.timeout.after": ".",
+    "A timeout refuses the launch and counts as a failure. Repeated failures can trigger a pam_faillock lockout (login is unaffected).",
   "general.timeout.unit": "seconds · 5 to 85",
   "general.custom": "Custom",
   "general.language.name": "Language",
   "fileChanges.title": "File changes",
-  "fileChanges.help":
-    "Undo turns off the affected features and restores settings still managed by Shisa.",
   "fileChanges.notifications.name": "Notification hiding",
   "fileChanges.notifications.count": "Affects {count} app|Affects {count} apps",
   "fileChanges.notifications.effects":
-    "Turns off notification hiding and muting for all apps and restores the notification settings still managed by Shisa.",
+    "Turns off notification hiding for all apps and restores the notification settings still managed by Shisa.",
   "fileChanges.action": "Undo changes",
-  "fileChanges.empty": "There are no changes to undo.",
   "fileChanges.conflict":
     "The file changed after an interrupted restore. The current file was kept.",
   "fileChanges.restored": "Shisa's changes have been undone.",
@@ -397,25 +375,23 @@ const en = {
     "The last configuration could not be read or parsed, {ago}. The previous policy is still in effect.",
   "diag.config": "Configuration file",
   "diag.faillock.name": "pam_faillock status",
-  "diag.faillock.locked":
-    "Locked ({remaining}). Clear with: sudo faillock --user shisa-lock --reset",
+  "diag.faillock.locked": "Locked ({remaining})",
   "diag.unavailable":
-    "This daemon does not provide diagnostics. Install a newer shisad to see them.",
+    "This shisad version does not provide diagnostics. Upgrade to view them.",
   "settings.empty.match": "No matching settings",
   "settings.empty.clear": "Clear search",
   "settings.loading": "Reading settings…",
 
-  "activity.title": "Recent launches",
   "activity.all": "All",
   "activity.denied": "Refusals only",
   "activity.summary":
-    "This run: {requests} {launchWord}, {allowed} allowed, {denied} refused. Records live only in shisad's memory and are cleared by a restart.",
+    "This run: {requests} {launchWord} ({allowed} allowed, {denied} refused). Cleared on restart.",
   "activity.note.old":
-    "This daemon does not provide launch records. Install a newer shisad to see them.",
+    "This shisad version does not provide launch records. Upgrade to view them.",
   "activity.note.offline":
     "The app lock is not responding. This page updates automatically when it returns.",
   "activity.empty.none":
-    "No launches yet. Open a protected app and its decision appears here.",
+    "No launches yet. Open a protected app to see its decision here.",
   "activity.empty.denied": "No refusals.",
   "activity.open": "Open this app's page",
 
@@ -432,34 +408,30 @@ const en = {
   "app.grace.name": "Grace period",
   "app.relock.name": "Hide when focus is lost",
   "app.relock.help":
-    "Hides the window when it loses focus and keeps the app authorization.",
-  "app.relock.warn":
-    "Restore without a password during the grace period. Lock protected apps before lending your desktop.",
-  "app.relock.note":
-    "Restore from the restore panel or the app’s own tray icon.",
+    "Hides the window only. Restore without a password from the restore panel or the app’s tray icon during the grace period.",
+  "app.relock.warn": "Lock protected apps before lending your desktop.",
   "app.relock.authOnly":
-    "With an Every time grace period, restoring the window asks for authentication.",
+    "Hides the window only. With an Every time grace period, restoring asks for authentication.",
   "app.notifications.name": "Notification hiding",
   "app.notifications.mode.off": "Off",
   "app.notifications.mode.withWindows": "With windows",
   "app.notifications.mode.always": "Always",
-  "app.notifications.recognized": "Recognized by Plasma",
-  "app.notifications.unconfirmed": "Matching unconfirmed. Notifications may remain visible.",
+  "app.notifications.unconfirmed":
+    "Matching unconfirmed. Notifications may remain visible.",
   "app.notifications.help":
-    "Controls popups, history entries and taskbar badges for notifications Plasma matches to this app.",
+    "Hides Plasma popups, history entries, and taskbar badges matched to this app.",
   "app.notifications.note.withWindows":
-    "Hidden only while the windows are hidden. They reappear when the windows are restored.",
-  "app.notifications.note.always":
-    "Hidden even while the windows are visible. No popup, no history entry and no badge.",
+    "Applies only while the windows are hidden.",
+  "app.notifications.note.always": "Applies even while the windows are visible.",
   "app.notifications.warn":
-    "Notifications that arrive during Do Not Disturb still appear in the history.",
+    "Notifications arriving during Do Not Disturb still appear in history.",
   "app.advanced": "Advanced settings and coverage",
   "app.customRelock": "Custom focus-loss delay",
   "app.autostart.name": "Autostart",
   "app.autostart.sub":
-    "A launch from the autostart unit within 30 seconds of login is allowed without a prompt.",
+    "Allows autostart launches within 30 seconds of login without a prompt.",
   "app.autostart.warn":
-    "The unit name can be forged by the same account. Use this only if you trust the first 30 seconds after your login.",
+    "Same-account processes can forge the unit name. Enable only if you trust that window.",
   "app.autostart.prompt": "Ask for authentication",
   "app.autostart.allow": "Allow",
   "app.path.inactive":
@@ -471,8 +443,6 @@ const en = {
   "app.coverage.name": "Protection coverage",
   "app.paths.name": "Launch paths",
   "app.paths.noneEffective": "No path is in effect right now.",
-  "app.windows.note":
-    "Lock protected apps hides windows and revokes authorization. Programs under the same account can bypass window hiding.",
   "app.coverage.empty":
     "No protectable entry was resolved from the desktop file.",
   "app.none": "Select an app on the left",
@@ -484,13 +454,13 @@ const en = {
 
   "restore.windows": "{count} window|{count} windows",
   "restore.ticketed":
-    "Click to restore without a password · {count} window|Click to restore without a password · {count} windows",
+    "No password · {count} window|No password · {count} windows",
   "restore.auth":
-    "Click to restore, asks for the app-lock password · {count} window|Click to restore, asks for the app-lock password · {count} windows",
+    "Password required · {count} window|Password required · {count} windows",
   "restore.loading": "Looking for windows…",
   "restore.empty": "No hidden windows",
   "restore.empty.sub":
-    "Only protected apps appear here. Their windows show up after a lock or a focus-loss hide.",
+    "Protected windows hidden on lock or focus loss appear here.",
   "restore.empty.none": "No apps are protected yet.",
   "restore.agentMissing": "The session agent is not running",
   "restore.agentMissing.sub":
@@ -498,10 +468,8 @@ const en = {
   "restore.retry": "Retry",
   "restore.openSettings": "Open settings",
   "restore.settings": "Settings",
-  "restore.lockAll": "Lock now",
-  "restore.lockAllHint":
-    "Only protected apps are locked. Unprotected apps are unaffected.",
-  "restore.restored": "Restored. The window is coming back.",
+  "restore.lockAll": "Lock protected apps",
+  "restore.restored": "Restored.",
   "restore.waiting": "Restoring…",
   "restore.refusals":
     "{count} refused attempt since last lock: {apps}|{count} refused attempts since last lock: {apps}",

@@ -29,7 +29,7 @@ fn help_lines(language: Language) -> Vec<String> {
             "  shisa doctor             检查服务、密码和配置，并给出修复命令".into(),
             "  shisa report [-o <path>]  收集脱敏后的诊断信息、日志和最近启动记录".into(),
             "  shisa lock [<app-id>]    收回全部或一个应用的认证".into(),
-            "  shisa unlock <app-id>    现在认证一个应用，宽限期内启动不再询问".into(),
+            "  shisa unlock <app-id>    现在认证一个应用，免密时长内启动不再询问".into(),
             "  shisa protect <app-id>   保护一个应用（需要应用锁密码）".into(),
             "  shisa unprotect <app-id> 取消保护".into(),
             "  shisa resolve <app-id>   查看 desktop 文件解析出的启动入口".into(),
@@ -929,7 +929,7 @@ mod tests {
             };
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 2, vec![]), Language::ZhCn),
-            "启动已上锁，已收起 2/2 个受保护窗口"
+            "已锁定，已隐藏 2/2 个受保护窗口"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 1, 1, vec![]), Language::En),
@@ -947,19 +947,19 @@ mod tests {
         );
         assert_eq!(
             lock_report_text(&report(LOCK_NO_LAYER, 0, 0, vec![]), Language::ZhCn),
-            "启动已上锁，本桌面没有窗口层，未能收起窗口"
+            "已锁定，本桌面没有窗口层，未能隐藏窗口"
         );
         assert_eq!(
             lock_report_text(&report(99, 0, 0, vec![]), Language::ZhCn),
-            "启动已上锁，窗口状态未确认"
+            "已锁定，窗口状态未确认"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_PARTIAL, 2, 1, vec![]), Language::ZhCn),
-            "启动已上锁，窗口状态未确认"
+            "已锁定，窗口状态未确认"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 1, vec![]), Language::ZhCn),
-            "启动已上锁，窗口状态未确认"
+            "已锁定，窗口状态未确认"
         );
     }
 }

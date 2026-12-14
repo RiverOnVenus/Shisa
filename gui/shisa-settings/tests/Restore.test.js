@@ -183,10 +183,9 @@ test("restoring the last window confirms before the panel closes", async () => {
   await render();
   document.querySelector(".row").click();
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain(
-      "Restored. The window is coming back.",
-    ),
+    expect(document.body.textContent).toContain("Restored."),
   );
+  expect(document.body.textContent).not.toContain("No hidden windows");
   // Enter was just used to restore. The safe focus target is the close
   // button, not the empty state's lock action.
   await vi.waitFor(() =>
@@ -296,7 +295,7 @@ test("locking during the last restore confirmation keeps the lock result visible
     document.querySelector(".row").click();
     await vi.advanceTimersByTimeAsync(0);
     const lock = document.querySelector(".blank-actions button:last-child");
-    expect(lock.textContent.trim()).toBe("Lock now");
+    expect(lock.textContent.trim()).toBe("Lock protected apps");
     lock.click();
     await vi.advanceTimersByTimeAsync(600);
     expect(document.body.textContent).toContain("Lock applied.");
@@ -327,17 +326,15 @@ test("the empty panel explains that only protected apps appear", async () => {
   await render();
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain(
-      "Only protected apps appear here.",
+      "Protected windows hidden on lock or focus loss appear here.",
     ),
   );
   const buttons = [...document.querySelectorAll(".blank-actions button")];
   expect(buttons.map((button) => button.textContent.trim())).toEqual([
     "Open settings",
-    "Lock now",
+    "Lock protected apps",
   ]);
-  expect(buttons[1].getAttribute("title")).toBe(
-    "Only protected apps are locked. Unprotected apps are unaffected.",
-  );
+  expect(buttons[1].getAttribute("title")).toBeNull();
   // A stray Enter after the panel opens must not lock the desktop.
   await vi.waitFor(() =>
     expect(document.activeElement?.textContent.trim()).toBe("Open settings"),
@@ -366,7 +363,7 @@ test("the restore panel shows the shell's lock summary", async () => {
   state.hidden = {};
   await render();
   const lockButton = () => document.querySelector(".blank-actions button:last-child");
-  await vi.waitFor(() => expect(lockButton()?.textContent.trim()).toBe("Lock now"));
+  await vi.waitFor(() => expect(lockButton()?.textContent.trim()).toBe("Lock protected apps"));
   lockButton().click();
   await vi.waitFor(() =>
     expect(document.body.textContent).toContain(

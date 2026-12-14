@@ -68,7 +68,7 @@ impl Tray for TrayState {
         };
         if let Some(last_lock) = &self.last_lock {
             description.push_str(&match self.language {
-                Language::ZhCn => format!("\n上次上锁：{last_lock}"),
+                Language::ZhCn => format!("\n上次锁定：{last_lock}"),
                 Language::En => format!("\nLast lock: {last_lock}"),
             });
         }
@@ -82,21 +82,19 @@ impl Tray for TrayState {
         let hidden = self.hidden_count();
         if hidden > 0 {
             description.push_str(&match (hidden, self.language) {
-                (1, Language::ZhCn) => "\nShisa 已隐藏 1 个窗口".to_string(),
-                (hidden, Language::ZhCn) => format!("\nShisa 已隐藏 {hidden} 个窗口"),
-                (1, Language::En) => "\nShisa hid 1 window".to_string(),
-                (hidden, Language::En) => format!("\nShisa hid {hidden} windows"),
+                (1, Language::ZhCn) => "\n已隐藏 1 个窗口".to_string(),
+                (hidden, Language::ZhCn) => format!("\n已隐藏 {hidden} 个窗口"),
+                (1, Language::En) => "\n1 hidden window".to_string(),
+                (hidden, Language::En) => format!("\n{hidden} hidden windows"),
             });
             match self.ticketed {
                 Some(counts) if counts.hidden > 0 => {
                     description.push_str(&match (counts.hidden, self.language) {
-                        (1, Language::ZhCn) => "\n其中 1 个应用可免密还原".to_string(),
-                        (counts, Language::ZhCn) => format!("\n其中 {counts} 个应用可免密还原"),
-                        (1, Language::En) => {
-                            "\n1 app can restore without the app-lock password".to_string()
-                        }
+                        (1, Language::ZhCn) => "\n其中 1 个应用可免密恢复".to_string(),
+                        (counts, Language::ZhCn) => format!("\n其中 {counts} 个应用可免密恢复"),
+                        (1, Language::En) => "\n1 app can restore without a password".to_string(),
                         (counts, Language::En) => {
-                            format!("\n{counts} apps can restore without the app-lock password")
+                            format!("\n{counts} apps can restore without a password")
                         }
                     });
                 }
@@ -113,7 +111,7 @@ impl Tray for TrayState {
                 None => {
                     description.push_str(text(
                         self.language,
-                        "\n还原凭证状态未确认",
+                        "\n恢复凭证状态未确认",
                         "\nThe restore ticket state is unconfirmed",
                     ));
                 }
@@ -122,20 +120,13 @@ impl Tray for TrayState {
                 let others = counts.total.saturating_sub(counts.hidden);
                 if others > 0 {
                     description.push_str(&match (others, self.language) {
-                        (1, Language::ZhCn) => {
-                            "\n另有 1 个应用可在宽限期内免密启动".to_string()
-                        }
+                        (1, Language::ZhCn) => "\n另有 1 个应用处于免密期".to_string(),
                         (others, Language::ZhCn) => {
-                            format!("\n另有 {others} 个应用可在宽限期内免密启动")
+                            format!("\n另有 {others} 个应用处于免密期")
                         }
-                        (1, Language::En) => {
-                            "\n1 more app can launch without the app-lock password in its grace period"
-                                .to_string()
-                        }
+                        (1, Language::En) => "\n1 more app in grace period".to_string(),
                         (others, Language::En) => {
-                            format!(
-                                "\n{others} more apps can launch without the app-lock password in their grace period"
-                            )
+                            format!("\n{others} more apps in grace period")
                         }
                     });
                 }
@@ -144,20 +135,13 @@ impl Tray for TrayState {
             match self.ticketed {
                 Some(counts) if counts.total > 0 => {
                     description.push_str(&match (counts.total, self.language) {
-                        (1, Language::ZhCn) => {
-                            "\n1 个应用可在宽限期内免密启动".to_string()
-                        }
+                        (1, Language::ZhCn) => "\n1 个应用处于免密期".to_string(),
                         (counts, Language::ZhCn) => {
-                            format!("\n{counts} 个应用可在宽限期内免密启动")
+                            format!("\n{counts} 个应用处于免密期")
                         }
-                        (1, Language::En) => {
-                            "\n1 app can launch without the app-lock password in its grace period"
-                                .to_string()
-                        }
+                        (1, Language::En) => "\n1 app in grace period".to_string(),
                         (counts, Language::En) => {
-                            format!(
-                                "\n{counts} apps can launch without the app-lock password in their grace period"
-                            )
+                            format!("\n{counts} apps in grace period")
                         }
                     });
                 }

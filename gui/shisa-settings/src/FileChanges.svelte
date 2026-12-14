@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { onMount, tick } from "svelte";
 
-  let { t, help, card = $bindable() } = $props();
+  let { t, card = $bindable() } = $props();
   let status = $state(null);
   let confirming = $state(false);
   let working = $state(false);
@@ -90,10 +90,7 @@
 
 <section class="set" aria-labelledby="file-changes-title" bind:this={card}>
   <header class="change-header">
-    <div class="name-line">
-      <h2 id="file-changes-title">{t("fileChanges.title")}</h2>
-      {@render help("file-changes", t("fileChanges.title"), [t("fileChanges.help")])}
-    </div>
+    <h2 id="file-changes-title">{t("fileChanges.title")}</h2>
     <button
       class="text action"
       bind:this={actionButton}
@@ -117,8 +114,8 @@
     </ul>
     {#if status?.restorePhase === "conflict"}
       <div class="feedback bad" role="status">{t("fileChanges.conflict")}</div>
-    {:else if status && !status.undoPending}
-      <div class="feedback" role="status">{restored ? t("fileChanges.restored") : t("fileChanges.empty")}</div>
+    {:else if restored && status && !status.undoPending}
+      <div class="feedback" role="status">{t("fileChanges.restored")}</div>
     {/if}
     {#if actionError || statusError}
       <div class="feedback bad" role="status" title={actionError || statusError}>{t("fileChanges.error")}</div>
@@ -142,10 +139,6 @@
 </section>
 
 <style>
-  section {
-    margin-bottom: 12px;
-  }
-
   .change-header {
     display: flex;
     align-items: center;

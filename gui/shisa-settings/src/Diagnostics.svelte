@@ -27,13 +27,6 @@
           {#if diag?.failed > 0}
             <span class="sub bad">{t("diag.last.failed", { ago: ago(diag.failed, Date.now(), t) })}</span>
           {/if}
-          {#if faillockLocked}
-            <span class="sub bad">
-              {t("diag.faillock.locked", {
-                remaining: formatFaillockRemaining(faillock.remainingSeconds, t),
-              })}
-            </span>
-          {/if}
         </span>
         <svg class="chev" viewBox="0 0 16 16" aria-hidden="true">
           <path d="m4 6 4 4 4-4" />

@@ -274,9 +274,11 @@
     // with the cards the daemon fills in. Comparisons ignore case so an
     // English query matches a capitalised label.
     const cards = [
-      languageCard,
-      notificationCard,
-      ...(settingsRoot?.querySelectorAll(".set") ?? []),
+      ...new Set([
+        languageCard,
+        notificationCard,
+        ...(settingsRoot?.querySelectorAll(".set") ?? []),
+      ]),
     ].filter(Boolean);
     if (!cards.length) return;
     const needle = settingsQuery.trim().toLowerCase();
@@ -1218,7 +1220,6 @@
         {/each}
       </div>
 
-      <div class="nav-gl">{t("sidebar.group")}</div>
       <ul class="list">
         {#each visible as app (app.id)}
           <li
@@ -1426,7 +1427,6 @@
             </div>
           </div>
         </section>
-        <FileChanges {t} {help} bind:card={notificationCard} />
         {#if globalReady}
           <div bind:this={settingsRoot} in:fade={{ duration: motionMs(160) }}>
           <section class="set">
@@ -1473,10 +1473,6 @@
                     <span class="name" id="timeout-label">{t("general.timeout.name")}</span>
                     {@render help("timeout", t("general.timeout.name"), [
                       t("general.timeout.note"),
-                      {
-                        code: `sudo faillock --user ${adminUser} --reset`,
-                        after: t("general.timeout.after"),
-                      },
                     ])}
                   </div>
                 </div>
@@ -1495,6 +1491,7 @@
               </div>
             </div>
           </section>
+          <FileChanges {t} bind:card={notificationCard} />
           <Diagnostics {t} {lang} {diag} {faillock} onview={selectActivity} />
           </div>
           <div class="empty set-none" hidden>
@@ -1516,40 +1513,41 @@
               <span class="sk sk-pill"></span>
             </div>
           </div>
+          <FileChanges {t} bind:card={notificationCard} />
         {/if}
       {:else if page === "activity"}
-        <div class="act-head">
-          <div class="label">{t("activity.title")}</div>
-          <div class="segs">
-            <button
-              class="opt"
-              class:on={activityFilter === "all"}
-              aria-pressed={activityFilter === "all"}
-              onclick={() => (activityFilter = "all")}
-            >{t("activity.all")}</button>
-            <button
-              class="opt"
-              class:on={activityFilter === "denied"}
-              aria-pressed={activityFilter === "denied"}
-              onclick={() => (activityFilter = "denied")}
-            >{t("activity.denied")}</button>
-          </div>
-        </div>
         {#if activityNote}
           <div class="empty">{activityNote}</div>
         {:else}
-          <p class="act-summary">
-            {t("activity.summary", {
-              requests: activityCounts.requests,
-              allowed: activityCounts.allowed,
-              denied: activityCounts.denied,
-              launchWord: plural(lang, activityCounts.requests, "launch", "launches"),
-            })}
-          </p>
+          <div class="act-head">
+            <p class="act-summary">
+              {t("activity.summary", {
+                requests: activityCounts.requests,
+                allowed: activityCounts.allowed,
+                denied: activityCounts.denied,
+                launchWord: plural(lang, activityCounts.requests, "launch", "launches"),
+              })}
+            </p>
+            <div class="segs">
+              <button
+                class="opt"
+                class:on={activityFilter === "all"}
+                aria-pressed={activityFilter === "all"}
+                onclick={() => (activityFilter = "all")}
+              >{t("activity.all")}</button>
+              <button
+                class="opt"
+                class:on={activityFilter === "denied"}
+                aria-pressed={activityFilter === "denied"}
+                onclick={() => (activityFilter = "denied")}
+              >{t("activity.denied")}</button>
+            </div>
+          </div>
           <section class="set">
           <div class="list">
             {#each activityRows as row (row.id)}
               {@const openable = apps.some((app) => app.id === row.app)}
+              {@const selfEvident = ["granted", "asked", "denied"].includes(row.kind)}
               <button
                 type="button"
                 class="prefrow"
@@ -1569,7 +1567,13 @@
                   <div class="name">{nameOf(row.app)}<span class="when">{ago(row.at, Date.now(), t)}</span></div>
                   <div class="sub">{detail(row, Date.now(), t)}</div>
                 </div>
-                <span class="outcome {outcomeClass(row.kind)}">{kindText(row.kind, t)}<span class="why">{reasonText(row.kind, t)}</span></span>
+                <span class="outcome {outcomeClass(row.kind)}">
+                  {#if selfEvident}
+                    {reasonText(row.kind, t)}
+                  {:else}
+                    {kindText(row.kind, t)}<span class="why">{reasonText(row.kind, t)}</span>
+                  {/if}
+                </span>
               </button>
             {:else}
               <div class="prefrow">
@@ -1659,8 +1663,8 @@
                       {#if config.relock > 0}
                         {@render help("relock", t("app.relock.name"),
                           config.grace > 0
-                            ? [t("app.relock.help"), t("app.relock.warn"), t("app.relock.note")]
-                            : [t("app.relock.help"), t("app.relock.authOnly")]
+                            ? [t("app.relock.help"), t("app.relock.warn")]
+                            : [t("app.relock.authOnly")]
                         )}
                       {/if}
                     </div>
@@ -1692,11 +1696,9 @@
                           ])}
                         {/if}
                       </div>
-                      <div class="sub" class:warn={!config.notifications.recognized}>
-                        {t(config.notifications.recognized
-                          ? "app.notifications.recognized"
-                          : "app.notifications.unconfirmed")}
-                      </div>
+                      {#if !config.notifications.recognized}
+                        <div class="sub warn">{t("app.notifications.unconfirmed")}</div>
+                      {/if}
                     </div>
                     <div class="segs">
                       {#each [["off", "app.notifications.mode.off"], ["with_windows", "app.notifications.mode.withWindows"], ["always", "app.notifications.mode.always"]] as [mode, key]}
@@ -1764,26 +1766,20 @@
                       <button
                         class="text danger"
                         disabled={(current.paths ?? []).length <= 1}
+                        title={(current.paths ?? []).length <= 1 ? t("app.path.keep") : undefined}
                         onclick={() => removePath(path)}
                       >{t("common.remove")}</button>
                     </div>
                   {/each}
                   <div class="prefrow">
                     <div class="who">
-                      {#if (current.paths ?? []).length === 1}
-                        <div class="sub">{t("app.path.keep")}</div>
-                      {:else if (current.paths ?? []).length === 0}
+                      {#if (current.paths ?? []).length === 0}
                         <div class="sub">{t("app.path.none")}</div>
                       {/if}
                       <div class="add">
                         <input class="words" placeholder={t("app.path.placeholder")} bind:value={newPath} />
                         <button class="text action" onclick={addPath} disabled={!newPath.trim()}>{t("common.add")}</button>
                       </div>
-                    </div>
-                  </div>
-                  <div class="prefrow">
-                    <div class="who">
-                      <div class="sub">{t("app.windows.note")}</div>
                     </div>
                   </div>
                 {/if}

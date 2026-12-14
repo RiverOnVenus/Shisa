@@ -252,15 +252,18 @@ const ERROR_TEXT: &[(&str, &str)] = &[
     ),
     (
         "settings locked",
-        "设置已上锁，关闭并重新打开 Shisa 设置后再试。",
+        "设置已锁定，关闭并重新打开 Shisa 设置后再试。",
     ),
     ("cannot start authentication", "无法启动认证，请稍后再试。"),
     ("polkit unavailable", "认证服务不可用，请稍后再试。"),
     ("polkit error", "认证服务出错了，请稍后再试。"),
-    ("grace_seconds must be at most", "宽限期超过了允许的上限。"),
+    (
+        "grace_seconds must be at most",
+        "免密时长超过了允许的上限。",
+    ),
     (
         "prompt_timeout_seconds must be between",
-        "认证框等待上限要在 5 到 85 秒之间。",
+        "认证超时须在 5 到 85 秒之间。",
     ),
     (
         "relock_after_unfocus_seconds must be at most",
@@ -314,18 +317,18 @@ const ERROR_TEXT: &[(&str, &str)] = &[
 pub fn lock_report_text(report: &LockReport, language: Language) -> String {
     let (_, _, matched, hidden, missed) = report;
     match (lock_status(report), language) {
-        (LOCK_NO_LAYER, Language::ZhCn) => "启动已上锁，本桌面没有窗口层，未能收起窗口".into(),
+        (LOCK_NO_LAYER, Language::ZhCn) => "已锁定，本桌面没有窗口层，未能隐藏窗口".into(),
         (LOCK_NO_LAYER, Language::En) => {
             "Lock applied. This desktop has no window layer, so windows were not hidden".into()
         }
         (LOCK_CONFIRMED, Language::ZhCn) if *matched == 0 => {
-            "启动已上锁，当前桌面没有匹配的受保护窗口".into()
+            "已锁定，当前桌面没有匹配的受保护窗口".into()
         }
         (LOCK_CONFIRMED, Language::En) if *matched == 0 => {
             "Lock applied. No protected window matched on this desktop".into()
         }
         (status @ (LOCK_CONFIRMED | LOCK_PARTIAL), Language::ZhCn) => {
-            let mut summary = format!("启动已上锁，已收起 {hidden}/{matched} 个受保护窗口");
+            let mut summary = format!("已锁定，已隐藏 {hidden}/{matched} 个受保护窗口");
             if status == LOCK_PARTIAL {
                 summary.push_str("，未确认：");
                 summary.push_str(&missed_names(missed, language, &Env::current()));
@@ -341,7 +344,7 @@ pub fn lock_report_text(report: &LockReport, language: Language) -> String {
             }
             summary
         }
-        (_, Language::ZhCn) => "启动已上锁，窗口状态未确认".into(),
+        (_, Language::ZhCn) => "已锁定，窗口状态未确认".into(),
         (_, Language::En) => "Lock applied, but the window state was not confirmed".into(),
     }
 }
