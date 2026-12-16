@@ -38,7 +38,7 @@ judgment. Each rule names evidence a reviewer can check.
   change edits a persisted file.
 - Use names and types that make invalid states and ownership boundaries clear.
   Follow the surrounding module's established naming and error conventions.
-- Verify behavior owned by KWin, polkit, systemd, PAM, or Tauri from primary
+- Verify behavior owned by KWin, polkit, systemd, PAM, or GPUI from primary
   documentation, source, or a focused probe. Record versions when behavior is
   version-dependent.
 

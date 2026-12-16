@@ -8,7 +8,7 @@ set -u
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SHISAD="$HERE/target/release/shisad"
-SETTINGS="$HERE/gui/shisa-settings/src-tauri/target/release/shisa-settings"
+SETTINGS="$HERE/target/release/shisa-settings"
 W="${TMPDIR:-$HOME/.cache/agent-scratch}/shisa-settings-manual"
 ME="$(id -un)"
 unset DBUS_SYSTEM_BUS_ADDRESS

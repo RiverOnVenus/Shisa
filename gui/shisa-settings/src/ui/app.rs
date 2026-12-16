@@ -1,0 +1,729 @@
+use super::components::*;
+use super::file_changes::FileChangesCard;
+use crate::assets::*;
+use crate::backend::SettingsBackend;
+use crate::format::*;
+use crate::i18n::{LANGUAGES, plural, t, t_args};
+use crate::icons::ResolvedIcon;
+use crate::state::*;
+use crate::theme::*;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use shisa_core::i18n::Language;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+mod controls;
+mod detail;
+mod general;
+mod layout;
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Search,
+    SettingsSearch,
+    Grace,
+    Relock,
+    DefaultGrace,
+    Timeout,
+    Path,
+}
+
+enum Change {
+    Protect(bool),
+    Grace(u64),
+    Relock(u64),
+    Autostart(bool),
+    Notifications(NotificationMode),
+    Paths(Vec<String>),
+    DefaultGrace(u64),
+    Clear(bool),
+    Clipboard(bool),
+    Timeout(u64),
+    LockAll,
+    Revoke,
+    Unlock,
+}
+
+#[derive(Default)]
+struct Reads {
+    apps: Option<Task<()>>,
+    agent: Option<Task<()>>,
+    selection: Option<Task<()>>,
+    global: Option<Task<()>>,
+    diagnostics: Option<Task<()>>,
+    faillock: Option<Task<()>>,
+    activity: Option<Task<()>>,
+}
+
+pub struct SettingsView {
+    backend: Arc<dyn SettingsBackend>,
+    lang: Language,
+    page: SettingsPage,
+    apps: Vec<AppEntry>,
+    apps_ready: bool,
+    icons: HashMap<String, Option<ResolvedIcon>>,
+    icon_size: u32,
+    filter: SidebarFilter,
+    selected: Option<String>,
+    roving: Option<String>,
+    list_focus: FocusHandle,
+    sidebar_scroll: ScrollHandle,
+    scroll: ScrollHandle,
+    config: AppConfigState,
+    resolved: Option<Vec<String>>,
+    notes: Vec<String>,
+    advanced: bool,
+    custom_grace: bool,
+    global: Option<GlobalConfigState>,
+    custom_default: bool,
+    files: Option<Entity<FileChangesCard>>,
+    diag_open: bool,
+    diag: Option<DiagInfo>,
+    faillock: Option<FaillockStatus>,
+    daemon: bool,
+    agent: bool,
+    activity: Vec<LaunchEntry>,
+    counts: ActivityCounts,
+    activity_error: bool,
+    activity_filter: ActivityFilter,
+    fresh: HashSet<u64>,
+    hint: Option<&'static str>,
+    pinned: bool,
+    search: Entity<InputState>,
+    settings_search: Entity<InputState>,
+    grace: Entity<InputState>,
+    relock: Entity<InputState>,
+    default_grace: Entity<InputState>,
+    timeout: Entity<InputState>,
+    path: Entity<InputState>,
+    error: String,
+    toast: String,
+    busy: bool,
+    reloading_change: bool,
+    busy_label: Option<&'static str>,
+    reads: Reads,
+    busy_timer: Option<Task<()>>,
+    toast_timer: Option<Task<()>>,
+    fresh_timer: Option<Task<()>>,
+    _poll: Task<()>,
+    _live: Task<()>,
+}
+
+impl SettingsView {
+    pub fn new(
+        backend: Arc<dyn SettingsBackend>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let lang = backend.ui_language();
+        window.set_window_title(&t(lang, "app.title"));
+        let mut input = |field, key: &str| {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, key)));
+            cx.subscribe_in(
+                &state,
+                window,
+                move |view, state, event: &InputEvent, window, cx| {
+                    view.input_event(field, state, event, window, cx);
+                },
+            )
+            .detach();
+            state
+        };
+        let mut view = Self {
+            backend,
+            lang,
+            search: input(Field::Search, "sidebar.search"),
+            settings_search: input(Field::SettingsSearch, "top.search"),
+            grace: input(Field::Grace, ""),
+            relock: input(Field::Relock, ""),
+            default_grace: input(Field::DefaultGrace, ""),
+            timeout: input(Field::Timeout, ""),
+            path: input(Field::Path, "app.path.placeholder"),
+            page: SettingsPage::App,
+            apps: Vec::new(),
+            apps_ready: false,
+            icons: HashMap::new(),
+            icon_size: 0,
+            filter: SidebarFilter::All,
+            selected: None,
+            roving: None,
+            list_focus: cx.focus_handle().tab_stop(true),
+            sidebar_scroll: ScrollHandle::new(),
+            scroll: ScrollHandle::new(),
+            config: AppConfigState::default(),
+            resolved: None,
+            notes: Vec::new(),
+            advanced: false,
+            custom_grace: false,
+            global: None,
+            custom_default: false,
+            files: None,
+            diag_open: false,
+            diag: None,
+            faillock: None,
+            daemon: false,
+            agent: false,
+            activity: Vec::new(),
+            counts: ActivityCounts::default(),
+            activity_error: false,
+            activity_filter: ActivityFilter::All,
+            fresh: HashSet::new(),
+            hint: None,
+            pinned: false,
+            error: String::new(),
+            toast: String::new(),
+            busy: false,
+            reloading_change: false,
+            busy_label: None,
+            reads: Reads::default(),
+            busy_timer: None,
+            toast_timer: None,
+            fresh_timer: None,
+            _poll: cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(10))
+                        .await;
+                    if this
+                        .update_in(cx, |view, window, cx| {
+                            view.poll(window, cx);
+                            if view.page == SettingsPage::App {
+                                view.load_activity(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }),
+            _live: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(800))
+                        .await;
+                    if this
+                        .update(cx, |view, cx| {
+                            if view.page == SettingsPage::Activity && view.reads.activity.is_none()
+                            {
+                                view.load_activity(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }),
+        };
+        cx.observe_window_activation(window, |view, window, cx| {
+            if window.is_window_active() {
+                view.poll(window, cx);
+            } else {
+                view.hide_hint(cx);
+            }
+        })
+        .detach();
+        view.poll(window, cx);
+        view.diagnostics(false, cx);
+        view.check_faillock(false, cx);
+        view
+    }
+
+    fn current(&self) -> Option<&AppEntry> {
+        self.apps
+            .iter()
+            .find(|app| Some(&app.id) == self.selected.as_ref())
+    }
+
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let backend = self.backend.clone();
+        self.reads.agent = Some(cx.spawn(async move |this, cx| {
+            let online = backend.agent_status().await.unwrap_or(false);
+            let _ = this.update(cx, |view, cx| {
+                view.agent = online;
+                cx.notify();
+            });
+        }));
+        self.refresh(self.apps.is_empty(), window, cx);
+    }
+
+    fn refresh(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.apps = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = if full {
+                let (installed, protected) =
+                    futures_util::join!(backend.list_installed(), backend.list_apps());
+                installed.and_then(|rows| protected.map(|list| merge_apps(rows, &list)))
+            } else {
+                let protected = backend.list_apps().await;
+                let Some(mut rows) = this.read_with(cx, |view, _| view.apps.clone()).ok() else {
+                    return;
+                };
+                match protected {
+                    Ok(list) if apply_protection(&mut rows, &list).is_empty() => Ok(rows),
+                    Ok(list) => backend
+                        .list_installed()
+                        .await
+                        .map(|rows| merge_apps(rows, &list)),
+                    Err(err) => Err(err),
+                }
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.reads.apps = None;
+                view.finish_reload();
+                view.daemon = result.is_ok();
+                view.apps_ready = true;
+                cx.notify();
+                let rows = match result {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        if full && view.error.is_empty() {
+                            view.error = err
+                        }
+                        return;
+                    }
+                };
+                view.apps = rows;
+                view.load_icons(window.scale_factor(), cx);
+                if view.page != SettingsPage::App {
+                    return;
+                }
+                if let Some(current) = view.current() {
+                    if view.reads.selection.is_none()
+                        && (current.protected != view.config.protected || !view.config.ready)
+                    {
+                        view.load_selection(current.id.clone(), window, cx);
+                    }
+                    return;
+                }
+                let last = view.backend.last_app();
+                let target = view
+                    .apps
+                    .iter()
+                    .find(|app| Some(&app.id) == last.as_ref())
+                    .or(view.apps.first());
+                if let Some(app) = target {
+                    view.select(app.id.clone(), window, cx);
+                } else {
+                    view.selected = None;
+                }
+            });
+        }));
+    }
+
+    fn load_icons(&mut self, scale: f32, cx: &mut Context<Self>) {
+        let pixels = icon_pixels(scale);
+        if self.icon_size != pixels {
+            self.icons.clear();
+            self.icon_size = pixels;
+        }
+        for app in &self.apps {
+            let name = app.icon.clone();
+            if name.is_empty() || self.icons.contains_key(&name) {
+                continue;
+            }
+            self.icons.insert(name.clone(), None);
+            let backend = self.backend.clone();
+            cx.spawn(async move |this, cx| {
+                let icon = backend.icon(name.clone(), pixels).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.icon_size == pixels {
+                        view.icons.insert(name, icon);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn navigate(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.reads.selection = None;
+        self.reads.global = None;
+        self.finish_reload();
+        self.reads.activity = None;
+        self.files = None;
+        self.page = page;
+        self.selected = None;
+        self.advanced = false;
+        self.scroll.set_offset(Point::default());
+        self.hide_hint(cx);
+        if page == SettingsPage::General {
+            self.global = None;
+            self.diag_open = false;
+            self.settings_search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            let files =
+                cx.new(|cx| FileChangesCard::new(self.backend.clone(), self.lang, window, cx));
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            self.files = Some(files);
+            self.load_global(window, cx);
+            self.diagnostics(false, cx);
+            self.check_faillock(false, cx);
+        } else {
+            self.load_activity(cx);
+        }
+        cx.notify();
+    }
+
+    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(SettingsPage::App, window, cx);
+        self.backend.remember_last_app(&id);
+        self.roving = Some(id.clone());
+        self.selected = Some(id.clone());
+        self.path
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.config = AppConfigState::default();
+        self.load_selection(id, window, cx);
+    }
+
+    fn load_selection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.selection = Some(cx.spawn_in(window, async move |this, cx| {
+            let (config, resolved, notifications) = futures_util::join!(
+                backend.app_config(id.clone()),
+                backend.resolve_app(id.clone()),
+                backend.notification_settings(id.clone())
+            );
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.reads.selection = None;
+                view.finish_reload();
+                if view.selected.as_ref() != Some(&id) {
+                    return;
+                }
+                cx.notify();
+                let (grace, autostart, protected, relock) = match config {
+                    Ok(config) => config,
+                    Err(err) => {
+                        view.error = err;
+                        return;
+                    }
+                };
+                view.config = AppConfigState {
+                    grace,
+                    autostart,
+                    protected,
+                    relock,
+                    notifications: notifications.ok(),
+                    ready: true,
+                };
+                (view.resolved, view.notes) = match resolved {
+                    Ok((paths, notes)) => (Some(paths), notes),
+                    Err(err) => (None, vec![err]),
+                };
+                view.custom_grace = !is_preset(grace);
+                view.grace.update(cx, |state, cx| {
+                    state.set_value(grace.to_string(), window, cx)
+                });
+                view.relock.update(cx, |state, cx| {
+                    state.set_value(relock.to_string(), window, cx)
+                });
+            });
+        }));
+    }
+
+    fn load_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.global = Some(cx.spawn_in(window, async move |this, cx| {
+            let (config, clipboard) =
+                futures_util::join!(backend.global_config(), backend.clipboard_on_lock());
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.reads.global = None;
+                view.finish_reload();
+                cx.notify();
+                let (grace, clear_on_lock, prompt_timeout) = match config {
+                    Ok(config) => config,
+                    Err(err) => {
+                        view.error = err;
+                        return;
+                    }
+                };
+                view.global = Some(GlobalConfigState {
+                    grace,
+                    clear_on_lock,
+                    prompt_timeout,
+                    clipboard_on_lock: clipboard.ok().flatten(),
+                });
+                view.custom_default = !is_preset(grace);
+                view.default_grace.update(cx, |state, cx| {
+                    state.set_value(grace.to_string(), window, cx)
+                });
+                view.timeout.update(cx, |state, cx| {
+                    state.set_value(prompt_timeout.to_string(), window, cx)
+                });
+            });
+        }));
+    }
+
+    fn diagnostics(&mut self, recheck: bool, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.diagnostics = Some(cx.spawn(async move |this, cx| {
+            let result = backend.diagnostics().await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(diag) => {
+                        if recheck {
+                            view.say(
+                                t(
+                                    view.lang,
+                                    if diag.admin_ready {
+                                        "password.ready"
+                                    } else {
+                                        "password.missing"
+                                    },
+                                ),
+                                cx,
+                            );
+                        }
+                        view.diag = Some(diag);
+                        view.reveal_diagnostics_match(cx);
+                    }
+                    Err(err) if recheck => view.error = err,
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn check_faillock(&mut self, recheck: bool, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.faillock = Some(cx.spawn(async move |this, cx| {
+            let result = backend.faillock_status().await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(Some(status)) if status.known => {
+                        if recheck {
+                            view.say(
+                                t(
+                                    view.lang,
+                                    if status.locked {
+                                        "faillock.stillLocked"
+                                    } else {
+                                        "faillock.cleared"
+                                    },
+                                ),
+                                cx,
+                            );
+                        }
+                        view.faillock = Some(status);
+                        view.reveal_diagnostics_match(cx);
+                    }
+                    Err(err) if recheck => view.error = err,
+                    _ if recheck => view.error = t(view.lang, "faillock.unknown"),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn load_activity(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.activity = Some(cx.spawn(async move |this, cx| {
+            let result = backend.recent_launches().await;
+            let _ = this.update(cx, |view, cx| {
+                view.reads.activity = None;
+                view.activity_error = result.is_err();
+                cx.notify();
+                let Ok((rows, requests, allowed, denied)) = result else {
+                    return;
+                };
+                if view.page == SettingsPage::Activity && !view.activity.is_empty() {
+                    let previous: HashMap<_, _> = view
+                        .activity
+                        .iter()
+                        .map(|row| (row.id, &row.kind))
+                        .collect();
+                    let fresh: HashSet<_> = rows
+                        .iter()
+                        .filter(|row| previous.get(&row.id) != Some(&&row.kind))
+                        .map(|row| row.id)
+                        .collect();
+                    if !fresh.is_empty() {
+                        view.fresh = fresh;
+                        view.fresh_timer = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1200))
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                view.fresh.clear();
+                                cx.notify();
+                            });
+                        }));
+                    }
+                }
+                view.counts = ActivityCounts {
+                    requests,
+                    allowed,
+                    denied,
+                };
+                view.activity = rows;
+            });
+        }));
+    }
+
+    fn say(&mut self, text: String, cx: &mut Context<Self>) {
+        self.error.clear();
+        self.toast = text;
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.toast.clear();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_reload(&mut self) {
+        if self.reloading_change
+            && self.reads.apps.is_none()
+            && self.reads.global.is_none()
+            && self.reads.selection.is_none()
+        {
+            self.reloading_change = false;
+            self.busy = false;
+            self.busy_timer = None;
+            self.busy_label = None;
+        }
+    }
+
+    fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self
+                .files
+                .as_ref()
+                .is_some_and(|card| card.read(cx).working)
+        {
+            return;
+        }
+        let global = matches!(
+            change,
+            Change::DefaultGrace(_) | Change::Clear(_) | Change::Clipboard(_) | Change::Timeout(_)
+        );
+        let all = matches!(change, Change::LockAll);
+        let id = if global || all {
+            String::new()
+        } else if let Some(id) = &self.selected {
+            id.clone()
+        } else {
+            return;
+        };
+        let refresh = matches!(
+            change,
+            Change::Protect(_) | Change::Paths(_) | Change::Unlock | Change::Revoke
+        ) || all;
+        let reload = matches!(
+            change,
+            Change::Protect(_)
+                | Change::Paths(_)
+                | Change::Grace(_)
+                | Change::Relock(_)
+                | Change::Notifications(_)
+                | Change::Autostart(_)
+        );
+        let name = self
+            .current()
+            .map(|app| app.name.clone())
+            .unwrap_or_default();
+        let lang = self.lang;
+        let label = if matches!(change, Change::LockAll | Change::Revoke) {
+            "busy.lock"
+        } else {
+            "busy.auth"
+        };
+        self.reads.apps = None;
+        self.reads.faillock = None;
+        self.busy = true;
+        self.error.clear();
+        self.toast.clear();
+        self.busy_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_label = Some(label);
+                cx.notify();
+            });
+        }));
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut message = None;
+            let result = match change {
+                Change::Protect(on) => backend.set_protected(id.clone(), on).await,
+                Change::Grace(seconds) | Change::DefaultGrace(seconds) => {
+                    backend.set_grace(id.clone(), seconds).await
+                }
+                Change::Relock(seconds) => backend.set_relock(id.clone(), seconds).await,
+                Change::Autostart(on) => backend.set_autostart(id.clone(), on).await,
+                Change::Notifications(mode) => {
+                    backend.set_notification_mode(id.clone(), mode).await
+                }
+                Change::Paths(paths) => backend.set_paths(id.clone(), paths).await,
+                Change::Clear(on) => backend.set_clear_on_lock(on).await,
+                Change::Clipboard(on) => backend.set_clipboard_on_lock(on).await,
+                Change::Timeout(seconds) => backend.set_prompt_timeout(seconds).await,
+                Change::LockAll => backend
+                    .lock(String::new(), Some(lang))
+                    .await
+                    .map(|report| message = report.map(|report| report.summary)),
+                Change::Revoke => backend
+                    .lock(id.clone(), None)
+                    .await
+                    .map(|_| message = Some(t_args(lang, "toast.locked", &[("app", &name)]))),
+                Change::Unlock => backend
+                    .unlock(id.clone())
+                    .await
+                    .map(|_| message = Some(t_args(lang, "toast.authorized", &[("app", &name)]))),
+            };
+            let failure = if result.is_err() {
+                backend.faillock_status().await.ok().flatten()
+            } else {
+                None
+            };
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.reloading_change = true;
+                if let Err(err) = result {
+                    if failure.as_ref().is_some_and(|status| status.known) {
+                        view.faillock = failure
+                    }
+                    let banner = format_faillock_banner(view.faillock.as_ref(), ADMIN_USER, lang);
+                    view.error = if banner.is_empty() { err } else { banner };
+                } else {
+                    if view.faillock.as_ref().is_some_and(|status| status.locked) {
+                        view.check_faillock(false, cx)
+                    }
+                    if let Some(text) = message
+                        && (all || view.selected.as_ref() == Some(&id))
+                    {
+                        view.say(text, cx)
+                    }
+                }
+                if global && view.page == SettingsPage::General {
+                    view.load_global(window, cx)
+                }
+                if reload && view.selected.as_ref() == Some(&id) {
+                    view.load_selection(id, window, cx)
+                }
+                if refresh {
+                    view.refresh(reload || all, window, cx)
+                }
+                view.finish_reload();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}

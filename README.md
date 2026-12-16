@@ -156,7 +156,7 @@ rm -rf ~/.local/state/shisa
 
 ## Development
 
-Run `cargo test --workspace` to check the Rust workspace. To build the settings app, run `npm ci` and `npm run build` in `gui/shisa-settings`, then `cargo build --release --features custom-protocol` in `gui/shisa-settings/src-tauri`.
+Run `cargo test --workspace --locked` to check the Rust workspace, including the GPUI settings app. Build the app with `cargo build --release --locked -p shisa-settings` from the repository root. The binary is `target/release/shisa-settings`.
 
 ## Documentation
 

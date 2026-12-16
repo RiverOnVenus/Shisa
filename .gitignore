@@ -19,9 +19,6 @@ GEMINI.md
 # Build output
 target/
 build/
-gui/shisa-settings/node_modules/
-gui/shisa-settings/dist/
-gui/shisa-settings/src-tauri/gen/
 
 # Property-test failure seeds
 proptest-regressions/

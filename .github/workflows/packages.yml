@@ -9,12 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  frontend:
+  kwin:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: gui/shisa-settings
     steps:
       - uses: actions/checkout@v7
         with:
@@ -22,22 +19,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: gui/shisa-settings/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Settings window tests
-        run: npm test
-      - name: Build the settings frontend
-        run: npm run build
       - name: KWin script tests
-        working-directory: .
         run: node --test crates/shisa-agent/tests/*.test.mjs
-      - uses: actions/upload-artifact@v7
-        with:
-          name: shisa-frontend-dist
-          path: gui/shisa-settings/dist
-          if-no-files-found: error
 
   arch:
     runs-on: ubuntu-latest
@@ -79,15 +62,11 @@ jobs:
   fedora:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    needs: frontend
+    needs: kwin
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: shisa-frontend-dist
-          path: gui/shisa-settings/dist
       - name: Set the package version
         run: |
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then
@@ -131,15 +110,11 @@ jobs:
   debian:
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    needs: frontend
+    needs: kwin
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: shisa-frontend-dist
-          path: gui/shisa-settings/dist
       - name: Set the package version
         run: |
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then

@@ -1418,9 +1418,8 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
 ///
 /// A user unit can start before the compositor exports `WAYLAND_DISPLAY` or
 /// `DISPLAY` to the manager, so the agent's own environment may not have
-/// them. The settings window is GTK and aborts during startup without one
-/// (`gtk::rt::init` fails), so the missing values are copied from the manager
-/// onto the child.
+/// them. The GPUI settings window cannot open without one, so the missing
+/// values are copied from the manager onto the child.
 fn display_env() -> Vec<(String, String)> {
     select_display_vars(manager_environment(), |key| env::var_os(key).is_some())
 }
@@ -1491,7 +1490,7 @@ fn open_settings(backend: &SharedBackend, restore: bool) {
     match settings.spawn() {
         // The agent outlives every settings process, so each launch that
         // nobody waits for stays a zombie. A second instance exits at once
-        // under Tauri's single-instance plugin, so the count grows quickly.
+        // after forwarding activation over D-Bus, so the count grows quickly.
         Ok(child) => {
             info!("settings opened");
             // The tray brings an already open settings window forward. Wayland

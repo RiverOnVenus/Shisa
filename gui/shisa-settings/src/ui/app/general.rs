@@ -1,0 +1,345 @@
+use super::controls::{column, group, label, sub};
+use super::*;
+use crate::ui::diagnostics::{diagnostics_searchable_text, render_diagnostics_card};
+
+impl SettingsView {
+    pub(super) fn missing_password(&self) -> bool {
+        self.diag.as_ref().is_some_and(|diag| !diag.admin_ready)
+    }
+
+    pub(super) fn locked_out(&self) -> bool {
+        self.faillock
+            .as_ref()
+            .is_some_and(|status| status.known && status.locked)
+    }
+
+    pub(super) fn mismatch(&self) -> bool {
+        self.diag
+            .as_ref()
+            .is_some_and(|diag| diag.version != self.backend.app_version())
+    }
+
+    pub(super) fn language(&mut self, lang: Language, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lang == lang {
+            return;
+        }
+        if let Err(err) = self.backend.set_ui_language(lang) {
+            self.error = err;
+            cx.notify();
+            return;
+        }
+        self.lang = lang;
+        window.set_window_title(&t(lang, "app.title"));
+        for (input, key) in [
+            (&self.search, "sidebar.search"),
+            (&self.settings_search, "top.search"),
+            (&self.path, "app.path.placeholder"),
+        ] {
+            input.update(cx, |state, cx| {
+                state.set_placeholder(t(lang, key), window, cx)
+            });
+        }
+        if let Some(files) = &self.files {
+            files.update(cx, |card, cx| card.set_language(lang, cx));
+        }
+        self.search_settings(cx);
+        cx.notify();
+    }
+
+    pub(super) fn search_settings(&mut self, cx: &mut Context<Self>) {
+        let needle = self.settings_search.read(cx).value().trim().to_lowercase();
+        let (_, body) =
+            diagnostics_searchable_text(self.lang, self.diag.as_ref(), self.faillock.as_ref());
+        self.diag_open = !needle.is_empty() && body.contains(&needle);
+        self.pinned = !needle.is_empty()
+            && t(self.lang, "general.timeout.note")
+                .to_lowercase()
+                .contains(&needle);
+        self.hint = self.pinned.then_some("timeout");
+        self.scroll.set_offset(Point::default());
+        cx.notify();
+    }
+
+    pub(super) fn reveal_diagnostics_match(&mut self, cx: &App) {
+        if self.page != SettingsPage::General || self.diag_open {
+            return;
+        }
+        let needle = self.settings_search.read(cx).value().trim().to_lowercase();
+        if !needle.is_empty() {
+            let (_, body) =
+                diagnostics_searchable_text(self.lang, self.diag.as_ref(), self.faillock.as_ref());
+            self.diag_open = body.contains(&needle);
+        }
+    }
+
+    fn notices(&self, mut page: Div, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
+        let lang = self.lang;
+        let notice = |name: &str, text: String| {
+            column()
+                .child(label(t(lang, name), colors.amber))
+                .child(sub(text, colors.fg_2))
+        };
+        if self.missing_password() {
+            let text = format!(
+                "{} sudo passwd {ADMIN_USER}{}",
+                t(lang, "password.sub"),
+                t(lang, "password.after")
+            );
+            page = page.child(
+                notice_card(colors).mb(px(14.0)).child(
+                    prefrow(false, false, colors)
+                        .child(notice("password.name", text))
+                        .child(action_button(
+                            "password-recheck",
+                            t(lang, "password.recheck"),
+                            false,
+                            colors,
+                            cx.listener(|view, _, _, cx| view.diagnostics(true, cx)),
+                        )),
+                ),
+            );
+        }
+        if self.locked_out()
+            && let Some(status) = &self.faillock
+        {
+            let message = t_args(
+                lang,
+                if status.failures > 0 && status.deny > 0 {
+                    "faillock.sub.counts"
+                } else {
+                    "faillock.sub.generic"
+                },
+                &[
+                    ("failures", &status.failures.to_string()),
+                    ("deny", &status.deny.to_string()),
+                    (
+                        "remaining",
+                        &format_faillock_remaining(status.remaining_seconds, lang),
+                    ),
+                ],
+            );
+            let text = format!(
+                "{message} sudo faillock --user {ADMIN_USER} --reset{}",
+                t(lang, "faillock.after")
+            );
+            page = page.child(
+                notice_card(colors).mb(px(14.0)).child(
+                    prefrow(false, false, colors)
+                        .child(notice("faillock.name", text))
+                        .child(action_button(
+                            "faillock-recheck",
+                            t(lang, "faillock.recheck"),
+                            false,
+                            colors,
+                            cx.listener(|view, _, _, cx| view.check_faillock(true, cx)),
+                        )),
+                ),
+            );
+        }
+        if self.mismatch()
+            && let Some(diag) = &self.diag
+        {
+            let text = t_args(
+                lang,
+                "version.sub",
+                &[
+                    ("daemon", &diag.version),
+                    ("app", &self.backend.app_version()),
+                ],
+            );
+            page = page.child(
+                notice_card(colors)
+                    .mb(px(14.0))
+                    .child(prefrow(false, false, colors).child(notice("version.name", text))),
+            );
+        }
+        page
+    }
+
+    fn global_card(
+        &self,
+        global: &GlobalConfigState,
+        narrow: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let colors = palette(cx);
+        let lang = self.lang;
+        let mut card = card_list(colors).child(
+            prefrow(false, narrow || self.custom_default, colors)
+                .child(column().child(label(t(lang, "general.grace.name"), colors.fg)))
+                .child(self.grace_picker(true, narrow, window, cx)),
+        );
+        let clear = global.clear_on_lock;
+        card = card.child(
+            prefrow(true, narrow, colors)
+                .child(
+                    column()
+                        .child(label(t(lang, "general.clear.name"), colors.fg))
+                        .child(sub(t(lang, "general.clear.note"), colors.muted)),
+                )
+                .child(shisa_switch(
+                    "clear",
+                    clear,
+                    false,
+                    None,
+                    colors,
+                    cx.listener(move |view, _, window, cx| {
+                        view.change(Change::Clear(!clear), window, cx)
+                    }),
+                )),
+        );
+        if let Some(clipboard) = global.clipboard_on_lock {
+            card = card.child(
+                prefrow(true, narrow, colors)
+                    .child(
+                        column()
+                            .child(label(t(lang, "general.clipboard.name"), colors.fg))
+                            .child(sub(t(lang, "general.clipboard.note"), colors.muted)),
+                    )
+                    .child(shisa_switch(
+                        "clipboard",
+                        clipboard,
+                        false,
+                        None,
+                        colors,
+                        cx.listener(move |view, _, window, cx| {
+                            view.change(Change::Clipboard(!clipboard), window, cx)
+                        }),
+                    )),
+            );
+        }
+        card.child(
+            prefrow(true, narrow, colors)
+                .child(
+                    column().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(label(t(lang, "general.timeout.name"), colors.fg))
+                            .child(self.help("timeout", &["general.timeout.note"], cx)),
+                    ),
+                )
+                .child(group(narrow).child(self.number(
+                    &self.timeout,
+                    "general.timeout.unit",
+                    window,
+                    cx,
+                ))),
+        )
+    }
+
+    pub(super) fn general_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
+        let lang = self.lang;
+        let needle = self.settings_search.read(cx).value().trim().to_lowercase();
+        let contains = |text: &str| text.to_lowercase().contains(&needle);
+        let language = contains(&t(lang, "general.language.name"))
+            || LANGUAGES.iter().any(|(_, name)| contains(name));
+        let mut page = self.notices(div().flex().flex_col().pt(px(4.0)), cx);
+        if language {
+            let options = LANGUAGES
+                .iter()
+                .map(|&(lang, name)| (lang, name.to_owned()))
+                .collect();
+            page = page.child(
+                card_list(colors).child(
+                    prefrow(false, narrow, colors)
+                        .child(column().child(label(t(lang, "general.language.name"), colors.fg)))
+                        .child(
+                            segmented_control(
+                                "language",
+                                options,
+                                Some(lang),
+                                true,
+                                false,
+                                colors,
+                                cx.listener(|view, lang, window, cx| {
+                                    view.language(*lang, window, cx)
+                                }),
+                            )
+                            .when(narrow, |control| control.w_full()),
+                        ),
+                ),
+            );
+        }
+        let mut found = language;
+        if let Some(global) = &self.global {
+            let hit = [
+                "general.grace.name",
+                "general.clear.name",
+                "general.clear.note",
+                "general.timeout.name",
+                "general.timeout.note",
+                "general.timeout.unit",
+                "general.custom",
+            ]
+            .iter()
+            .any(|key| contains(&t(lang, key)))
+                || grace_presets(lang).iter().any(|(_, name)| contains(name))
+                || (self.custom_default && contains(&t(lang, "common.seconds")))
+                || (global.clipboard_on_lock.is_some()
+                    && ["general.clipboard.name", "general.clipboard.note"]
+                        .iter()
+                        .any(|key| contains(&t(lang, key))));
+            if hit {
+                found = true;
+                page = page.child(
+                    self.global_card(global, narrow, window, cx)
+                        .when(language, |card| card.mt(px(14.0))),
+                );
+            }
+        } else if self.error.is_empty() {
+            page = page.child(skeleton_card(colors).mt(px(14.0)));
+        }
+        if let Some(files) = &self.files
+            && files.read(cx).matches_query(&needle)
+        {
+            found = true;
+            page = page.child(files.clone());
+        }
+        let (header, body) =
+            diagnostics_searchable_text(lang, self.diag.as_ref(), self.faillock.as_ref());
+        if self.global.is_some() && (header.contains(&needle) || body.contains(&needle)) {
+            found = true;
+            page = page.child(render_diagnostics_card(
+                lang,
+                self.diag.as_ref(),
+                self.faillock.as_ref(),
+                self.diag_open,
+                colors,
+                cx.listener(|view, _, _, cx| {
+                    view.diag_open = !view.diag_open;
+                    cx.notify();
+                }),
+                cx.listener(|view, _, window, cx| {
+                    view.navigate(SettingsPage::Activity, window, cx)
+                }),
+            ));
+        }
+        if !found {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .mt(px(18.0))
+                    .text_color(colors.muted)
+                    .child(t(lang, "settings.empty.match"))
+                    .child(text_button(
+                        "clear-settings",
+                        t(lang, "settings.empty.clear"),
+                        false,
+                        colors,
+                        cx.listener(|view, _, window, cx| {
+                            view.settings_search
+                                .update(cx, |state, cx| state.set_value("", window, cx));
+                            view.search_settings(cx);
+                        }),
+                    )),
+            );
+        }
+        page
+    }
+}

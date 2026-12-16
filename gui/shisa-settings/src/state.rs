@@ -1,0 +1,279 @@
+//! Domain models and local UI state shared across settings and restore views.
+
+use serde::{Deserialize, Serialize};
+use shisa_core::dbus::{LOCK_UNCONFIRMED, LockReport, lock_status};
+use shisa_core::i18n::{self, Language};
+use std::path::PathBuf;
+
+pub const ADMIN_USER: &str = "shisa-lock";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub protected: bool,
+    pub unlocked: bool,
+    pub paths: Vec<String>,
+    pub effective: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledApp {
+    pub name: String,
+    pub icon: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationSettings {
+    pub mode: NotificationMode,
+    pub recognized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationMode {
+    Off,
+    WithWindows,
+    Always,
+}
+
+impl NotificationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WithWindows => "with_windows",
+            Self::Always => "always",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AppConfigState {
+    pub grace: u64,
+    pub autostart: bool,
+    pub relock: u64,
+    pub notifications: Option<NotificationSettings>,
+    pub protected: bool,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalConfigState {
+    pub grace: u64,
+    pub clear_on_lock: bool,
+    pub prompt_timeout: u64,
+    pub clipboard_on_lock: Option<bool>,
+}
+
+impl Default for GlobalConfigState {
+    fn default() -> Self {
+        Self {
+            grace: 300,
+            clear_on_lock: true,
+            prompt_timeout: 60,
+            clipboard_on_lock: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagInfo {
+    pub version: String,
+    pub started: i64,
+    pub reloaded: i64,
+    pub failed: i64,
+    pub apps: u64,
+    pub marked: u64,
+    pub config: String,
+    pub admin_ready: bool,
+    pub config_failed: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaillockStatus {
+    pub known: bool,
+    pub locked: bool,
+    pub failures: u32,
+    pub deny: u32,
+    pub remaining_seconds: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NotificationStatus {
+    pub config_path: Option<String>,
+    pub undo_pending: bool,
+    pub apps: Vec<String>,
+    pub config_error: Option<String>,
+    #[serde(default)]
+    pub restore_phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockRefusalSummary {
+    pub generation: u64,
+    pub count: u64,
+    pub apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockResult {
+    pub summary: String,
+    pub wait_for_inventory: bool,
+}
+
+impl LockResult {
+    pub fn from_reply(report: &LockReport, language: Language) -> Self {
+        Self {
+            summary: i18n::lock_report_text(report, language),
+            wait_for_inventory: report.3 > 0 || lock_status(report) == LOCK_UNCONFIRMED,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchEntry {
+    pub id: u64,
+    pub at: i64,
+    pub app: String,
+    pub pid: i32,
+    pub kind: String,
+    pub until: i64,
+    pub resolved_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActivityCounts {
+    pub requests: u64,
+    pub allowed: u64,
+    pub denied: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarFilter {
+    All,
+    Protected,
+    Unlocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityFilter {
+    All,
+    Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPage {
+    App,
+    General,
+    Activity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthLevel {
+    Ok,
+    Warn,
+    Bad,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeClass {
+    Ok,
+    Wait,
+    Bad,
+}
+
+/// Orders initial portal colour-scheme reads against live change signals.
+/// A signal arriving before the initial read finishes wins, so the stale read
+/// cannot revert a newer scheme (BP-50).
+#[derive(Debug, Default, Clone)]
+pub struct SchemeTracker {
+    live_signal_seen: bool,
+    dark: Option<bool>,
+}
+
+impl SchemeTracker {
+    pub fn new(initial: Option<bool>) -> Self {
+        Self {
+            live_signal_seen: false,
+            dark: initial,
+        }
+    }
+
+    pub fn apply_initial_read(&mut self, value: Option<bool>) -> Option<bool> {
+        if self.live_signal_seen {
+            return None;
+        }
+        if let Some(dark) = value {
+            self.dark = Some(dark);
+            return Some(dark);
+        }
+        None
+    }
+
+    pub fn apply_signal(&mut self, value: Option<bool>) -> Option<bool> {
+        if let Some(dark) = value {
+            self.live_signal_seen = true;
+            self.dark = Some(dark);
+            return Some(dark);
+        }
+        None
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.dark.unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct StoredPrefs {
+    last_app: Option<String>,
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        })?;
+    Some(base.join("shisa/settings-ui.toml"))
+}
+
+pub fn read_last_app() -> Option<String> {
+    let path = prefs_path()?;
+    let text = shisa_core::files::read_small_text(&path, 4096, |_, _| Ok(())).ok()?;
+    let prefs: StoredPrefs = toml::from_str(&text).ok()?;
+    prefs.last_app.filter(|id| !id.is_empty())
+}
+
+pub fn remember_last_app(app_id: &str) {
+    let Some(path) = prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let prefs = StoredPrefs {
+        last_app: Some(app_id.to_owned()),
+    };
+    if let Ok(text) = toml::to_string(&prefs) {
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        let _ = shisa_core::files::write_atomic(
+            &path,
+            &temporary,
+            text.as_bytes(),
+            shisa_core::files::WriteDurability::RenameOnly,
+        );
+    }
+}
+
+pub fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

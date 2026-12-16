@@ -2,8 +2,9 @@
 
 ## Coverage matrix
 
-- [Test workflow](../.github/workflows/test.yml) runs the Rust, settings
-  frontend, KWin script, repository metadata, and test registration checks.
+- [Test workflow](../.github/workflows/test.yml) runs the Rust workspace tests,
+  including the GPUI settings tests, and checks KWin scripts, repository metadata
+  and test registration.
 - [Coverage registry](../tests/coverage.tsv) maps policy and regression IDs
   to checks and distinguishes live gaps from test coverage.
 - [Quality workflow](../.github/workflows/quality.yml) runs model checking and
@@ -20,18 +21,18 @@ These are the checks the matrix does not cover. A green cell is not a full verif
 - **Live portal and application dialogs.** The live check opened a real portal file dialog and verified that it stays visible while its caller is locked. Selecting a file in the portal dialog was exercised on 2026-12-04. A save dialog and a same-process application dialog on a live session were not exercised.
 - **PAM and `faillock`.** The privileged scripts use `tests/fake-polkit`. The installed package's real KDE agent, `pkttyagent`, and `pam_faillock` were exercised on 2026-11-30. A wrong password was not re-run on the 0.1.13-1.1 worktree package. The settings page's `sudo faillock --user shisa-lock --reset` command has not been run from that page.
 - **Fedora and Debian on a real KDE session.** Both packages are built in CI and their payloads were inspected, but neither has been installed on a real KDE session. Fedora SELinux denials from `fanotify_init`, `fanotify_mark`, `/proc/<pid>/exe`, or `/etc/shadow` have not been checked with `ausearch -m avc -ts recent`.
-- **The sudo scripts are not in CI.** `tests/gate.sh`, `tests/auth.sh`, `tests/settings.sh`, and `tests/portable-gate.sh` need sudo and a real session. `portable-gate.sh` also needs Portable 20.2 installed and passwordless `sudo -n`. `test.yml` runs the workspace and frontend suites only.
-- **Two apps with one display name.** `Restore.test.js` covers the id rows. No live check has two installed apps with the same display name.
+- **The sudo scripts are not in CI.** `tests/gate.sh`, `tests/auth.sh`, `tests/settings.sh`, and `tests/portable-gate.sh` need sudo and a real session. `portable-gate.sh` also needs Portable 20.2 installed and passwordless `sudo -n`.
+- **Two apps with one display name.** `duplicate_restore_names_show_ids_in_stable_order` checks both ID rows across refreshes. No live check has two installed apps with the same display name.
 - **Tray state colors.** All four states were exercised live on the 0.1.13-1.1 worktree package on 2026-12-04: green with nothing concealed, blue with a concealed window, amber with a ticket, and red with shisad stopped. The offline and recovered icon names were read from StatusNotifierItem. Light and dark rendering at 16x16 and 22x22 still relies on the installed themes, and the launcher mark has no live check yet.
 - **Unidentifiable exec denial.** `shisad` denies an event whose file descriptor cannot be inspected. No test seam reaches that branch.
 - **`StateChanged` after a ticket-covered launch.** The policy decision is tested. The daemon's signal after that launch is not.
 - **Settings language selector.** The live click that writes `ui.toml` changed the window immediately and the tray menu followed within two seconds on 2026-12-04. The screenshots were regenerated for both languages, the English one with a temporary `XDG_CONFIG_HOME` that did not touch the saved choice.
-- **Live settings clicks.** The installed Wayland window's hover help was confirmed by the user on 2026-11-29. Help popovers pinned on click, closed on an outside click, and closed on Escape on 2026-12-04. Folds, the busy delay, toasts, the narrow layout, dark and light, and reduced motion were exercised in a browser harness against the same components.
+- **Live settings clicks.** The GPUI tests exercise pointer and keyboard input against a mock backend. The installed Wayland build still needs a check with a real input method and the system authorization dialog.
 - **Tray menu changes.** The new Restore windows item and the disabled lock labels are covered by `shisa-agent` tests. The live right-click menu was opened on 2026-12-04 and held the three expected items with the lock action enabled. A disabled lock label was not exercised live.
 - **Tray ticket poll.** `a_ticket_poll_counts_hidden_and_total_tickets` covers the decision table, but no automated test runs the two-second loop against a live agent. The live tooltip's unconfirmed branch was not exercised.
 - **Package postinstall D-Bus reload.** The warning branch was exercised with a fake `systemctl`. A real upgrade where an active bus refuses a reload was not run.
 - **Notification hiding.** Removing the package leaves user files alone. Use **Undo changes** in General before uninstalling. Fedora's `kf6-kconfig` and Debian 13's `libkf6config-bin` provide the editor. The package hooks and live desktop behavior still need verification on Fedora and Debian. The Arch Plasma session confirmed live `ShowInHistory` filtering, all three notification modes, and Undo changes on 2026-12-04.
-- **Restore close timing.** The last-restore confirmation and the 560 ms close are covered by `Restore.test.js`. The real panel restored a hidden window and asked for the password on 2026-12-04. The last-restore confirmation and the close timer were not re-checked live.
+- **Restore close timing.** `restore_closes_only_after_confirming_the_last_window` checks the confirmation and the 560 ms close using a simulated clock. Live timing still needs verification.
 
 ## Simulating an app's notification
 
@@ -774,14 +775,12 @@ and distribution packages were outside this run.
 cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets
-(cd gui/shisa-settings && npm ci && npm run build)
-(cd gui/shisa-settings && npm test)
-(cd gui/shisa-settings/src-tauri && cargo test)
-(node --test crates/shisa-agent/tests/*.test.mjs)
-(cd gui/shisa-settings/src-tauri && cargo build --features custom-protocol)
+cargo test -p shisa-settings --locked
+node --test crates/shisa-agent/tests/*.test.mjs
+cargo build --release --locked -p shisa-settings
 ```
 
-The settings crate is outside the workspace, so `cargo test --workspace` does not reach it. Its frontend rules are plain JavaScript tested with Node's built-in runner, its component tests mount the real window under jsdom with vitest, and the Tauri shell has its own tests. `npm test` runs both frontend suites. The Arch package's `check()` runs every test suite above.
+The workspace includes the settings app. Its GPUI tests mount the settings and restore views with a mock backend. The single-instance test uses a private `dbus-daemon`. To capture the windows with a Vulkan renderer and desktop fonts, run `cargo test -p shisa-settings --locked render_settings_windows -- --ignored`. The test writes PNG files to `$TMPDIR`. The KWin script tests use Node.js.
 
 The owner-check tests in `crates/shisad/tests/config_owner.rs` cannot create root-owned files as the normal user, so each re-executes itself under `unshare --user --map-root-user`. They print a skip when user namespaces are unavailable instead of passing a different check. `shisa-core`'s `files_read_for_an_account_must_be_its_own` skips when the test process runs as root, because root can read the file the test expects to be refused. The Fedora and Debian package jobs run their tests as root in the build containers. The renamed-hard-link test in `shisa-core` skips when the filesystem refuses to create the link, which CI's protected hard links do with EPERM for `/usr/bin/bash`.
 
@@ -798,13 +797,13 @@ After changing `shisad`, also run `tests/gate.sh`, `tests/auth.sh`, and `tests/s
 3. To exercise a failed journal write, create a directory at `$XDG_RUNTIME_DIR/shisa/window-snapshots.tmp`, lock a protected app, and verify that its window still hides while `window-snapshots.json` keeps its previous content. Remove the directory, unlock, and verify that the window returns with the state it had before the lock.
 4. Open a file dialog through the portal, for example with `GTK_USE_PORTAL=1 chromium` and Ctrl+O. Lock the app and verify that the app window hides while the `xdg-desktop-portal-kde` dialog stays visible and is not counted by the window check. This is the documented cross-process behavior, not a failure.
 5. For live desktop checks, follow the [Arch packaging guide](packaging.md). Verify tray interaction, authentication cancellation, restoration of the original window and unsaved content, foreground activation, taskbar, and Overview as relevant. Real Wayland window clicks require manual input because xdotool cannot inject them.
-6. When checking another settings-app build, close the window, clear its WebKit cache at `$XDG_RUNTIME_DIR/shisa-settings`, and reopen it.
+6. Close both the settings window and the restore panel before opening a different build. Otherwise the existing instance handles the activation request.
 7. After replacing a tray icon under the same name, restart `plasma-plasmashell.service` so Plasma drops its cached pixmaps. The agent does not need a restart unless its binary changed.
 8. Lock two protected apps with open windows, then restore one with a nonzero grace period. Check that the ring turns amber while the other app stays hidden and asks for the password. When the restored app's ticket expires, check that the ring returns to blue.
 
 ### Distribution packages
 
-The [packages workflow](../.github/workflows/packages.yml) builds the Arch, Fedora, and Debian packages on a published release and on manual dispatch. The workflow runs the Rust workspace tests, the settings frontend tests, the Tauri tests, and the KWin script tests across its jobs: the frontend job runs the settings and KWin script suites, the Fedora and Debian jobs run the Rust workspace and Tauri suites, and the Arch job's `makepkg` check covers all four. The Fedora and Debian jobs build the binaries in `fedora:latest` and `debian:12` and package them with nfpm.
+The [packages workflow](../.github/workflows/packages.yml) builds the Arch, Fedora, and Debian packages on a published release and on manual dispatch. Each distribution runs the workspace tests. The KWin job and the Arch package's `check()` also run the KWin script tests. The Fedora and Debian jobs build the binaries in `fedora:latest` and `debian:12` and package them with nfpm.
 
 The Fedora and Debian packages still need a live KDE check and, on Fedora, an SELinux check before they are treated as verified. See [Distribution-specific verification](packaging.md#distribution-specific-verification).
 
