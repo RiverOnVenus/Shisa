@@ -112,24 +112,34 @@ overrides:
     depends:
       - polkitd
       - dbus
-      - libwebkit2gtk-4.1-0
-      - libgtk-3-0
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libwayland-client0
+      - libfontconfig1
+      - libvulkan1
       - hicolor-icon-theme
       - systemd
     # kwriteconfig6, for hiding the notifications of locked apps.
     recommends:
       - libkf6config-bin
+      - mesa-vulkan-drivers
   rpm:
     depends:
       - polkit
       - dbus
-      - webkit2gtk4.1
-      - gtk3
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libwayland-client
+      - fontconfig
+      - vulkan-loader
       - hicolor-icon-theme
       - systemd
     # kwriteconfig6, for hiding the notifications of locked apps.
     recommends:
       - kf6-kconfig
+      - mesa-vulkan-drivers
 
 rpm:
   summary: App lock for KDE Plasma 6 on Wayland

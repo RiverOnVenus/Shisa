@@ -14,23 +14,23 @@ concurrency:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: stable
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Rust stable
-        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+          sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config libxcb1-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev
       - name: Check formatting
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path gui/shisa-settings/src-tauri/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
           cargo fmt --manifest-path model/Cargo.toml -- --check
       - name: Lint
@@ -65,12 +65,9 @@ jobs:
         timeout-minutes: 5
         run: tests/meta.sh
 
-  frontend:
+  kwin:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: gui/shisa-settings
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,12 +75,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: gui/shisa-settings/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Settings window tests
-        run: npm test
       - name: Install Qt script compiler
         run: |
           sudo apt-get update

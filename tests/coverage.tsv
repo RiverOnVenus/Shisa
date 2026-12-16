@@ -101,9 +101,9 @@ BP-45	rust	only_the_latest_window_read_can_change_notifications
 BP-46	rust	a_restore_that_wins_the_race_keeps_the_refresh_protected_apps a_slow_tray_read_cannot_undo_a_newer_restore
 BP-47	rust	the_dnd_hint_follows_a_lock_that_hid_something
 BP-48	manual	docs/bug-properties.md
-BP-49	js	gui/shisa-settings/tests/App.test.js:an older read of the same app cannot replace a newer selection
-BP-50	js	gui/shisa-settings/tests/App.test.js:a colour signal that beats the first read is not overwritten
-BP-51	js	gui/shisa-settings/tests/Restore.test.js:a restore that leaves the window hidden shows an error
+BP-49	rust	newer_selection_wins_even_for_the_same_app
+BP-50	rust	live_appearance_wins_over_the_initial_read
+BP-51	rust	unconfirmed_restore_keeps_the_panel_open
 BP-52	manual	docs/bug-properties.md
 BP-53	rust	register_instance_refuses_an_app_outside_the_policy
 BP-54	rust	live_checks_hold_their_budget_until_dropped launch_checks_have_their_own_budget the_total_check_budget_is_capped
@@ -111,5 +111,5 @@ BP-55	rust	an_unreadable_session_cannot_report_a_lock_change a_failed_session_re
 BP-56	rust	flatpak_nondefault_selection_is_flagged flatpak_system_selection_skips_the_user_root
 BP-57	rust	mixed_notification_settings_report_partial_coverage the_dnd_hint_follows_a_lock_that_hid_something
 BP-58	rust	flatpak_user_deployments_follow_the_xdg_data_home
-BP-59	js	gui/shisa-settings/tests/Restore.test.js:a settings error during the restore refresh stays visible
+BP-59	rust	settings_error_survives_restore_refresh
 BP-60	rust	a_restore_pinned_before_a_lock_cannot_register_after_it
