@@ -109,7 +109,7 @@ retired because the legacy full-restore journal path was removed.
   signal delivery, but do not hold an authorization answer across a lock.
 - **BP-38** Still needs a live `pkttyagent` prompt.
 - **BP-48** Still needs a second restore-window request against the running
-  settings process to exercise the Tauri single-instance and GTK boundary.
+  settings process to exercise session-bus activation and the GPUI event loop.
 - **BP-52** The failed D-Bus reload warning was tested with a fake
   `systemctl`. A package upgrade where a running D-Bus refuses reload remains
   unverified.

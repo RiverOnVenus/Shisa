@@ -45,8 +45,8 @@ stay in English, with known errors translated at the CLI and settings edges.
 
 ### Settings interface
 
-The [settings component](../../gui/shisa-settings/src/App.svelte) and
-[component tests](../../gui/shisa-settings/tests/App.test.js) define the
+The [settings view](../../gui/shisa-settings/src/ui/app.rs) and
+[component tests](../../gui/shisa-settings/src/ui/app/tests.rs) define the
 controls, focus behavior, and search. Inactive coverage remains visible when
 advanced controls are folded. The notification control is available when the
 daemon supports `NotificationHiding`.
@@ -86,7 +86,7 @@ cannot verify PAM and reports ready if shadow cannot be read. The daemon
 returns only the flag. A healthy daemon and a missing session agent are
 separate results, because the daemon can gate launches without the tray or
 window layer. Package upgrades can also leave a running daemon older than
-the frontend until it restarts.
+the settings app until it restarts.
 
 ## Session D-Bus
 

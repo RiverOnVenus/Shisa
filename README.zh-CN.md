@@ -156,7 +156,7 @@ rm -rf ~/.local/state/shisa
 
 ## 开发
 
-运行 `cargo test --workspace` 检查 Rust 工作区。构建设置程序时，先在 `gui/shisa-settings` 运行 `npm ci` 和 `npm run build`，再在 `gui/shisa-settings/src-tauri` 运行 `cargo build --release --features custom-protocol`。
+运行 `cargo test --workspace --locked` 检查 Rust 工作区，其中包含 GPUI 设置程序。在仓库根目录运行 `cargo build --release --locked -p shisa-settings` 构建设置程序，生成的可执行文件为 `target/release/shisa-settings`。
 
 ## 文档
 
