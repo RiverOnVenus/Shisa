@@ -89,6 +89,26 @@ else
     fail "desktop-file-validate is missing (install desktop-file-utils)"
 fi
 
+run "Dolphin folder menu" python3 - "$root/data/shisa-folder.servicemenu" <<'PY'
+from configparser import ConfigParser
+import sys
+
+menu = ConfigParser(interpolation=None)
+menu.optionxform = str
+menu.read(sys.argv[1], encoding="utf-8")
+entry = menu["Desktop Entry"]
+assert entry["Type"] == "Service"
+assert entry["MimeType"] == "inode/directory;"
+assert entry["X-KDE-RequiredNumberOfUrls"] == "1"
+assert entry["X-KDE-Protocol"] == "file"
+actions = entry["Actions"].rstrip(";").split(";")
+assert sorted(actions) == ["lock", "protect", "unlock", "unprotect"]
+for action in actions:
+    item = menu[f"Desktop Action {action}"]
+    assert item["Exec"] == f"shisa folder --notify {action} %f"
+    assert item["Name"] and item["Name[zh_CN]"]
+PY
+
 # Systemd unit syntax. systemd-analyze reports a malformed line as a warning
 # and still exits 0, so output that names the unit under test is a failure.
 # The host's own units can also emit warnings while dependencies are loaded,
@@ -97,7 +117,7 @@ check_unit() {
     local file=$1
     local base
     base=$(basename -- "$file")
-    sed -E 's|^ExecStart=.*|ExecStart=/bin/true|' "$root/$file" > "$tmp/$base"
+    sed -E 's@^(ExecStart|ExecStopPost)=.*@\1=/bin/true@' "$root/$file" > "$tmp/$base"
     checked=$((checked + 1))
     local output
     if ! output=$(systemd-analyze verify --man=no "$tmp/$base" 2>&1); then

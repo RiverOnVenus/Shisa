@@ -31,6 +31,14 @@ sets the prompt cadence. Launch and `Unlock` ask each time they need a
 polkit decision. A settings authorization can be retained for the same
 process until polkit's `ExpirationSeconds` elapses.
 
+[Folder protection](folder-protection.md) uses separate `folder-protect`,
+`folder-unlock` and `folder-remove` actions. Each uses `auth_admin` for
+local sessions, with no retained authorization or launch ticket. Locking
+an existing registration needs no prompt. Before dispatching an authorized
+operation, `ManagerIface::folder` checks the caller's settings generation
+and folder operation counter again. A global lock, screen lock or intervening
+folder operation invalidates the pending authorization.
+
 polkit converts the `system-bus-name` subject to the caller's `unix-process` (PID and start time) before it stores or looks up a retained change authorization. The decision therefore belongs to the settings process, not to one connection, and it is not tied to the request details, so it also covers a change to another app from the same window. polkit removes it when the process vanishes or the period expires.
 
 The settings window calls `RegisterSettings` on its shared system-bus connection and watches for `SettingsLocked`. A global `Lock`, including Lock protected apps from the tray or the CLI, and a screen lock send that signal to the registered window, which exits. Exiting ends the process-keyed decision, so a desktop handed over after Lock protected apps cannot change protection without the app-lock password. A registered window whose change arrives after the lock is refused with `settings locked, reopen Shisa Settings`. The window snapshots `SettingsGeneration` before and after it subscribes and registers, so a lock in that gap exits it even though the daemon had no destination to signal. A second read that fails because the daemon vanished also exits it, since the replacement instance starts with an empty settings registry and cannot revoke the retained decision. If the window misses a later signal, the period still bounds the decision.

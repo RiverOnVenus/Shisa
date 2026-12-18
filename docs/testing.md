@@ -15,6 +15,7 @@
 
 These are the checks the matrix does not cover. A green cell is not a full verification of the mechanism.
 
+- **Installed folder protection.** Verify the packaged helper under systemd, the Dolphin menu, real KDE polkit prompts, screen locking and recovery after a host reboot. The isolated mount test uses Btrfs locally. Other supported filesystems still need live coverage.
 - **No real machine without KWin.** The CLI, agent, and settings tests cover the result for a desktop without KWin's scripting interface. The live result that says there is no window layer has not been seen.
 - **Canceled Portable launch.** After a canceled WeChat authentication, Portable kept its controller and bwrap children alive with no `/opt/wechat/wechat` process. A retry would connect to that empty sandbox and not exec the target again, so Shisa would see no new event. The daemon now sends `LaunchRefused` to the agent, which calls `top.kimiblock.Portable.Controller.Stop`. The daemon signal path has a private-bus test, the agent's body decoding has a unit test, and a private session-bus test serves a fake controller and verifies the `Stop` call. The live run confirmed the end-to-end cleanup on 0.1.13-1.1 on 2026-12-04. The full path still has no automated test, and a missing agent leaves the sandbox for the user to stop.
 - **Portable inside the sandbox.** The resolver tests and a run against the installed Portable configs cover target selection. The absolute target was exercised live through WeChat. An isolated read-only overlay placed the app-private `bin` layer above the host `/usr/bin` and matched the fanotify event to the registered file identity. A temporary app on the real Portable user service also reached the protected private-layer executable and was denied or run according to the authentication result. The latest installed chat apps were left for live verification. No live window has reported a short app_id that the window alias must translate.
@@ -53,6 +54,14 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 ## Verification log
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
+
+### 2026-12-18 — Folder protection
+
+- The worktree helper ran on Btrfs with a synthetic home, separate service and user IDs, private runtime and state directories, and an isolated mount namespace. A second run applied a libseccomp filter based on the service's syscall allowlist. Neither run used the host service manager.
+- New opens and directory listings failed with `EACCES` while locked. A pre-existing descriptor remained readable. Shared and slave mount namespaces received lock and unlock changes. An existing private namespace retained access. File SHA-256 and metadata matched after release.
+- Concurrent locks, crash recovery, a clean restart, partial failure, path replacement and a foreign mount were exercised. Renaming a parent initially left a cover mounted at shutdown. The corrected helper released the moved cover and preserved a foreign mount at the old path.
+- In 100 warm iterations through the helper socket, median lock and unlock times were 0.026 and 0.027 ms for one 4 MiB file, and 0.025 and 0.026 ms for 10,000 sparse 1 GiB files. These local measurements exclude polkit, desktop latency and bulk video I/O.
+- The Rust workspace reported 436 passes. The three opt-in tests passed separately with private MPRIS and virtual KWin sessions and headless GPUI rendering. The settings backend was mocked. Both window sizes showed the folder controls and access limits. The 48 KWin script tests, 97 metadata checks and 114 coverage entries passed.
 
 ### 2026-12-12 — 0.1.15 release
 
@@ -786,6 +795,17 @@ The owner-check tests in `crates/shisad/tests/config_owner.rs` cannot create roo
 
 `shisa-agent`'s test `the_manager_supplies_wayland_display_when_the_agent_lacks_it` needs a live systemd user manager that exports `WAYLAND_DISPLAY`. It skips itself in containers and CI, which have no user manager, so verify that path in a desktop session with `env -u WAYLAND_DISPLAY -u DISPLAY cargo test -p shisa-agent manager`.
 
+### Isolated folder mounts
+
+Run [the folder test](../tests/folders.sh) as a regular user with user namespaces, subordinate UID and GID ranges, `newuidmap`, `newgidmap`, `unshare`, `setpriv`, Bubblewrap and `socat`. Use a scratch directory on a [supported local filesystem](subsystems/folder-protection.md#registration-and-access).
+
+```sh
+cargo build --locked -p shisad --bin shisa-folders
+tests/folders.sh
+```
+
+The script accepts an optional helper binary path. It maps a disposable directory to `/home/test` and supplies private account, runtime and state files. It sends requests directly to the helper, checks access as UID 1000 and verifies cleanup after a parent rename, restart and unrelated mount. The test does not require sudo or an installed service.
+
 ### Privileged daemon scripts
 
 After changing `shisad`, also run `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`. Build the release binaries with `cargo build --release` first. All three scripts require sudo, so obtain approval before running them. Use a time limit for the test daemon, use `tests/fake-polkit`, and mark only temporary files. `gate.sh` and `settings.sh` also mark `/usr/bin/kwrite`, and only `gate.sh` launches it. `auth.sh` uses temporary files only. Keep the user's open browser, terminal, and shell outside the test and keep real passwords out of scripts. Report which fanotify and polkit paths the tests exercised.
@@ -821,6 +841,7 @@ CI runs all three weekly and on demand (`.github/workflows/fuzz.yml`). See [fuzz
 
 ## Subsystem references
 
+- [Folder protection and mount recovery](subsystems/folder-protection.md#verification)
 - Launch gating, tickets, and protected path resolution: [launch-gate.md](subsystems/launch-gate.md#verification)
 - Authentication, polkit actions, and PAM: [authentication.md](subsystems/authentication.md#verification)
 - KWin script, lock result, tray, and restore panel: [window-management.md](subsystems/window-management.md#implementation-and-verification)

@@ -345,7 +345,9 @@ impl SettingsView {
                 .map(|app| app.name.clone())
                 .unwrap_or_else(|| "—".into()),
         };
-        let enabled = self.daemon && self.apps.iter().any(|app| app.protected);
+        let enabled = self.daemon
+            && (self.apps.iter().any(|app| app.protected)
+                || matches!(&self.folders, Some(Ok(rows)) if !rows.is_empty()));
         let tip = if enabled {
             "top.lockAllHint"
         } else if self.daemon {

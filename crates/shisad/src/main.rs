@@ -151,6 +151,7 @@ struct PendingChange {
 struct PendingUnlock {
     id: u64,
     uid: u32,
+    issue_ticket: bool,
     deadline: Instant,
     /// The lock generations this request started under.
     revocation: (u64, u64),
@@ -941,6 +942,7 @@ fn main() {
                     id,
                     uid,
                     app,
+                    action,
                     sender,
                     revocation,
                 } => {
@@ -962,7 +964,7 @@ fn main() {
                             events: events.clone(),
                             uid,
                             app,
-                            action: POLKIT_LAUNCH,
+                            action,
                             subject: polkit::Subject::BusName(sender),
                             deadline,
                         },
@@ -970,6 +972,7 @@ fn main() {
                     unlocks.push(PendingUnlock {
                         id,
                         uid,
+                        issue_ticket: action == POLKIT_LAUNCH,
                         deadline: deadline + Duration::from_secs(2),
                         revocation,
                     });
@@ -996,6 +999,10 @@ fn main() {
                         }
                         // An unlock request leaves a ticket and nothing else.
                         let wanted = take(&mut unlocks, |u| u.id == id && u.uid == uid);
+                        if wanted.first().is_some_and(|pending| !pending.issue_ticket) {
+                            let _ = bus_tx.send(Msg::ChangeDone { id, result: Ok(()) });
+                            continue;
+                        }
                         if !wanted.is_empty() {
                             // The ticket commits only when no lock started
                             // after the request. The state lock also holds
@@ -1241,6 +1248,7 @@ mod tests {
             .map(|i| PendingUnlock {
                 id: i as u64,
                 uid,
+                issue_ticket: true,
                 deadline: Instant::now(),
                 revocation: (0, 0),
             })

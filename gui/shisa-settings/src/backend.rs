@@ -12,7 +12,7 @@ use crate::state::{
 };
 use futures_util::StreamExt;
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, LOCK_UNCONFIRMED, LockReport, ManagerProxy, WINDOW_BUS_NAME,
+    AppRow, BUS_NAME, FolderRow, LOCK_UNCONFIRMED, LockReport, ManagerProxy, WINDOW_BUS_NAME,
     WINDOW_INTERFACE, WINDOW_PATH,
 };
 use shisa_core::i18n::{self, Language};
@@ -39,6 +39,9 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn set_ui_language(&self, language: Language) -> R<()>;
     fn agent_status(&self) -> BoxFuture<'_, R<bool>>;
     fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppRow>>>;
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderRow>>>;
+    fn has_folders(&self) -> BoxFuture<'_, R<bool>>;
+    fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>>;
     fn list_installed(&self) -> BoxFuture<'_, R<Vec<(String, String, String)>>>;
     fn app_config(&self, app_id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>>;
     fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<(Vec<String>, Vec<String>)>>;
@@ -476,6 +479,29 @@ impl SettingsBackend for LiveBackend {
             let conn = self.links.system().await?;
             let manager = ManagerProxy::new(&conn).await.map_err(err)?;
             manager.list_apps().await.map_err(err)
+        })
+    }
+
+    fn has_folders(&self) -> BoxFuture<'_, R<bool>> {
+        Box::pin(async {
+            let conn = self.links.system().await?;
+            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+            manager.has_folders().await.map_err(err)
+        })
+    }
+
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderRow>>> {
+        Box::pin(async {
+            let conn = self.links.system().await?;
+            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+            manager.list_folders().await.map_err(err)
+        })
+    }
+
+    fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
+        Box::pin(async move {
+            let manager = self.bus.settings_manager().await?;
+            manager.folder(action, &path).await.map_err(err)
         })
     }
 

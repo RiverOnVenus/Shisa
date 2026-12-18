@@ -2,7 +2,7 @@
 Description=Shisa application lock
 Documentation=https://github.com/RiverOnVenus/Shisa
 After=dbus.service
-Wants=dbus.service
+Wants=dbus.service shisa-folders.service
 
 [Service]
 Type=notify

@@ -12,11 +12,13 @@
 use crate::activity;
 use crate::diag::{self, Diag};
 use crate::events::{Event, Events};
+use crate::folders;
 use crate::policy::{Change, NotificationHidingMode, State};
 use futures_channel::oneshot;
 use shisa_core::config::{MAX_PROTECTED_PATHS, valid_app_id};
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, DiagRow, FaillockRow, INTERFACE, LaunchRow, LockRefusals, OBJECT_PATH,
+    AppRow, BUS_NAME, DiagRow, FaillockRow, FolderRow, INTERFACE, LaunchRow, LockRefusals,
+    OBJECT_PATH, POLKIT_FOLDER_PROTECT, POLKIT_FOLDER_REMOVE, POLKIT_FOLDER_UNLOCK, POLKIT_LAUNCH,
     UnhideReply, WindowSnapshot,
 };
 use std::collections::{HashMap, HashSet};
@@ -29,6 +31,12 @@ use zbus::blocking::Connection;
 use zbus::message::Header;
 
 pub type Shared = Arc<Mutex<State>>;
+static FOLDER_COMMIT: Mutex<()> = Mutex::new(());
+
+fn lock_folders(uid: u32) -> Result<(), String> {
+    let _commit = FOLDER_COMMIT.lock().unwrap();
+    folders::request(uid, "lock-all", "").map(|_| ())
+}
 
 pub enum Msg {
     /// A ticket of this user was issued or dropped.
@@ -159,11 +167,18 @@ pub fn screen_locked(
     notify: &mpsc::Sender<Msg>,
     uid: u32,
 ) {
-    let (cleared, destinations) = {
+    let (cleared, destinations, lock_directories) = {
         let _commit = commit.lock().unwrap();
-        let cleared = state.lock().unwrap().screen_locked(uid);
+        let mut state = state.lock().unwrap();
+        let lock_directories = state
+            .policy()
+            .users
+            .get(&uid)
+            .is_none_or(|user| user.clear_on_lock);
+        let cleared = state.screen_locked(uid);
+        drop(state);
         let destinations = settings.lock().unwrap().invalidate(uid);
-        (cleared, destinations)
+        (cleared, destinations, lock_directories)
     };
     for app in cleared {
         debug!(uid, %app, "tickets cleared, every graphical session is locked");
@@ -174,6 +189,9 @@ pub fn screen_locked(
         });
     }
     let _ = notify.send(Msg::SettingsLocked { destinations });
+    if lock_directories && let Err(error) = lock_folders(uid) {
+        error!(uid, %error, "could not lock folders on screen lock");
+    }
 }
 
 /// Cap on threads doing desktop scans for D-Bus calls. The calls are cheap
@@ -239,6 +257,7 @@ pub fn spawn(
     let agents: Arc<Mutex<HashMap<u32, String>>> = Arc::default();
     let waiting: Waiting = Arc::default();
     let iface = ManagerIface {
+        folder_versions: Arc::default(),
         indexes: Arc::default(),
         activity,
         diag,
@@ -360,6 +379,7 @@ const INDEX_AGE: Duration = Duration::from_secs(5);
 type IndexCache = Arc<Mutex<HashMap<u32, (Instant, Arc<shisa_core::desktop::Index>)>>>;
 
 struct ManagerIface {
+    folder_versions: Arc<Mutex<HashMap<u32, u64>>>,
     indexes: IndexCache,
     activity: Arc<activity::Log>,
     diag: Arc<Diag>,
@@ -376,6 +396,104 @@ struct ManagerIface {
 
 #[zbus::interface(name = "io.github.RiverOnVenus.Shisa.Manager")]
 impl ManagerIface {
+    async fn has_folders(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<bool> {
+        let uid = caller_uid(conn, &hdr).await?;
+        folders::registered(uid).map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+    }
+
+    async fn list_folders(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<Vec<FolderRow>> {
+        let uid = caller_uid(conn, &hdr).await?;
+        if matches!(folders::registered(uid), Ok(false)) {
+            return Ok(Vec::new());
+        }
+        self.blocking(uid, move || folders::request(uid, "list", ""))
+            .await?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn folder(
+        &self,
+        action: &str,
+        path: &str,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<()> {
+        let uid = caller_uid(conn, &hdr).await?;
+        if uid == 0 || !folders::valid_path(path) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "invalid folder path or account".into(),
+            ));
+        }
+        let permission = match action {
+            "protect" => Some(POLKIT_FOLDER_PROTECT),
+            "unlock" => Some(POLKIT_FOLDER_UNLOCK),
+            "unprotect" => Some(POLKIT_FOLDER_REMOVE),
+            "lock" => None,
+            _ => {
+                return Err(zbus::fdo::Error::InvalidArgs(
+                    "unknown folder action".into(),
+                ));
+            }
+        };
+        let version = self
+            .folder_versions
+            .lock()
+            .unwrap()
+            .get(&uid)
+            .copied()
+            .unwrap_or(0);
+        let generation = self.state.lock().unwrap().settings_revocation(uid);
+        if let Some(permission) = permission {
+            let sender = hdr
+                .sender()
+                .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?;
+            self.prompt(uid, sender.to_string(), path, permission, (0, 0))
+                .await?;
+        }
+        let state = self.state.clone();
+        let versions = self.folder_versions.clone();
+        let action = action.to_owned();
+        let path = path.to_owned();
+        let result = self
+            .blocking(uid, move || {
+                let _commit = FOLDER_COMMIT.lock().unwrap();
+                {
+                    let mut versions = versions.lock().unwrap();
+                    let current = versions.entry(uid).or_default();
+                    if permission.is_some()
+                        && (*current != version
+                            || state.lock().unwrap().settings_revocation(uid) != generation)
+                    {
+                        return Err("locked before the authorization completed".into());
+                    }
+                    *current += 1;
+                }
+                folders::request(uid, &action, &path).map(|_| ())
+            })
+            .await?;
+        let agent = self.agents.lock().unwrap().get(&uid).cloned();
+        if let Some(agent) = agent {
+            let _ = conn
+                .emit_signal(
+                    Some(agent.as_str()),
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "FoldersChanged",
+                    &(),
+                )
+                .await;
+        }
+        result.map_err(zbus::fdo::Error::Failed)
+    }
+
     async fn list_apps(
         &self,
         #[zbus(header)] hdr: Header<'_>,
@@ -522,6 +640,11 @@ impl ManagerIface {
             {
                 debug!("SettingsLocked: {e}");
             }
+        }
+        if global && !matches!(folders::registered(uid), Ok(false)) {
+            self.blocking(uid, move || lock_folders(uid))
+                .await?
+                .map_err(zbus::fdo::Error::Failed)?;
         }
         Ok(())
     }
@@ -975,6 +1098,18 @@ impl ManagerIface {
             }
             current
         };
+        self.prompt(uid, sender, app_id, POLKIT_LAUNCH, revocation)
+            .await
+    }
+
+    async fn prompt(
+        &self,
+        uid: u32,
+        sender: String,
+        app_id: &str,
+        action: &'static str,
+        revocation: (u64, u64),
+    ) -> zbus::fdo::Result<()> {
         let id = self.events.next_id();
         let (tx, rx) = oneshot::channel();
         if !register_waiter(&self.waiting, id, uid, tx) {
@@ -985,6 +1120,7 @@ impl ManagerIface {
         self.events.push(Event::UnlockRequest {
             id,
             uid,
+            action,
             app: app_id.to_string(),
             sender,
             revocation,

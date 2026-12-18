@@ -223,6 +223,39 @@ pub fn error_text(text: &str, language: Language) -> String {
 /// be absolute" are separate conditions but both name an absolute path).
 const ERROR_TEXT: &[(&str, &str)] = &[
     (
+        "folder registered but lock failed",
+        "文件夹已登记，锁定失败。请检查文件夹状态。",
+    ),
+    (
+        "lock-all failed for",
+        "有文件夹未能锁定，请检查文件夹状态。",
+    ),
+    (
+        "folder cover still mounted",
+        "文件夹仍被挂载。请恢复原父目录路径或重启后再取消保护。",
+    ),
+    (
+        "folder service:",
+        "文件夹服务无响应。请检查 shisa-folders 服务。",
+    ),
+    (
+        "folder already protected or overlapping",
+        "文件夹已受保护，或与已有的保护路径重叠。",
+    ),
+    ("folder is not protected", "此文件夹未受保护。"),
+    ("choose a folder inside", "请选择主目录内的文件夹。"),
+    (
+        "unsupported home filesystem",
+        "主目录所在的文件系统暂不受支持。",
+    ),
+    ("folder identity changed", "原文件夹已更换，请重新登记。"),
+    ("folder belongs to another account", "目录属于其他用户。"),
+    ("folder is a mount point", "此文件夹是挂载点。"),
+    ("nested mount in folder path", "路径中包含其他挂载点。"),
+    ("unrelated mount at folder path", "此路径已被其他挂载占用。"),
+    ("invalid folder path", "文件夹路径无效。"),
+    ("too many protected folders", "受保护的文件夹数量已达上限。"),
+    (
         "too many pending authentication requests",
         "还有一个认证没有结束，完成或取消后再试。",
     ),

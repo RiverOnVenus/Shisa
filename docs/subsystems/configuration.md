@@ -61,6 +61,10 @@ credentials.
 - `ListApps` exposes both configured and successfully marked paths so a
   configured app with no effective coverage is distinguishable from an
   unprotected app.
+- `HasFolders` checks for a per-UID registry. `ListFolders` returns path and
+  state pairs. `Folder` changes a registration or its lock state. The agent
+  refreshes on `FoldersChanged`. [Folder registrations](folder-protection.md)
+  live separately from the app policy in `/var/lib/shisa-folders`.
 - A launch ticket cannot authorize settings. The settings window must
   register against the daemon instance it will call. A global or screen lock
   ends retained settings authorization. See
@@ -99,7 +103,8 @@ See [Window management](window-management.md) for its completion contract.
 ## CLI
 
 `shisa --help` and [the user guide](../../README.md#command-line-usage)
-list commands. `shisa lock` with no app ID selects all apps. An empty
+list commands. `shisa lock` with no app ID selects all apps and registered
+folders. `shisa folder list` reports individual folder states. An empty
 explicit argument is a usage error. `status` tells the caller if their
 policy could not be read, since the same empty app list can also mean
 protection has yet to be configured.

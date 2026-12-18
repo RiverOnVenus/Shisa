@@ -23,8 +23,9 @@ package=$(as_builder makepkg --packagelist)
 pacman -Qip "$package"
 pacman -Qlp "$package" | tee /out/package-files.txt
 for path in \
-    /usr/bin/{shisa,shisad,shisa-agent,shisa-settings} \
-    /usr/lib/systemd/{system/shisad,user/shisa-agent}.service \
+    /usr/bin/{shisa,shisad,shisa-folders,shisa-agent,shisa-settings} \
+    /usr/lib/systemd/{system/shisad,system/shisa-folders,user/shisa-agent}.service \
+    /usr/share/kio/servicemenus/shisa-folder.desktop \
     /usr/share/polkit-1/{actions/io.github.RiverOnVenus.Shisa.policy,rules.d/49-shisa-admin.rules}; do
     grep -Fx "shisa $path" /out/package-files.txt
 done

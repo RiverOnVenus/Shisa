@@ -40,6 +40,7 @@ pub type OpenSettingsCallback =
 type InstalledRead = futures_util::future::Shared<Task<()>>;
 
 struct Snapshot {
+    has_folders: bool,
     counts: Result<HashMap<String, u32>, String>,
     protected: Option<Vec<shisa_core::dbus::AppRow>>,
     refusals: Option<Option<LockRefusalSummary>>,
@@ -48,7 +49,7 @@ struct Snapshot {
 
 impl Snapshot {
     async fn read(backend: &dyn SettingsBackend, installed: Option<InstalledRead>) -> Self {
-        let (counts, (), protected, refusals) = futures_util::join!(
+        let (counts, (), protected, refusals, folders) = futures_util::join!(
             backend.hidden_apps(),
             async {
                 if let Some(read) = installed {
@@ -57,9 +58,11 @@ impl Snapshot {
             },
             backend.list_apps(),
             backend.refusals_since_lock(),
+            backend.has_folders(),
         );
         let agent_missing = counts.is_err() && !backend.agent_status().await.unwrap_or(false);
         Self {
+            has_folders: folders.unwrap_or(false),
             counts,
             protected: protected.ok(),
             refusals: refusals.ok(),
@@ -290,7 +293,10 @@ impl RestoreView {
             self.error.clear()
         }
         if snapshot.protected.is_some() || !background {
-            self.has_protected = snapshot.protected.as_ref().map(|rows| !rows.is_empty());
+            self.has_protected = snapshot
+                .protected
+                .as_ref()
+                .map(|rows| !rows.is_empty() || snapshot.has_folders);
         }
         if snapshot.refusals.is_some() || !background {
             self.refusals = snapshot.refusals.flatten();

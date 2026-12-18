@@ -230,6 +230,112 @@ impl SettingsView {
         )
     }
 
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t(self.lang, "folder.add").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if matches!(result, Ok(Ok(None))) {
+                    return;
+                }
+                if let Ok(Ok(Some(paths))) = result
+                    && let [selected] = paths.as_slice()
+                    && let Some(path) = selected.to_str()
+                {
+                    view.change(Change::Folder("protect", path.into()), window, cx);
+                    return;
+                }
+                view.error = t(view.lang, "folder.selectError");
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn folder_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
+        let lang = self.lang;
+        let header = prefrow(false, narrow, colors)
+            .pb(px(0.0))
+            .min_h(px(0.0))
+            .child(column().child(label(t(lang, "folder.title"), colors.fg)))
+            .child(
+                text_button(
+                    "folder-add",
+                    t(lang, "folder.add"),
+                    self.busy || !matches!(self.folders, Some(Ok(_))),
+                    colors,
+                    cx.listener(|view, _, window, cx| view.choose_folder(window, cx)),
+                )
+                .test_support(),
+            );
+        let mut card = card_list(colors).mt(px(14.0)).child(header).child(
+            sub(t(lang, "folder.note"), colors.muted)
+                .px(px(14.0))
+                .pb(px(9.0)),
+        );
+        let rows = match &self.folders {
+            Some(Ok(rows)) => rows,
+            Some(Err(_)) => {
+                return card.child(
+                    prefrow(true, narrow, colors)
+                        .child(sub(t(lang, "folder.readError"), colors.muted)),
+                );
+            }
+            None => return card,
+        };
+        for (index, (path, status)) in rows.iter().enumerate() {
+            let (state, action, key) = match status.as_str() {
+                "locked" => ("folder.locked", "unlock", "folder.unlock"),
+                "unlocked" => ("folder.unlocked", "lock", "folder.lock"),
+                _ => ("folder.unavailable", "lock", "folder.retry"),
+            };
+            let target = path.clone();
+            let remove = path.clone();
+            let buttons = group(narrow)
+                .child(
+                    text_button(
+                        ("folder-toggle", index),
+                        t(lang, key),
+                        self.busy,
+                        colors,
+                        cx.listener(move |view, _, window, cx| {
+                            view.change(Change::Folder(action, target.clone()), window, cx)
+                        }),
+                    )
+                    .test_support(),
+                )
+                .child(
+                    danger_text_button(
+                        ("folder-remove", index),
+                        t(lang, "folder.remove"),
+                        self.busy,
+                        None,
+                        colors,
+                        cx.listener(move |view, _, window, cx| {
+                            view.change(Change::Folder("unprotect", remove.clone()), window, cx)
+                        }),
+                    )
+                    .test_support(),
+                );
+            card = card.child(
+                prefrow(true, narrow, colors)
+                    .child(
+                        column()
+                            .child(label(path.clone(), colors.fg).truncate())
+                            .child(sub(t(lang, state), colors.muted)),
+                    )
+                    .child(buttons),
+            );
+        }
+        card
+    }
+
     pub(super) fn general_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
@@ -292,6 +398,13 @@ impl SettingsView {
             }
         } else if self.error.is_empty() {
             page = page.child(skeleton_card(colors).mt(px(14.0)));
+        }
+        if contains(&t(lang, "folder.title"))
+            || contains(&t(lang, "folder.note"))
+            || matches!(&self.folders, Some(Ok(rows)) if rows.iter().any(|(path, _)| contains(path)))
+        {
+            found = true;
+            page = page.child(self.folder_card(narrow, cx));
         }
         if let Some(files) = &self.files
             && files.read(cx).matches_query(&needle)

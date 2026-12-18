@@ -16,6 +16,35 @@ pub const WINDOW_INTERFACE: &str = "io.github.RiverOnVenus.Shisa.Window";
 /// polkit actions, defined in io.github.<user>.Shisa.policy.
 pub const POLKIT_LAUNCH: &str = "io.github.RiverOnVenus.Shisa.launch";
 pub const POLKIT_CHANGE: &str = "io.github.RiverOnVenus.Shisa.change";
+pub const POLKIT_FOLDER_UNLOCK: &str = "io.github.RiverOnVenus.Shisa.folder-unlock";
+pub const POLKIT_FOLDER_PROTECT: &str = "io.github.RiverOnVenus.Shisa.folder-protect";
+pub const POLKIT_FOLDER_REMOVE: &str = "io.github.RiverOnVenus.Shisa.folder-remove";
+
+pub fn notify(message: &str, timeout_ms: i32, icon: &str) -> zbus::Result<u32> {
+    let conn = zbus::blocking::connection::Builder::session()?
+        .method_timeout(std::time::Duration::from_millis(750))
+        .build()?;
+    let proxy = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )?;
+    let hints = std::collections::HashMap::<String, zbus::zvariant::Value>::new();
+    proxy.call(
+        "Notify",
+        &(
+            "Shisa",
+            0u32,
+            icon,
+            "Shisa",
+            message,
+            Vec::<String>::new(),
+            hints,
+            timeout_ms,
+        ),
+    )
+}
 
 /// The answering service is not on the bus. A timeout, a permission error,
 /// or a method the service does not implement keeps its normal handling.
@@ -46,6 +75,7 @@ pub fn method_absent(error: &zbus::Error) -> bool {
 /// One row of the application list: id, ticket state, configured paths and
 /// the paths that were actually marked.
 pub type AppRow = (String, bool, Vec<String>, Vec<String>);
+pub type FolderRow = (String, String);
 
 /// Protected app IDs and window allowances from the same policy read.
 pub type WindowSnapshot = (Vec<String>, Vec<String>);
@@ -118,6 +148,9 @@ pub trait Manager {
     /// App id, whether a ticket is held now, configured paths, and the paths
     /// that were actually marked.
     fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
+    fn list_folders(&self) -> zbus::Result<Vec<FolderRow>>;
+    fn has_folders(&self) -> zbus::Result<bool>;
+    fn folder(&self, action: &str, path: &str) -> zbus::Result<()>;
     /// Drop tickets and window permissions. An empty app id drops all of them.
     fn lock(&self, app_id: &str) -> zbus::Result<()>;
     /// Hide one app's windows but keep its ticket, so restoring them can

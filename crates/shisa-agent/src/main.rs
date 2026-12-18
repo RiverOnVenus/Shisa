@@ -157,6 +157,7 @@ struct LockRefusalSummary {
 
 struct TrayState {
     protected_count: usize,
+    has_folders: bool,
     hidden_windows: ((u64, u64), HashMap<String, u32>),
     /// Apps with a valid launch ticket. `None` means no daemon read has
     /// confirmed it, and the tray keeps a non-green state while nothing is
@@ -638,6 +639,7 @@ fn main() -> std::process::ExitCode {
     let faillock_notifier: Arc<Mutex<FaillockNotifier>> = Arc::default();
     let tray = TrayState {
         protected_count: 0,
+        has_folders: false,
         hidden_windows: Default::default(),
         ticketed: None,
         last_lock: None,
@@ -898,6 +900,9 @@ fn signal_loop(
         let Some(member) = message.header().member().map(|m| m.as_str().to_string()) else {
             continue;
         };
+        if member == "FoldersChanged" {
+            refresh.request(false);
+        }
         if member == "GlobalLocked" {
             queued.lock().unwrap().invalidate_restores();
             refresh.request(false);
@@ -992,8 +997,11 @@ fn action_loop(
                     Err(e) => {
                         let language = i18n::current();
                         let message = match language {
-                            Language::ZhCn => format!("锁定受保护应用失败：{e}"),
-                            Language::En => format!("Locking protected apps failed: {e}"),
+                            Language::ZhCn => format!(
+                                "全局锁定未完成：{}",
+                                i18n::error_text(&e.to_string(), language)
+                            ),
+                            Language::En => format!("Lock incomplete: {e}"),
                         };
                         notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
                     }
@@ -1163,35 +1171,7 @@ fn notify_lock(
 /// after the previous result has expired. The focus-loss hint shares this
 /// path.
 fn notify(message: &str, timeout_ms: i32, icon: &str) -> bool {
-    let result = (|| -> zbus::Result<u32> {
-        // A hung notification service must not hold the action thread after
-        // the lock result is already known.
-        let conn = zbus::blocking::connection::Builder::session()?
-            .method_timeout(Duration::from_millis(750))
-            .build()?;
-        let proxy = Proxy::new(
-            &conn,
-            NOTIFY_SERVICE,
-            "/org/freedesktop/Notifications",
-            NOTIFY_SERVICE,
-        )?;
-        let hints = HashMap::<String, zbus::zvariant::Value>::new();
-        let id = proxy.call(
-            "Notify",
-            &(
-                "Shisa",
-                0u32,
-                icon,
-                "Shisa",
-                message,
-                Vec::<String>::new(),
-                hints,
-                timeout_ms,
-            ),
-        )?;
-        Ok(id)
-    })();
-    match result {
+    match shisa_core::dbus::notify(message, timeout_ms, icon) {
         Ok(_) => true,
         Err(e) => {
             warn!("notification: {e}");
@@ -1667,6 +1647,7 @@ mod tests {
             hidden_windows: ((1, 1), HashMap::from([("org.kde.kate".into(), 2)])),
             ticketed: None,
             protected_count: 2,
+            has_folders: false,
             last_lock: Some("已收起 2 个窗口".into()),
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1702,6 +1683,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: None,
             protected_count: 0,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1715,6 +1697,13 @@ mod tests {
         };
         assert!(!lock_all.enabled);
         assert!(lock_all.label.contains("没有受保护的应用"));
+        let folder_only = TrayState {
+            has_folders: true,
+            ..tray
+        };
+        assert!(
+            matches!(&folder_only.menu()[1], MenuItem::Standard(item) if item.enabled && item.label.contains("文件夹"))
+        );
     }
 
     #[test]
@@ -1724,6 +1713,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: None,
             protected_count: 2,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: true,
@@ -1746,6 +1736,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: Some(TicketCounts::default()),
             protected_count: 1,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1798,6 +1789,7 @@ mod tests {
                 total: 2,
             }),
             protected_count: 2,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1855,6 +1847,7 @@ mod tests {
             hidden_windows: ((1, 1), HashMap::from([("org.kde.kate".into(), 2)])),
             ticketed: None,
             protected_count: 1,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1962,6 +1955,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: Some(TicketCounts::default()),
             protected_count: 1,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,

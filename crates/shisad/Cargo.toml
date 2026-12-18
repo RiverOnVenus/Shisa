@@ -29,6 +29,10 @@ model = []
 name = "shisad"
 path = "src/main.rs"
 
+[[bin]]
+name = "shisa-folders"
+path = "src/folders/main.rs"
+
 [[bench]]
 name = "policy"
 harness = false

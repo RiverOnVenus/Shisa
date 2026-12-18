@@ -8,7 +8,9 @@
 | Fedora       | `packaging/nfpm.yaml`     | `fedora:latest`        |
 | Debian       | `packaging/nfpm.yaml`     | `debian:12`            |
 
-The [packages workflow](../.github/workflows/packages.yml) builds all three packages on a published release and on manual dispatch. The tag must match the tagged `PKGBUILD` version. All three builds run the Rust workspace tests, including GPUI tests with mock services. The KWin job runs the Node.js script suite. The Arch job runs `makepkg`, checks the file list and includes the libalpm hook. Its `check()` also runs the KWin script tests and the virtual KWin test, which skips when its tools are missing. The Fedora and Debian jobs build in `fedora:latest` and `debian:12` and package the four binaries with nfpm.
+The [packages workflow](../.github/workflows/packages.yml) builds all three packages on a published release and on manual dispatch. The tag must match the tagged `PKGBUILD` version. All three builds run the Rust workspace tests, including GPUI tests with mock services. The KWin job runs the Node.js script suite. The Arch job runs `makepkg`, checks the file list and includes the libalpm hook. Its `check()` also runs the KWin script tests and the virtual KWin test, which skips when its tools are missing. The Fedora and Debian jobs build in `fedora:latest` and `debian:12` and package the five binaries with nfpm.
+
+All three recipes include `/usr/bin/shisa-folders`, the system unit `shisa-folders.service`, and the Dolphin service menu at `/usr/share/kio/servicemenus/shisa-folder.desktop`. `shisad.service` starts the helper through `Wants=`. The helper follows stops and restarts of `shisad.service` through `PartOf=`. Only the helper unit allows `mount` and `umount2` for [folder protection](subsystems/folder-protection.md).
 
 The upload job attaches the three x86_64 packages and one combined `SHA256SUMS` to the release. It preserves existing assets, compares them byte for byte, and fails if an existing asset differs from the build. A failed distro build still uploads the packages that succeeded, then fails the job. Delete the partial `SHA256SUMS` from the release before re-running so the full checksum file can replace it.
 
@@ -31,7 +33,7 @@ The source archive and its checksum depend on the tag, so keep this order.
 7. Once the packages workflow finishes, record the result in [Verification state](#verification-state). Title the follow-up pull requests `packaging: X.Y.Z checksum and release record` or `docs: record the X.Y.Z release`.
 8. Copy `PKGBUILD`, `shisa.install`, and `.SRCINFO` to the AUR checkout and build once in a clean chroot with `extra-x86_64-build` or `paru -S --chroot aur/shisa`.
 
-`make-source.sh` checks the tagged workspace version against the PKGBUILD. All four binaries inherit that version, which the settings window compares with the running daemon.
+`make-source.sh` checks the tagged workspace version against the PKGBUILD. All five binaries inherit that version, which the settings window compares with the running daemon.
 
 If hashing or generating the package metadata fails, `release.sh` leaves the existing `PKGBUILD` and `.SRCINFO` in place.
 
@@ -53,7 +55,7 @@ A later formal package with the same base `pkgrel` sorts below the local decimal
 
 ## Build a Fedora or Debian package locally
 
-Build on the target distribution so the binaries link against compatible system libraries. CI builds inside the matching container. Build all four binaries with Cargo, then package them with nfpm. The version comes from the PKGBUILD for a worktree build or from the release tag in CI.
+Build on the target distribution so the binaries link against compatible system libraries. CI builds inside the matching container. Build all five binaries with Cargo, then package them with nfpm. The version comes from the PKGBUILD for a worktree build or from the release tag in CI.
 
 ```sh
 version=$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD)
@@ -61,7 +63,7 @@ out=$(mktemp -d "${TMPDIR:?}/shisa-nfpm.XXXXXXXX")
 mkdir -p "$out/bin"
 cargo build --release --locked
 install -Dm755 target/release/shisad target/release/shisa target/release/shisa-agent "$out/bin/"
-install -Dm755 target/release/shisa-settings "$out/bin/"
+install -Dm755 target/release/shisa-settings target/release/shisa-folders "$out/bin/"
 
 docker run --rm \
   --user "$(id -u):$(id -g)" \
@@ -127,13 +129,14 @@ With approval, install with `pacman -U` on Arch, `dnf install` for the RPM, or `
 3. Restart `plasma-plasmashell.service` after a tray icon change so Plasma drops its cached pixmaps. The agent does not need a restart unless its binary changed.
 4. Run `pacman -Qkk shisa`, `rpm -V shisa`, or `dpkg -V shisa`. On Arch, expect 0 changed files.
 5. Confirm `/etc/shisa/users` is 0700 and the files under it are 0600. The 0.1.3 install script migrated these modes.
-6. Check that `Diagnostics` reports the package version and that both services are active.
+6. Check that `Diagnostics` reports the package version and that `shisad.service`, `shisa-folders.service` and the user unit `shisa-agent.service` are active.
+7. In an approved test session, use a disposable local folder to check the Dolphin menu, password prompts and `shisa folder list`. Verify that `shisa lock` locks the folder again. Unprotect the test folder and confirm its original contents are accessible.
 
 The libalpm hook marks a replaced protected file's new inode during the transaction, before the daemon's 30-second poll. A settings-only package does not need a service restart, because the settings assets are compiled into `shisa-settings`. Follow [Tests and verification](testing.md) for the behavioral checks after an upgrade.
 
 `/etc/shisa` and `/etc/shisa/users` are created by `shisad.service` at startup, not by the install script. Uninstall keeps both, plus the `shisa-lock` account. Remove them by hand if needed. The old `/etc/pam.d/shisa` is no longer part of the package. A modified copy is left as `.pacsave` and `post_upgrade` only warns about it.
 
-Before uninstalling, use **Undo changes** in **General → File changes**. The Arch, Fedora, and Debian removal hooks print the instruction. Run it while the settings app and shisad are still installed.
+Before uninstalling, remove each user's registrations with **Unprotect** in **General → Folder protection** and use **Undo changes** in **General → File changes**. Run both while the services are available. A clean stop releases mounts. The package manager leaves the private registry directory `/var/lib/shisa-folders` in place.
 
 ## Dependency advisories
 

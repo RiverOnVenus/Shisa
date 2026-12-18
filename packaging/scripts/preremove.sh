@@ -10,6 +10,7 @@ cat <<'EOF'
 Shisa's configuration in /etc/shisa and the shisa-lock account are kept.
 
 Before removing Shisa, open General → File changes and choose "Undo changes".
+Unprotect any folders in General to remove their registrations before uninstalling.
 
 To stop the services before removing them:
 

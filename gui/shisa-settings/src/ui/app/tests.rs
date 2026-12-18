@@ -24,6 +24,7 @@ const TELEGRAM: &str = "io.github.tdesktop_x64.TDesktop";
 #[derive(Default)]
 struct Mock {
     writes: Mutex<Vec<String>>,
+    folders: Mutex<Vec<shisa_core::dbus::FolderRow>>,
     scans: Mutex<usize>,
     scan_gate: Mutex<Option<async_channel::Receiver<()>>>,
     inventory_gate: Mutex<Option<(usize, async_channel::Receiver<()>)>>,
@@ -80,6 +81,25 @@ impl SettingsBackend for Mock {
             ),
             ("ayugram".into(), true, vec![], vec![]),
         ]))
+    }
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<shisa_core::dbus::FolderRow>>> {
+        ready(Ok(self.folders.lock().unwrap().clone()))
+    }
+    fn has_folders(&self) -> BoxFuture<'_, R<bool>> {
+        ready(Ok(!self.folders.lock().unwrap().is_empty()))
+    }
+    fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
+        let mut folders = self.folders.lock().unwrap();
+        folders.retain(|row| row.0 != path);
+        if action != "unprotect" {
+            let status = if action == "unlock" {
+                "unlocked"
+            } else {
+                "locked"
+            };
+            folders.push((path.clone(), status.into()));
+        }
+        self.record(format!("{action} {path}"))
     }
     fn list_installed(&self) -> BoxFuture<'_, R<Vec<(String, String, String)>>> {
         *self.scans.lock().unwrap() += 1;
@@ -429,6 +449,35 @@ fn sidebar_filters_and_disabled_protection(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(view.read(cx).selected.as_deref(), Some("alma")));
     click(cx, handle, "protect");
     assert!(mock.writes.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn folder_controls_refresh_after_each_change(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    mock.folders
+        .lock()
+        .unwrap()
+        .push(("/home/user/Video library".into(), "locked".into()));
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search.update(cx, |state, cx| {
+            state.replace_all("Video library", window, cx)
+        });
+    });
+    click(cx, handle, ("folder-toggle", 0usize));
+    click(cx, handle, ("folder-toggle", 0usize));
+    click(cx, handle, ("folder-remove", 0usize));
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        [
+            "unlock /home/user/Video library",
+            "lock /home/user/Video library",
+            "unprotect /home/user/Video library"
+        ]
+    );
 }
 
 #[gpui_kit::test]
@@ -861,6 +910,14 @@ fn render_settings_windows() {
     cx.update(init);
     let mock = Arc::new(Mock {
         icons: true,
+        folders: Mutex::new(vec![
+            ("/home/user/Videos/Private".into(), "locked".into()),
+            ("/home/user/Photos".into(), "unlocked".into()),
+            (
+                "/home/user/Videos/Archive/Family recordings/Original footage".into(),
+                "unavailable".into(),
+            ),
+        ]),
         ..Default::default()
     });
     let capture = |cx: &mut HeadlessAppContext, handle, name: &str| {
@@ -926,6 +983,17 @@ fn render_settings_windows() {
             .unwrap();
             capture(&mut cx, handle, &format!("{page:?}-{width}"));
         }
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.navigate(SettingsPage::General, window, cx);
+                view.language(Language::En, window, cx);
+                view.settings_search.update(cx, |state, cx| {
+                    state.replace_all("Folder protection", window, cx)
+                });
+            })
+        })
+        .unwrap();
+        capture(&mut cx, handle, &format!("folders-{width}"));
     }
     let handle = cx
         .open_window(size(px(384.), px(400.)), |window, cx| {

@@ -4,9 +4,9 @@
 
 # Shisa
 
-### KDE Plasma 6（Wayland）上的应用锁
+### KDE Plasma 6（Wayland）上的应用和文件夹保护
 
-短时间借出已解锁的桌面时收起私密窗口，之后要输入单独的应用锁密码，才能恢复窗口或重新启动这些应用。
+借出已解锁的桌面前，收起私密窗口并锁定指定文件夹。恢复窗口、启动受保护的应用或解锁文件夹时，使用单独的应用锁密码。
 
 [![Test](https://github.com/RiverOnVenus/Shisa/actions/workflows/test.yml/badge.svg)](https://github.com/RiverOnVenus/Shisa/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/RiverOnVenus/Shisa?label=release&color=111111)](https://github.com/RiverOnVenus/Shisa/releases)
@@ -42,7 +42,7 @@ sudo dnf install ./shisa-<version>-1.x86_64.rpm
 sudo apt install ./shisa_<version>-1_amd64.deb
 ```
 
-**设置应用锁密码并启动两个服务。**
+**设置应用锁密码并启动服务。** `shisad.service` 会自动启动 `shisa-folders.service`。
 
 ```sh
 sudo passwd shisa-lock
@@ -51,11 +51,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now shisa-agent.service
 ```
 
-<sub>应用锁密码属于 `shisa-lock` 账号，和登录密码分开。升级后重启这两个服务，再重新打开 Shisa 设置。在终端运行 `shisa doctor` 可以检查服务、密码和配置。Fedora 和 Debian 包由 CI 构建，暂无真机 KDE 验收。</sub>
+<sub>应用锁密码属于 `shisa-lock` 账号，和登录密码分开。升级后重启 `shisad.service` 和用户服务 `shisa-agent.service`，再重新打开 Shisa 设置。在终端运行 `shisa doctor` 可以检查守护进程、会话代理、密码和配置。Fedora 和 Debian 包由 CI 构建，暂无真机 KDE 验收。</sub>
 
 **保护应用。** 打开 **Shisa 设置**，给每个需要保护的应用开启「启动时要求认证」。
 
-**借出桌面前**，右键点击托盘图标，选择「锁定受保护应用」。受保护的窗口会收起，启动凭证会撤销。如果所有受保护应用都未开启通知隐藏，确认通知可能建议用勿扰减少弹窗。如果只有部分应用开启，提示会说明这些应用在勿扰期间收到的新通知仍会出现在通知历史中。
+**保护文件夹。** 打开 **Shisa 设置 → 通用 → 文件夹保护**，选择「添加并锁定…」。也可以在 Dolphin 中右键点击一个本地文件夹，使用「Shisa」菜单。
+
+**借出桌面前**，右键点击托盘图标，选择「锁定应用和文件夹」。未登记文件夹时，菜单显示「锁定受保护应用」。Shisa 会锁定已登记的文件夹、收起受保护的窗口并撤销启动凭证。如果所有受保护应用都未开启通知隐藏，确认通知可能建议用勿扰减少弹窗。如果只有部分应用开启，提示会说明这些应用在勿扰期间收到的新通知仍会出现在通知历史中。
 
 **拿回桌面后**，如果受保护应用的托盘图标能打开它的窗口，直接点应用自己的图标即可。出现提示时输入应用锁密码，窗口就会切到前台。也可以从 Shisa 托盘图标打开「恢复窗口」并选择应用。窗口会带着原来的状态和未保存的内容一起回来。
 
@@ -72,6 +74,22 @@ systemctl --user enable --now shisa-agent.service
 受保护应用关掉最后一个窗口后会失去窗口权限。免密时长内重新打开会沿用现有凭证。凭证过期或手动锁定后，从应用自己的托盘图标或恢复面板打开窗口时会要求输入应用锁密码。
 
 设置页的「锁定时清理剪贴板」默认关闭。开启后，全局锁定会通过 `org.kde.klipper` 清空当前剪贴板和 Klipper 历史，避免刚复制的验证码或链接还留在粘贴菜单里。它只在 Plasma 的 Klipper 运行时生效。锁定单个应用不会清理剪贴板。
+
+### 文件夹保护
+
+文件夹保护需要包含 `shisa-folders` 的版本。每个账号最多可登记 64 个互不包含的文件夹，支持 ext4、Btrfs、XFS 和 F2FS。请选择自己主目录 `/home/<用户名>` 下的子目录。从主目录到目标文件夹的各级目录都必须归自己所有，路径中不能有符号链接，也不能跨越挂载点。主目录本身和挂载点无法登记。
+
+```sh
+shisa folder protect "$HOME/Videos/Private"
+shisa folder list
+shisa folder unlock "$HOME/Videos/Private"
+shisa folder lock "$HOME/Videos/Private"
+shisa folder unprotect "$HOME/Videos/Private"
+```
+
+添加后立即锁定。添加、解锁和取消保护每次都需要应用锁密码。解锁会保留登记，取消保护会移除登记并保留原文件。`shisa lock` 会锁定全部已登记的文件夹。开启「锁屏时收回认证」后，锁屏也会锁定这些文件夹。应用的免密时长对文件夹无效。
+
+Shisa 通过绑定挂载覆盖原路径，锁定时无需读取或加密文件。已打开的文件和缓存的预览仍可能可见，使用独立私有挂载命名空间的应用也可能保留访问权限。托盘圆环只显示应用和窗口状态。借出桌面前，可在「文件夹保护」或 `shisa folder list` 中检查锁定状态。路径不可用时，恢复原目录后重试锁定。若要保护替换后的目录，先取消原登记，再重新添加。
 
 ### 失焦后隐藏
 
@@ -103,10 +121,12 @@ systemctl --user enable --now shisa-agent.service
   shisa doctor             检查服务、密码和配置，并给出修复命令
   shisa report [-o <path>]  收集脱敏后的诊断信息、日志和最近启动记录
   shisa lock [<app-id>]    收回全部或一个应用的认证
-  shisa unlock <app-id>    现在认证一个应用，宽限期内启动不再询问
+  shisa unlock <app-id>    现在认证一个应用，免密时长内启动不再询问
   shisa protect <app-id>   保护一个应用（需要应用锁密码）
   shisa unprotect <app-id> 取消保护
   shisa resolve <app-id>   查看 desktop 文件解析出的启动入口
+  shisa folder list        查看文件夹保护状态
+  shisa folder protect|lock|unlock|unprotect <路径>  保护、锁定、解锁或取消保护
 
 app-id 是 desktop 文件名去掉 .desktop，例如 org.kde.dolphin。
 用 shisa status 或设置窗口查看受保护的应用。
@@ -125,7 +145,7 @@ Shisa 不修改桌面入口、应用二进制、进程和应用数据。它的�
 
 ## 卸载
 
-卸载前打开 **Shisa 设置 → 通用 → 文件改动**，点「撤销改动」，恢复 Shisa 改过的通知设置。
+停止服务前，先在 **Shisa 设置 → 通用 → 文件夹保护** 中逐个选择「取消保护」，再到「文件改动」点击「撤销改动」，恢复通知设置。服务正常停止时会卸载覆盖目录。若 `/var/lib/shisa-folders` 中仍有登记，服务下次启动时会再次尝试锁定这些路径。
 
 先停服务，再用包管理器卸载：
 

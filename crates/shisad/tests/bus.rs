@@ -786,6 +786,39 @@ fn a_refused_launch_reaches_the_agent() {
 }
 
 #[test]
+fn folder_authentication_cannot_commit_after_a_lock() {
+    if uid() == 0 {
+        return;
+    }
+    let _serial = ONE_BUS.lock().unwrap_or_else(|error| error.into_inner());
+    let _bus = PrivateBus::start("folder-authorization");
+    let state = state();
+    let (events, replies) = start_daemon(state.clone());
+    let conn = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&conn).unwrap();
+    assert!(manager.folder("unlock", "/home/user/../other").is_err());
+    assert!(manager.folder("release-all", "/home/user/Private").is_err());
+    assert!(events.drain().is_empty());
+    let caller = conn.clone();
+    let pending = std::thread::spawn(move || {
+        ManagerProxyBlocking::new(&caller)
+            .unwrap()
+            .folder("unlock", "/home/user/Private")
+    });
+    let (id, owner, path) = wait_unlock(&events);
+    assert_eq!((owner, path.as_str()), (uid(), "/home/user/Private"));
+    state.lock().unwrap().invalidate_settings(uid());
+    replies
+        .send(Msg::ChangeDone { id, result: Ok(()) })
+        .unwrap();
+    let error = pending.join().unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("locked before the authorization completed"),
+        "{error}"
+    );
+}
+
+#[test]
 fn unlock_waits_for_authentication_and_rejects_unknown_apps() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
     let _bus = PrivateBus::start("unlock");

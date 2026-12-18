@@ -133,9 +133,23 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "crumb.general" => "通用",
         "crumb.activity" => "最近启动",
         "top.search" => "查找设置",
-        "top.lockAll" => "锁定受保护应用",
-        "top.lockAllNone" => "没有受保护的应用",
-        "top.lockAllHint" => "锁定所有受保护的应用。设置窗口会关闭，以结束本次授权。",
+        "top.lockAll" => "全部锁定",
+        "top.lockAllNone" => "没有受保护的应用或文件夹",
+        "top.lockAllHint" => "锁定受保护的应用和文件夹。设置窗口会关闭，以结束本次授权。",
+        "folder.title" => "文件夹保护",
+        "folder.note" => {
+            "选择主目录中的本地文件夹。锁定仅限制原路径访问，文件未加密。已打开的文件和预览仍可见，部分沙盒应用可能保留访问权限。"
+        }
+        "folder.add" => "添加并锁定…",
+        "folder.lock" => "锁定",
+        "folder.unlock" => "解锁",
+        "folder.locked" => "已锁定",
+        "folder.unlocked" => "已解锁",
+        "folder.unavailable" => "路径不可用或目录已更换",
+        "folder.retry" => "重试锁定",
+        "folder.remove" => "取消保护",
+        "folder.selectError" => "无法读取所选文件夹。",
+        "folder.readError" => "无法读取文件夹状态，请检查文件夹服务和 shisad 版本。",
         "top.minimize" => "最小化",
         "top.close" => "关闭",
 
@@ -289,7 +303,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "restore.retry" => "重试",
         "restore.openSettings" => "打开设置",
         "restore.settings" => "设置",
-        "restore.lockAll" => "锁定受保护应用",
+        "restore.lockAll" => "全部锁定",
         "restore.restored" => "已恢复",
         "restore.waiting" => "正在恢复…",
         "restore.refusals" => "上次锁定后有 {count} 次被拒绝的访问：{apps}",
@@ -388,10 +402,26 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "crumb.general" => "General",
         "crumb.activity" => "Recent launches",
         "top.search" => "Search settings",
-        "top.lockAll" => "Lock protected apps",
-        "top.lockAllNone" => "No protected apps",
+        "top.lockAll" => "Lock all",
+        "top.lockAllNone" => "No protected apps or folders",
         "top.lockAllHint" => {
-            "Locks every protected app. This window closes to end the current authorization."
+            "Locks protected apps and folders. This window closes to end the current authorization."
+        }
+        "folder.title" => "Folder protection",
+        "folder.note" => {
+            "Lock a local folder in your home directory by path, without encryption. Open files and previews may remain visible. Some running sandboxed apps may retain access."
+        }
+        "folder.add" => "Add and lock…",
+        "folder.lock" => "Lock",
+        "folder.unlock" => "Unlock",
+        "folder.locked" => "Locked",
+        "folder.unlocked" => "Unlocked",
+        "folder.unavailable" => "Path unavailable or folder replaced",
+        "folder.retry" => "Retry lock",
+        "folder.remove" => "Unprotect",
+        "folder.selectError" => "Could not read the selected folder.",
+        "folder.readError" => {
+            "Could not read folder status. Check the folder service and shisad version."
         }
         "top.minimize" => "Minimize",
         "top.close" => "Close",
@@ -578,7 +608,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "restore.retry" => "Retry",
         "restore.openSettings" => "Open settings",
         "restore.settings" => "Settings",
-        "restore.lockAll" => "Lock protected apps",
+        "restore.lockAll" => "Lock all",
         "restore.restored" => "Restored.",
         "restore.waiting" => "Restoring…",
         "restore.refusals" => {

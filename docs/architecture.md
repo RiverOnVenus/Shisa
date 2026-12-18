@@ -4,7 +4,7 @@
 
 Shisa targets Linux with systemd and polkit, KDE Plasma 6 on Wayland. Packages are built for Arch Linux, Fedora, and Debian. Its primary use is briefly lending an unlocked desktop while keeping private apps out of casual reach. Use the screen lock when nobody needs the desktop and separate system accounts when people need isolated data. GNOME and X11 are outside the v1 scope.
 
-Before lending the desktop, the owner selects Lock protected apps. The daemon revokes launch tickets and window allowance. The session agent and KWin hide protected windows while leaving their processes running. The owner can later authenticate to restore an app. Apps can also be configured individually to hide on focus loss. That hide keeps the app's launch ticket, so restoring a window inside its grace period does not ask again.
+Before lending the desktop, the owner locks protected apps and folders from the tray or with `shisa lock`. The daemon revokes launch tickets and window allowance and asks the folder helper to lock registered directories. The session agent and KWin hide protected windows while leaving their processes running. The owner can later authenticate to restore an app or unlock a folder. Apps can also be configured individually to hide on focus loss. That hide keeps the app's launch ticket, so restoring a window inside its grace period does not ask again.
 
 Launch gating checks execution of protected inodes through menus, terminals, file associations, and other entry points. Window management handles already-open windows. Ticket expiry affects subsequent launches. Manual locking revokes both launch tickets and window allowance. Settings shows which paths are effectively protected.
 
@@ -34,6 +34,9 @@ flowchart TB
   agent -->|PAM| pam[("PAM")]
   settings["shisa-settings"] -->|system D-Bus| daemon
   cli["shisa CLI"] -->|system D-Bus| daemon
+  dolphin["Dolphin service menu"] --> cli
+  daemon -->|root-only Unix socket| folders["shisa-folders (root)"]
+  folders -->|bind mount or detach| paths["Registered directories"]
   tray["shisa-agent"] -->|system D-Bus| daemon
   tray -->|load script| kwin["KWin script"]
   kwin -->|hide or restore| windows["Protected app windows"]
@@ -41,6 +44,8 @@ flowchart TB
 ```
 
 ## Threat model
+
+[Folder protection](subsystems/folder-protection.md) restricts access through the covered path in mount namespaces that receive the mount. Open descriptors, other paths, cached previews and existing private mount namespaces may retain access. The files remain unencrypted. A clean service stop releases the mounts.
 
 | Situation                                                                                              | Coverage                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -62,6 +67,7 @@ flowchart TB
 ## Subsystems
 
 - [Launch gating](subsystems/launch-gate.md)
+- [Folder protection](subsystems/folder-protection.md)
 - [Authentication](subsystems/authentication.md)
 - [Window management](subsystems/window-management.md)
 - [Configuration and interfaces](subsystems/configuration.md)

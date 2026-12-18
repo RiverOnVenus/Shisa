@@ -41,6 +41,7 @@ enum Change {
     Autostart(bool),
     Notifications(NotificationMode),
     Paths(Vec<String>),
+    Folder(&'static str, String),
     DefaultGrace(u64),
     Clear(bool),
     Clipboard(bool),
@@ -66,6 +67,7 @@ pub struct SettingsView {
     lang: Language,
     page: SettingsPage,
     apps: Vec<AppEntry>,
+    folders: Option<Result<Vec<shisa_core::dbus::FolderRow>, String>>,
     apps_ready: bool,
     icons: HashMap<String, Option<ResolvedIcon>>,
     icon_size: u32,
@@ -147,6 +149,7 @@ impl SettingsView {
             path: input(Field::Path, "app.path.placeholder"),
             page: SettingsPage::App,
             apps: Vec::new(),
+            folders: None,
             apps_ready: false,
             icons: HashMap::new(),
             icon_size: 0,
@@ -278,7 +281,9 @@ impl SettingsView {
                     Err(err) => Err(err),
                 }
             };
+            let folders = backend.list_folders().await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.folders = Some(folders);
                 view.reads.apps = None;
                 view.finish_reload();
                 view.daemon = result.is_ok();
@@ -613,7 +618,8 @@ impl SettingsView {
             Change::DefaultGrace(_) | Change::Clear(_) | Change::Clipboard(_) | Change::Timeout(_)
         );
         let all = matches!(change, Change::LockAll);
-        let id = if global || all {
+        let folder = matches!(change, Change::Folder(..));
+        let id = if global || all || folder {
             String::new()
         } else if let Some(id) = &self.selected {
             id.clone()
@@ -623,7 +629,8 @@ impl SettingsView {
         let refresh = matches!(
             change,
             Change::Protect(_) | Change::Paths(_) | Change::Unlock | Change::Revoke
-        ) || all;
+        ) || all
+            || folder;
         let reload = matches!(
             change,
             Change::Protect(_)
@@ -638,7 +645,10 @@ impl SettingsView {
             .map(|app| app.name.clone())
             .unwrap_or_default();
         let lang = self.lang;
-        let label = if matches!(change, Change::LockAll | Change::Revoke) {
+        let label = if matches!(
+            change,
+            Change::LockAll | Change::Revoke | Change::Folder("lock", _)
+        ) {
             "busy.lock"
         } else {
             "busy.auth"
@@ -661,6 +671,7 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let mut message = None;
             let result = match change {
+                Change::Folder(action, path) => backend.folder(action, path).await,
                 Change::Protect(on) => backend.set_protected(id.clone(), on).await,
                 Change::Grace(seconds) | Change::DefaultGrace(seconds) => {
                     backend.set_grace(id.clone(), seconds).await
