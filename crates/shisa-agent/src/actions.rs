@@ -7,6 +7,7 @@ use std::thread;
 
 pub(super) enum Action {
     LockAll,
+    LockAllWithReply(oneshot::Sender<Result<LockReport, String>>),
     /// A caller needs the report for this check, not only the notification.
     VerifyLockReport(oneshot::Sender<LockReport>),
     Unlock(RestoreRequest),
@@ -148,7 +149,7 @@ pub(super) fn dispatch_actions(
             {
                 let mut queue = queued.lock().unwrap();
                 queue.pending -= 1;
-                if matches!(action, Action::LockAll) {
+                if matches!(action, Action::LockAll | Action::LockAllWithReply(_)) {
                     queue.invalidate_restores();
                 }
             }

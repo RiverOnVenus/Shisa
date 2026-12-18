@@ -32,6 +32,7 @@ pub type LaunchHistory = (Vec<LaunchEntry>, u64, u64, u64);
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_ALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub trait SettingsBackend: Send + Sync + 'static {
     fn app_version(&self) -> String;
@@ -273,6 +274,22 @@ pub fn spawn_appearance_watch(tx: async_channel::Sender<AppearanceUpdate>) {
 trait WindowAgent {
     fn hidden_apps(&self) -> zbus::Result<HashMap<String, u32>>;
     fn restore_window(&self, app: &str) -> zbus::Result<()>;
+    fn lock_all(&self) -> zbus::Result<LockReport>;
+}
+
+fn lock_all_fallback_allowed(error: &zbus::Error) -> bool {
+    shisa_core::dbus::service_absent(error) || shisa_core::dbus::method_absent(error)
+}
+
+async fn lock_all_via_agent() -> Option<zbus::Result<LockReport>> {
+    let connection = zbus::connection::Builder::session()
+        .ok()?
+        .method_timeout(LOCK_ALL_TIMEOUT)
+        .build()
+        .await
+        .ok()?;
+    let agent = WindowAgentProxy::new(&connection).await.ok()?;
+    Some(agent.lock_all().await)
 }
 
 async fn notification_command(args: Vec<String>) -> R<String> {
@@ -486,7 +503,11 @@ impl SettingsBackend for LiveBackend {
         Box::pin(async {
             let conn = self.links.system().await?;
             let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.has_folders().await.map_err(err)
+            match manager.has_folders().await {
+                Ok(has_folders) => Ok(has_folders),
+                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(false),
+                Err(error) => Err(err(error)),
+            }
         })
     }
 
@@ -808,13 +829,22 @@ impl SettingsBackend for LiveBackend {
         language: Option<Language>,
     ) -> BoxFuture<'_, R<Option<LockResult>>> {
         Box::pin(async move {
+            let lang = language.unwrap_or_else(i18n::current);
+            if app_id.is_empty()
+                && let Some(result) = lock_all_via_agent().await
+            {
+                match result {
+                    Ok(report) => return Ok(Some(LockResult::from_reply(&report, lang))),
+                    Err(error) if lock_all_fallback_allowed(&error) => {}
+                    Err(error) => return Err(err(error)),
+                }
+            }
             let conn = zbus::Connection::system().await.map_err(err)?;
             let manager = ManagerProxy::new(&conn).await.map_err(err)?;
             manager.lock(&app_id).await.map_err(err)?;
             if !app_id.is_empty() {
                 return Ok(None);
             }
-            let lang = language.unwrap_or_else(i18n::current);
             let report = check_lock_windows().await;
             Ok(Some(LockResult::from_reply(&report, lang)))
         })
@@ -879,6 +909,37 @@ mod tests {
     fn changing_settings_requires_a_confirmed_registration() {
         let bus = Bus::default();
         assert!(smol::block_on(bus.settings_manager()).is_err());
+    }
+
+    #[test]
+    fn only_an_absent_agent_allows_a_direct_lock() {
+        let call = zbus::Message::method_call("/Test", "LockAll")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let error = |name: &str| {
+            let reply = zbus::Message::error(&call.header(), name)
+                .unwrap()
+                .build(&"test error")
+                .unwrap();
+            zbus::Error::from(reply)
+        };
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+        ] {
+            assert!(lock_all_fallback_allowed(&error(name)), "{name}");
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.TimedOut",
+            "org.freedesktop.DBus.Error.AccessDenied",
+        ] {
+            assert!(!lock_all_fallback_allowed(&error(name)), "{name}");
+        }
     }
 
     #[test]

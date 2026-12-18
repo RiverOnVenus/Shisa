@@ -257,9 +257,18 @@ impl SettingsView {
         .detach();
     }
 
-    fn folder_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
+    fn folder_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
         let colors = palette(cx);
         let lang = self.lang;
+        let contains = |text: &str| text.to_lowercase().contains(needle);
+        let show_all = needle.is_empty()
+            || contains(&t(lang, "folder.title"))
+            || contains(&t(lang, "folder.note"))
+            || contains(&t(lang, "folder.add"));
+        let read_error = t(lang, "folder.readError");
+        let retry_read = t(lang, "folder.retryRead");
+        let loading = t(lang, "folder.loading");
+        let error_matches = show_all || contains(&read_error) || contains(&retry_read);
         let header = prefrow(false, narrow, colors)
             .pb(px(0.0))
             .min_h(px(0.0))
@@ -282,19 +291,123 @@ impl SettingsView {
         let rows = match &self.folders {
             Some(Ok(rows)) => rows,
             Some(Err(_)) => {
-                return card.child(
-                    prefrow(true, narrow, colors)
-                        .child(sub(t(lang, "folder.readError"), colors.muted)),
+                if !error_matches {
+                    return None;
+                }
+                return Some(
+                    card.child(
+                        prefrow(true, narrow, colors)
+                            .child(column().child(sub(read_error, colors.muted)))
+                            .child(
+                                text_button(
+                                    "folder-retry",
+                                    retry_read,
+                                    self.busy,
+                                    colors,
+                                    cx.listener(|view, _, _, cx| view.load_folders(cx)),
+                                )
+                                .test_support(),
+                            ),
+                    ),
                 );
             }
-            None => return card,
+            None => {
+                if !show_all && !contains(&loading) {
+                    return None;
+                }
+                return Some(
+                    card.child(prefrow(true, narrow, colors).child(sub(loading, colors.muted))),
+                );
+            }
         };
+        let mut any = show_all;
         for (index, (path, status)) in rows.iter().enumerate() {
             let (state, action, key) = match status.as_str() {
                 "locked" => ("folder.locked", "unlock", "folder.unlock"),
                 "unlocked" => ("folder.unlocked", "lock", "folder.lock"),
                 _ => ("folder.unavailable", "lock", "folder.retry"),
             };
+            let state_text = t(lang, state);
+            let key_text = t(lang, key);
+            let remove_text = t(lang, "folder.remove");
+            if !show_all
+                && !contains(path)
+                && !contains(&state_text)
+                && !contains(&key_text)
+                && !contains(&remove_text)
+            {
+                continue;
+            }
+            any = true;
+            let trimmed = path.trim_end_matches('/');
+            let (parent, name) = match trimmed.rsplit_once('/') {
+                Some((parent, name)) => (format!("{parent}/"), name.to_string()),
+                None => (String::new(), path.clone()),
+            };
+            let expanded = self.expanded_folder.as_deref() == Some(path.as_str());
+            let tooltip_path = path.clone();
+            let click_path = path.clone();
+            let path_el = div()
+                .id(("folder-path", index))
+                .test_support()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.0))
+                .rounded(px(3.0))
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.bg(colors.accent_ring))
+                .aria_label(path.clone())
+                .tooltip(move |window, cx| Tooltip::new(tooltip_path.clone()).build(window, cx))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.expanded_folder =
+                        if view.expanded_folder.as_deref() == Some(click_path.as_str()) {
+                            None
+                        } else {
+                            Some(click_path.clone())
+                        };
+                    cx.notify();
+                }))
+                .when(expanded, |this| {
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg)
+                            .child(path.clone()),
+                    )
+                })
+                .when(!expanded, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .w_full()
+                            .when(!parent.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
+                                        .text_color(colors.muted)
+                                        .child(parent),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.fg)
+                                    .child(name),
+                            ),
+                    )
+                })
+                .child(sub(state_text, colors.muted));
             let target = path.clone();
             let remove = path.clone();
             let buttons = group(narrow)
@@ -323,17 +436,9 @@ impl SettingsView {
                     )
                     .test_support(),
                 );
-            card = card.child(
-                prefrow(true, narrow, colors)
-                    .child(
-                        column()
-                            .child(label(path.clone(), colors.fg).truncate())
-                            .child(sub(t(lang, state), colors.muted)),
-                    )
-                    .child(buttons),
-            );
+            card = card.child(prefrow(true, narrow, colors).child(path_el).child(buttons));
         }
-        card
+        any.then_some(card)
     }
 
     pub(super) fn general_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
@@ -399,12 +504,9 @@ impl SettingsView {
         } else if self.error.is_empty() {
             page = page.child(skeleton_card(colors).mt(px(14.0)));
         }
-        if contains(&t(lang, "folder.title"))
-            || contains(&t(lang, "folder.note"))
-            || matches!(&self.folders, Some(Ok(rows)) if rows.iter().any(|(path, _)| contains(path)))
-        {
+        if let Some(card) = self.folder_card(narrow, &needle, cx) {
             found = true;
-            page = page.child(self.folder_card(narrow, cx));
+            page = page.child(card);
         }
         if let Some(files) = &self.files
             && files.read(cx).matches_query(&needle)

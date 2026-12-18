@@ -68,6 +68,16 @@ impl WindowService {
             .map_err(|_| zbus::fdo::Error::Failed("window check dropped".into()))
     }
 
+    async fn lock_all(&self) -> zbus::fdo::Result<LockReport> {
+        let (reply, wait) = oneshot::channel();
+        self.actions
+            .send(Action::LockAllWithReply(reply))
+            .map_err(action_error)?;
+        wait.await
+            .map_err(|_| zbus::fdo::Error::Failed("lock result dropped".into()))?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
     fn window_state(&self) -> String {
         self.ready.payload()
     }
@@ -289,5 +299,52 @@ mod tests {
                 .unwrap(),
             counts
         );
+    }
+
+    #[test]
+    fn lock_all_waits_for_the_action_loop_result() {
+        let mut bus = PrivateBus(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address", "--address"])
+                .arg(format!("unix:tmpdir={}", std::env::temp_dir().display()))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_string();
+        let connect = || {
+            Builder::address(address.as_str())
+                .unwrap()
+                .method_timeout(Duration::from_secs(3))
+        };
+        let (events, actions, requests) = super::super::tests::events_with_actions(Arc::default());
+        let service = WindowService {
+            events: Arc::new(events),
+            actions,
+            ready: Arc::default(),
+        };
+        let _service = serve(connect(), service).unwrap().build().unwrap();
+        let caller = std::thread::spawn(move || {
+            let connection = Builder::address(address.as_str())
+                .unwrap()
+                .method_timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let proxy =
+                Proxy::new(&connection, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).unwrap();
+            proxy.call::<_, _, LockReport>("LockAll", &())
+        });
+        let Action::LockAllWithReply(reply) =
+            requests.recv_timeout(Duration::from_secs(3)).unwrap()
+        else {
+            panic!("LockAll must ask the action loop to perform the lock");
+        };
+        let report = (0, 3, 1, 1, Vec::new());
+        reply.send(Ok(report.clone())).unwrap();
+        assert_eq!(caller.join().unwrap().unwrap(), report);
     }
 }

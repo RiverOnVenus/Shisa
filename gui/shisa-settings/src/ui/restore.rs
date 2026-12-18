@@ -40,7 +40,7 @@ pub type OpenSettingsCallback =
 type InstalledRead = futures_util::future::Shared<Task<()>>;
 
 struct Snapshot {
-    has_folders: bool,
+    has_folders: Result<bool, String>,
     counts: Result<HashMap<String, u32>, String>,
     protected: Option<Vec<shisa_core::dbus::AppRow>>,
     refusals: Option<Option<LockRefusalSummary>>,
@@ -62,12 +62,31 @@ impl Snapshot {
         );
         let agent_missing = counts.is_err() && !backend.agent_status().await.unwrap_or(false);
         Self {
-            has_folders: folders.unwrap_or(false),
+            has_folders: folders,
             counts,
             protected: protected.ok(),
             refusals: refusals.ok(),
             agent_missing,
         }
+    }
+}
+
+fn protection_status(
+    previous: Option<bool>,
+    protected: Option<&[shisa_core::dbus::AppRow]>,
+    has_folders: &Result<bool, String>,
+    background: bool,
+) -> Option<bool> {
+    let known = match (protected, has_folders) {
+        (Some(rows), Ok(folders)) => Some(!rows.is_empty() || *folders),
+        (Some(rows), Err(_)) if !rows.is_empty() => Some(true),
+        (None, Ok(true)) => Some(true),
+        _ => None,
+    };
+    match known {
+        Some(value) => Some(value),
+        None if background => previous,
+        None => None,
     }
 }
 
@@ -87,6 +106,7 @@ pub struct RestoreView {
     pub busy_lock: bool,
     pub agent_missing: bool,
     pub has_protected: Option<bool>,
+    pub folders_failed: bool,
     pub refusals: Option<LockRefusalSummary>,
     installed_index: Option<HashMap<String, InstalledApp>>,
     installed_next_try: Option<Instant>,
@@ -154,6 +174,7 @@ impl RestoreView {
             busy_lock: false,
             agent_missing: false,
             has_protected: None,
+            folders_failed: false,
             refusals: None,
             installed_index: None,
             installed_next_try: None,
@@ -292,12 +313,13 @@ impl RestoreView {
         if self.error == t(self.lang, "restore.error.read") {
             self.error.clear()
         }
-        if snapshot.protected.is_some() || !background {
-            self.has_protected = snapshot
-                .protected
-                .as_ref()
-                .map(|rows| !rows.is_empty() || snapshot.has_folders);
-        }
+        self.has_protected = protection_status(
+            self.has_protected,
+            snapshot.protected.as_deref(),
+            &snapshot.has_folders,
+            background,
+        );
+        self.folders_failed = snapshot.has_folders.is_err();
         if snapshot.refusals.is_some() || !background {
             self.refusals = snapshot.refusals.flatten();
         }
@@ -753,6 +775,35 @@ impl RestoreView {
             );
         }
 
+        if self.folders_failed && !self.rows.is_empty() {
+            container = container.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .mb(px(10.0))
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .bg(p.amber_soft)
+                    .border_1()
+                    .border_color(p.amber_border)
+                    .text_color(p.fg_2)
+                    .text_size(TEXT_SM)
+                    .child(div().flex_1().min_w_0().child(t(lang, "folder.readError")))
+                    .child(
+                        text_button(
+                            "restore-folder-retry",
+                            t(lang, "folder.retryRead"),
+                            self.busy_lock || self.opening.is_some(),
+                            p,
+                            cx.listener(|view, _, window, cx| view.reload(window, cx)),
+                        )
+                        .test_support(),
+                    ),
+            );
+        }
+
         if self.rows.is_empty() {
             let restored_label = t(lang, "restore.restored");
             let mut blank = div()
@@ -792,6 +843,8 @@ impl RestoreView {
                                 .text_center()
                                 .child(if self.has_protected == Some(false) {
                                     t(lang, "restore.empty.none")
+                                } else if self.folders_failed {
+                                    t(lang, "folder.readError")
                                 } else {
                                     t(lang, "restore.empty.sub")
                                 }),
@@ -809,23 +862,33 @@ impl RestoreView {
                 }
             }
 
-            let mut actions = div()
-                .mt(px(20.0))
-                .flex()
-                .gap(px(8.0))
-                .justify_center()
-                .child(
-                    action_button(
-                        "restore-empty-settings",
-                        t(lang, "restore.openSettings"),
-                        false,
+            let mut actions = div().mt(px(20.0)).flex().gap(px(8.0)).justify_center();
+            if self.folders_failed {
+                actions = actions.child(
+                    text_button(
+                        "restore-folder-retry",
+                        t(lang, "folder.retryRead"),
+                        self.busy_lock || self.opening.is_some(),
                         p,
-                        cx.listener(|view, _, window, cx| view.open_settings(window, cx)),
+                        cx.listener(|view, _, window, cx| view.reload(window, cx)),
                     )
                     .h(px(30.0))
-                    .px(px(12.0))
-                    .text_color(p.fg),
+                    .px(px(10.0))
+                    .test_support(),
                 );
+            }
+            actions = actions.child(
+                action_button(
+                    "restore-empty-settings",
+                    t(lang, "restore.openSettings"),
+                    false,
+                    p,
+                    cx.listener(|view, _, window, cx| view.open_settings(window, cx)),
+                )
+                .h(px(30.0))
+                .px(px(12.0))
+                .text_color(p.fg),
+            );
             if self.has_protected != Some(false) {
                 let lock_disabled = self.busy_lock || self.has_protected != Some(true);
                 actions = actions.child(

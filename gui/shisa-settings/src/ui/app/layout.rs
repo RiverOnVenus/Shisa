@@ -43,6 +43,7 @@ impl SettingsView {
             _ if self.missing_password() => ("health.password", HealthLevel::Warn),
             _ if self.locked_out() => ("health.faillock", HealthLevel::Warn),
             _ if self.mismatch() => ("health.version", HealthLevel::Warn),
+            _ if let Some(warning) = self.folder_warning() => (warning, HealthLevel::Warn),
             _ => ("health.ok", HealthLevel::Ok),
         }
     }
@@ -72,6 +73,9 @@ impl SettingsView {
                 },
             ),
         ];
+        if let Some(warning) = self.folder_warning() {
+            lines.push(t(self.lang, warning));
+        }
         for (show, key) in [
             (!self.agent, "agent.hint.off"),
             (
@@ -346,14 +350,21 @@ impl SettingsView {
                 .unwrap_or_else(|| "—".into()),
         };
         let enabled = self.daemon
-            && (self.apps.iter().any(|app| app.protected)
-                || matches!(&self.folders, Some(Ok(rows)) if !rows.is_empty()));
-        let tip = if enabled {
-            "top.lockAllHint"
-        } else if self.daemon {
-            "top.lockAllNone"
+            && (self.apps.iter().any(|app| app.protected) || self.has_folders == Some(true));
+        let tip = if !self.daemon {
+            t(lang, "daemon.offline")
+        } else if let Some(warning) = self.folder_warning() {
+            if enabled {
+                format!("{}\n{}", t(lang, warning), t(lang, "top.lockAllHint"))
+            } else {
+                t(lang, warning)
+            }
+        } else if enabled {
+            t(lang, "top.lockAllHint")
+        } else if self.has_folders.is_none() {
+            t(lang, "folder.loading")
         } else {
-            "daemon.offline"
+            t(lang, "top.lockAllNone")
         };
         div()
             .flex()
@@ -404,14 +415,16 @@ impl SettingsView {
                     .flex()
                     .gap(px(2.0))
                     .when(
-                        self.page != SettingsPage::App || self.current().is_some(),
+                        self.page != SettingsPage::App
+                            || self.current().is_some()
+                            || self.has_folders != Some(false),
                         |actions| {
                             actions.child(
                                 icon_button(
                                     "lock-all",
                                     ICON_LOCK,
                                     px(16.0),
-                                    t(lang, tip),
+                                    tip,
                                     !enabled,
                                     colors,
                                     cx.listener(|view, _, window, cx| {

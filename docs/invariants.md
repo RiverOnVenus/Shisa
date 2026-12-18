@@ -69,7 +69,7 @@ D-Bus, KWin, polkit, and PAM behavior is outside the bounded policy model.
 - **LK-5** A waiting `NeedAuth` decision records the user and app generations. Any lock that clears that app makes the current generations differ, so the answer cannot commit. A lock of another app leaves them equal.
 - **LK-6** An app generation survives removing and re-adding the app, so an old answer cannot match again just because the app returned.
 - **LK-7** `hide_app` changes only the window allowance. It changes no ticket and no generation.
-- **LK-8** `drop_ticket` removes the ticket and keeps the window allowance. A changed grace period applies to the next launch.
+- **LK-8** `drop_ticket` removes the ticket and keeps the window allowance. A policy reload that changes an app's effective grace period removes its ticket. A changed grace period applies to the next launch.
 - **LK-9** Revocation counters never decrease across locks, hides, grants, and policy reloads.
 
 ## Window allowance

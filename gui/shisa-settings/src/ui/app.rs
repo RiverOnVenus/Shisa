@@ -54,6 +54,7 @@ enum Change {
 #[derive(Default)]
 struct Reads {
     apps: Option<Task<()>>,
+    folders: Option<Task<()>>,
     agent: Option<Task<()>>,
     selection: Option<Task<()>>,
     global: Option<Task<()>>,
@@ -68,6 +69,11 @@ pub struct SettingsView {
     page: SettingsPage,
     apps: Vec<AppEntry>,
     folders: Option<Result<Vec<shisa_core::dbus::FolderRow>, String>>,
+    folders_generation: u64,
+    folder_refresh_pending: bool,
+    has_folders: Option<bool>,
+    registration_failed: bool,
+    expanded_folder: Option<String>,
     apps_ready: bool,
     icons: HashMap<String, Option<ResolvedIcon>>,
     icon_size: u32,
@@ -150,6 +156,11 @@ impl SettingsView {
             page: SettingsPage::App,
             apps: Vec::new(),
             folders: None,
+            folders_generation: 0,
+            folder_refresh_pending: false,
+            has_folders: None,
+            registration_failed: false,
+            expanded_folder: None,
             apps_ready: false,
             icons: HashMap::new(),
             icon_size: 0,
@@ -258,6 +269,58 @@ impl SettingsView {
             });
         }));
         self.refresh(self.apps.is_empty(), window, cx);
+        if self.reads.folders.is_none() {
+            self.load_folders(cx);
+        }
+    }
+
+    fn load_folders(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let details = self.page == SettingsPage::General;
+        self.folders_generation += 1;
+        let generation = self.folders_generation;
+        self.reads.folders = Some(cx.spawn(async move |this, cx| {
+            let folders = if details {
+                Some(backend.list_folders().await)
+            } else {
+                None
+            };
+            let registered = match &folders {
+                Some(Ok(rows)) => Ok(!rows.is_empty()),
+                _ => backend.has_folders().await,
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.folders_generation != generation {
+                    return;
+                }
+                view.reads.folders = None;
+                view.registration_failed = registered.is_err();
+                if let Ok(known) = registered {
+                    view.has_folders = Some(known);
+                }
+                if details || view.has_folders == Some(false) {
+                    view.folders = folders;
+                }
+                view.folder_refresh_pending = false;
+                view.finish_reload();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn folder_warning(&self) -> Option<&'static str> {
+        match &self.folders {
+            Some(Err(_)) => Some("health.folders"),
+            _ if self.registration_failed => Some("health.folders"),
+            Some(Ok(rows))
+                if rows
+                    .iter()
+                    .any(|(_, status)| !matches!(status.as_str(), "locked" | "unlocked")) =>
+            {
+                Some("health.folderUnavailable")
+            }
+            _ => None,
+        }
     }
 
     fn refresh(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -281,9 +344,7 @@ impl SettingsView {
                     Err(err) => Err(err),
                 }
             };
-            let folders = backend.list_folders().await;
             let _ = this.update_in(cx, |view, window, cx| {
-                view.folders = Some(folders);
                 view.reads.apps = None;
                 view.finish_reload();
                 view.daemon = result.is_ok();
@@ -372,6 +433,8 @@ impl SettingsView {
                 cx.new(|cx| FileChangesCard::new(self.backend.clone(), self.lang, window, cx));
             cx.observe(&files, |_, _, cx| cx.notify()).detach();
             self.files = Some(files);
+            self.reads.folders = None;
+            self.load_folders(cx);
             self.load_global(window, cx);
             self.diagnostics(false, cx);
             self.check_faillock(false, cx);
@@ -596,6 +659,7 @@ impl SettingsView {
             && self.reads.apps.is_none()
             && self.reads.global.is_none()
             && self.reads.selection.is_none()
+            && !self.folder_refresh_pending
         {
             self.reloading_change = false;
             self.busy = false;
@@ -626,11 +690,12 @@ impl SettingsView {
         } else {
             return;
         };
-        let refresh = matches!(
-            change,
-            Change::Protect(_) | Change::Paths(_) | Change::Unlock | Change::Revoke
-        ) || all
-            || folder;
+        let full = matches!(change, Change::Protect(_) | Change::Paths(_)) || all;
+        let refresh = full
+            || matches!(
+                change,
+                Change::Grace(_) | Change::DefaultGrace(_) | Change::Unlock | Change::Revoke
+            );
         let reload = matches!(
             change,
             Change::Protect(_)
@@ -653,7 +718,14 @@ impl SettingsView {
         } else {
             "busy.auth"
         };
-        self.reads.apps = None;
+        if refresh {
+            self.reads.apps = None;
+        }
+        if folder || all {
+            self.reads.folders = None;
+            self.folders_generation += 1;
+            self.folder_refresh_pending = true;
+        }
         self.reads.faillock = None;
         self.busy = true;
         self.error.clear();
@@ -728,7 +800,12 @@ impl SettingsView {
                     view.load_selection(id, window, cx)
                 }
                 if refresh {
-                    view.refresh(reload || all, window, cx)
+                    view.refresh(full, window, cx)
+                }
+                if folder || all {
+                    view.folders = None;
+                    view.folder_refresh_pending = true;
+                    view.load_folders(cx);
                 }
                 view.finish_reload();
                 cx.notify();

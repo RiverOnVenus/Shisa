@@ -118,6 +118,8 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "health.password" => "应用锁密码未设置",
         "health.faillock" => "应用锁账号已被锁定",
         "health.version" => "shisad 版本不一致",
+        "health.folders" => "无法读取文件夹状态",
+        "health.folderUnavailable" => "部分受保护文件夹不可用",
         "health.hint.password" => "设置应用锁密码：sudo passwd shisa-lock",
         "health.hint.faillock" => {
             "应用锁账号已被 pam_faillock 锁定，运行 sudo faillock --user shisa-lock --reset 解除。"
@@ -138,9 +140,11 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "top.lockAllHint" => "锁定受保护的应用和文件夹。设置窗口会关闭，以结束本次授权。",
         "folder.title" => "文件夹保护",
         "folder.note" => {
-            "选择主目录中的本地文件夹。锁定仅限制原路径访问，文件未加密。已打开的文件和预览仍可见，部分沙盒应用可能保留访问权限。"
+            "仅限制原路径访问，文件未加密。已打开的文件和缓存预览仍可能可见，部分沙盒应用仍可访问。"
         }
         "folder.add" => "添加并锁定…",
+        "folder.loading" => "正在读取文件夹状态",
+        "folder.retryRead" => "重试",
         "folder.lock" => "锁定",
         "folder.unlock" => "解锁",
         "folder.locked" => "已锁定",
@@ -190,7 +194,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
 
         "general.grace.name" => "默认免密时长",
         "general.clear.name" => "锁屏时收回认证",
-        "general.clear.note" => "开启后，锁屏也会隐藏受保护窗口。",
+        "general.clear.note" => "同时隐藏受保护窗口并锁定已登记的文件夹。",
         "general.clipboard.name" => "锁定时清理剪贴板",
         "general.clipboard.note" => {
             "全局锁定时清空剪贴板与 Klipper 历史（需运行 Plasma Klipper）。"
@@ -387,6 +391,8 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "health.password" => "App-lock password is not set",
         "health.faillock" => "App-lock account is locked",
         "health.version" => "shisad version differs",
+        "health.folders" => "Folder status unavailable",
+        "health.folderUnavailable" => "Some protected folders are unavailable",
         "health.hint.password" => "Set the app-lock password: sudo passwd shisa-lock",
         "health.hint.faillock" => {
             "The app-lock account is locked by pam_faillock. Run sudo faillock --user shisa-lock --reset to clear it."
@@ -409,9 +415,11 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         }
         "folder.title" => "Folder protection",
         "folder.note" => {
-            "Lock a local folder in your home directory by path, without encryption. Open files and previews may remain visible. Some running sandboxed apps may retain access."
+            "Locks access to the original path without encryption. Open files and cached previews may remain visible, and some sandboxed apps may still have access."
         }
         "folder.add" => "Add and lock…",
+        "folder.loading" => "Reading folder status",
+        "folder.retryRead" => "Retry",
         "folder.lock" => "Lock",
         "folder.unlock" => "Unlock",
         "folder.locked" => "Locked",
@@ -467,7 +475,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
 
         "general.grace.name" => "Default grace period",
         "general.clear.name" => "Revoke authorization on screen lock",
-        "general.clear.note" => "Screen lock also hides protected windows when enabled.",
+        "general.clear.note" => "Also hide protected windows and lock registered folders.",
         "general.clipboard.name" => "Clear clipboard on lock",
         "general.clipboard.note" => {
             "Clears the clipboard and Klipper history on global lock. Requires Plasma's Klipper."

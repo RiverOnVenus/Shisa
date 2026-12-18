@@ -25,6 +25,13 @@ const TELEGRAM: &str = "io.github.tdesktop_x64.TDesktop";
 struct Mock {
     writes: Mutex<Vec<String>>,
     folders: Mutex<Vec<shisa_core::dbus::FolderRow>>,
+    folder_lists: Mutex<usize>,
+    folder_gate: Mutex<Option<async_channel::Receiver<()>>>,
+    has_folders_gate: Mutex<Option<async_channel::Receiver<()>>>,
+    folder_error: Mutex<bool>,
+    has_folders_error: Mutex<bool>,
+    no_protected_apps: bool,
+    applied_grace: Mutex<Option<u64>>,
     scans: Mutex<usize>,
     scan_gate: Mutex<Option<async_channel::Receiver<()>>>,
     inventory_gate: Mutex<Option<(usize, async_channel::Receiver<()>)>>,
@@ -70,7 +77,11 @@ impl SettingsBackend for Mock {
         if self.offline {
             return ready(Err("offline".into()));
         }
+        if self.no_protected_apps {
+            return ready(Ok(Vec::new()));
+        }
         let path = "/usr/bin/wechat".to_string();
+        let ayugram_unlocked = self.applied_grace.lock().unwrap().is_none();
         ready(Ok(vec![
             (CHAT.into(), false, vec![path.clone()], vec![path]),
             (
@@ -79,14 +90,33 @@ impl SettingsBackend for Mock {
                 vec!["/usr/bin/64gram".into()],
                 vec!["/usr/bin/64gram".into()],
             ),
-            ("ayugram".into(), true, vec![], vec![]),
+            ("ayugram".into(), ayugram_unlocked, vec![], vec![]),
         ]))
     }
     fn list_folders(&self) -> BoxFuture<'_, R<Vec<shisa_core::dbus::FolderRow>>> {
-        ready(Ok(self.folders.lock().unwrap().clone()))
+        *self.folder_lists.lock().unwrap() += 1;
+        let gate = self.folder_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(receiver) = gate {
+                receiver.recv().await.unwrap();
+            }
+            if *self.folder_error.lock().unwrap() {
+                return Err("folder read failed".into());
+            }
+            Ok(self.folders.lock().unwrap().clone())
+        })
     }
     fn has_folders(&self) -> BoxFuture<'_, R<bool>> {
-        ready(Ok(!self.folders.lock().unwrap().is_empty()))
+        let gate = self.has_folders_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(receiver) = gate {
+                receiver.recv().await.unwrap();
+            }
+            if *self.has_folders_error.lock().unwrap() {
+                return Err("folder registry read failed".into());
+            }
+            Ok(!self.folders.lock().unwrap().is_empty())
+        })
     }
     fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
         let mut folders = self.folders.lock().unwrap();
@@ -140,6 +170,11 @@ impl SettingsBackend for Mock {
         })
     }
     fn app_config(&self, id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>> {
+        if id == "ayugram"
+            && let Some(grace) = *self.applied_grace.lock().unwrap()
+        {
+            return ready(Ok((grace, false, true, 1800)));
+        }
         let pending = self.delayed.lock().unwrap().take();
         Box::pin(async move {
             let grace = if let Some(receiver) = pending {
@@ -253,6 +288,7 @@ impl SettingsBackend for Mock {
         self.record(format!("protect {id} {on}"))
     }
     fn set_grace(&self, id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
+        *self.applied_grace.lock().unwrap() = Some(seconds);
         self.record(format!("grace {id} {seconds}"))
     }
     fn set_autostart(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
@@ -478,6 +514,274 @@ fn folder_controls_refresh_after_each_change(cx: &mut TestAppContext) {
             "unprotect /home/user/Video library"
         ]
     );
+}
+
+#[gpui_kit::test]
+fn changing_grace_refreshes_authorization_without_rescanning(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    update(cx, handle, &view, |view, window, cx| {
+        view.select("ayugram".into(), window, cx)
+    });
+    cx.update(|cx| assert!(view.read(cx).current().unwrap().unlocked));
+    let scans = *mock.scans.lock().unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.change(Change::Grace(0), window, cx);
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.config.grace, 0);
+        assert!(!view.current().unwrap().unlocked);
+        assert!(!view.busy);
+    });
+    assert_eq!(*mock.scans.lock().unwrap(), scans);
+}
+
+#[gpui_kit::test]
+fn changing_default_grace_refreshes_authorization_without_rescanning(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    let scans = *mock.scans.lock().unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.change(Change::DefaultGrace(0), window, cx);
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let ayugram = view.apps.iter().find(|app| app.id == "ayugram").unwrap();
+        assert!(!ayugram.unlocked);
+        assert!(!view.busy);
+    });
+    assert_eq!(*mock.scans.lock().unwrap(), scans);
+}
+
+#[gpui_kit::test]
+fn app_rows_do_not_wait_for_folder_reads(cx: &mut TestAppContext) {
+    let (sender, receiver) = async_channel::bounded(1);
+    let mock = Arc::new(Mock {
+        has_folders_gate: Mutex::new(Some(receiver)),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.apps_ready);
+        assert!(view.selected.is_some());
+        assert!(view.has_folders.is_none());
+    });
+    assert_eq!(*mock.folder_lists.lock().unwrap(), 0);
+    sender.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).has_folders, Some(false)));
+    click(cx, handle, "general");
+    assert_eq!(*mock.folder_lists.lock().unwrap(), 1);
+    cx.update(|cx| {
+        assert!(matches!(&view.read(cx).folders, Some(Ok(rows)) if rows.is_empty()));
+    });
+}
+
+#[gpui_kit::test]
+fn folder_search_matches_visible_rows_and_actions(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![
+            (
+                "/home/user/Videos/Archive/Family/Original/Final/Camera-A".into(),
+                "locked".into(),
+            ),
+            (
+                "/home/user/Videos/Archive/Family/Original/Final/Camera-B".into(),
+                "locked".into(),
+            ),
+            ("/home/user/Videos/Other".into(), "unavailable".into()),
+        ]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Camera-B", window, cx));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("folder-path", 0usize)).is_none());
+        assert!(window.try_find(("folder-path", 1usize)).is_some());
+        assert!(window.try_find(("folder-path", 2usize)).is_none());
+    })
+    .unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Retry lock", window, cx));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("folder-path", 0usize)).is_none());
+        assert!(window.try_find(("folder-path", 1usize)).is_none());
+        assert!(window.try_find(("folder-path", 2usize)).is_some());
+    })
+    .unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Camera-B", window, cx));
+    });
+    click(cx, handle, ("folder-toggle", 1usize));
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        ["unlock /home/user/Videos/Archive/Family/Original/Final/Camera-B"]
+    );
+}
+
+#[gpui_kit::test]
+fn folder_search_finds_unlock_action(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Unlock", window, cx));
+    });
+    click(cx, handle, ("folder-toggle", 0usize));
+    assert_eq!(*mock.writes.lock().unwrap(), ["unlock /home/user/Photos"]);
+}
+
+#[gpui_kit::test]
+fn folder_path_expands_to_the_full_path(cx: &mut TestAppContext) {
+    let path = "/home/user/Videos/Archive/Family/Original/Final/Camera-A";
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![(path.into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    click(cx, handle, ("folder-path", 0usize));
+    cx.update(|cx| assert_eq!(view.read(cx).expanded_folder.as_deref(), Some(path)));
+    click(cx, handle, ("folder-path", 0usize));
+    cx.update(|cx| assert!(view.read(cx).expanded_folder.is_none()));
+}
+
+#[gpui_kit::test]
+fn folder_change_keeps_controls_disabled_until_details_refresh(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    let (sender, receiver) = async_channel::bounded(1);
+    *mock.folder_gate.lock().unwrap() = Some(receiver);
+    click(cx, handle, ("folder-toggle", 0usize));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.busy);
+        assert!(view.folder_refresh_pending);
+        assert!(view.folders.is_none());
+        assert!(view.reads.folders.is_some());
+    });
+    sender.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(!view.busy);
+        assert!(!view.folder_refresh_pending);
+        assert!(matches!(
+            &view.folders,
+            Some(Ok(rows)) if rows.len() == 1 && rows[0].1 == "unlocked"
+        ));
+    });
+}
+
+#[gpui_kit::test]
+fn folder_read_failure_keeps_lock_all_and_warns(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    *mock.folder_error.lock().unwrap() = true;
+    *mock.has_folders_error.lock().unwrap() = true;
+    click(cx, handle, "general");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_folders, Some(true));
+        assert_eq!(view.health(), ("health.folders", HealthLevel::Warn));
+        assert!(matches!(&view.folders, Some(Err(_))));
+    });
+    click(cx, handle, "lock-all");
+    cx.update(|cx| assert_eq!(view.read(cx).toast, "Locked"));
+}
+
+#[gpui_kit::test]
+fn unknown_folder_status_warns_and_retries(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folder_error: Mutex::new(true),
+        has_folders_error: Mutex::new(true),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_folders, None);
+        assert_eq!(view.health(), ("health.folders", HealthLevel::Warn));
+        assert!(matches!(&view.folders, Some(Err(_))));
+    });
+    click(cx, handle, "lock-all");
+    cx.update(|cx| assert!(view.read(cx).toast.is_empty()));
+    *mock.folder_error.lock().unwrap() = false;
+    *mock.has_folders_error.lock().unwrap() = false;
+    click(cx, handle, "folder-retry");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_folders, Some(true));
+        assert_eq!(view.health(), ("health.ok", HealthLevel::Ok));
+        assert!(matches!(&view.folders, Some(Ok(rows)) if rows.len() == 1));
+    });
+}
+
+#[gpui_kit::test]
+fn unavailable_folder_warns_and_keeps_lock_all(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "unavailable".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "general");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.health(),
+            ("health.folderUnavailable", HealthLevel::Warn)
+        );
+        assert_eq!(view.has_folders, Some(true));
+    });
+    click(cx, handle, "lock-all");
+    cx.update(|cx| assert_eq!(view.read(cx).toast, "Locked"));
 }
 
 #[gpui_kit::test]
@@ -864,6 +1168,80 @@ fn failed_inventory_reads_cannot_confirm_a_restore(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn restore_keeps_known_folder_protection_when_refresh_fails(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| {
+            RestoreView::new(
+                mock.clone(),
+                Arc::new(|| ready(Err("settings failed".into()))),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, Some(true));
+        assert!(!view.folders_failed);
+    });
+    *mock.has_folders_error.lock().unwrap() = true;
+    update(cx, handle, &view, |view, window, cx| {
+        view.reload(window, cx)
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, Some(true));
+        assert!(view.folders_failed);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("restore-folder-retry").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn restore_folder_read_failure_is_unknown_not_empty(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        has_folders_error: Mutex::new(true),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| {
+            RestoreView::new(
+                mock.clone(),
+                Arc::new(|| ready(Err("settings failed".into()))),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, None);
+        assert!(view.folders_failed);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("restore-folder-retry").is_some());
+    })
+    .unwrap();
+    *mock.has_folders_error.lock().unwrap() = false;
+    click(cx, handle, "restore-folder-retry");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, Some(false));
+        assert!(!view.folders_failed);
+    });
+}
+
+#[gpui_kit::test]
 fn restore_closes_only_after_confirming_the_last_window(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| restore(mock.clone(), window, cx));
@@ -911,10 +1289,16 @@ fn render_settings_windows() {
     let mock = Arc::new(Mock {
         icons: true,
         folders: Mutex::new(vec![
-            ("/home/user/Videos/Private".into(), "locked".into()),
-            ("/home/user/Photos".into(), "unlocked".into()),
             (
-                "/home/user/Videos/Archive/Family recordings/Original footage".into(),
+                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-A".into(),
+                "locked".into(),
+            ),
+            (
+                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-B".into(),
+                "locked".into(),
+            ),
+            (
+                "/home/user/Videos/Other".into(),
                 "unavailable".into(),
             ),
         ]),
@@ -994,6 +1378,20 @@ fn render_settings_windows() {
         })
         .unwrap();
         capture(&mut cx, handle, &format!("folders-{width}"));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apps.iter_mut().for_each(|app| app.protected = false);
+                view.has_folders = Some(true);
+                view.folders = Some(Err("service unavailable".into()));
+                view.registration_failed = true;
+                view.language(Language::ZhCn, window, cx);
+                view.settings_search
+                    .update(cx, |state, cx| state.replace_all("文件夹保护", window, cx));
+                cx.notify();
+            })
+        })
+        .unwrap();
+        capture(&mut cx, handle, &format!("read-error-{width}"));
     }
     let handle = cx
         .open_window(size(px(384.), px(400.)), |window, cx| {

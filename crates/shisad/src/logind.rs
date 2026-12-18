@@ -134,55 +134,45 @@ fn sweep(
     )?;
     let sessions: Vec<(String, u32, String, String, OwnedObjectPath)> =
         manager.call("ListSessions", &())?;
-    let mut current = Sessions::new();
-    let mut unknown = HashSet::new();
-    for (_id, uid, _user, _seat, path) in sessions {
-        if state.lock().unwrap().prompt_timeout(uid).is_none() {
-            continue;
-        }
-        // A session that vanishes between the list and the property reads
-        // is normal on logout, and logout emits the very signal that starts
-        // this sweep. A failed read must not skip the locked session after
-        // it, and record_session keeps it unknown for this sweep.
-        record_session(
-            seen,
-            &mut current,
-            &mut unknown,
-            uid,
-            path.as_str(),
-            sweep_session(conn, state, uid, &path),
-        );
-    }
+    let (current, unknown) = collect_sessions(
+        seen,
+        sessions.into_iter().map(|(_, uid, _, _, path)| {
+            let result = sweep_session(conn, state, uid, &path);
+            (uid, path.to_string(), result)
+        }),
+    );
     apply_lock_changes(state, notify, seen, &current, &unknown, commit, settings);
     *seen = current;
     Ok(())
 }
 
-/// Record one session from a sweep. A failed read is not proof that the
-/// session ended: keep its last known state for the next comparison and mark
-/// the user's sweep unknown, so a partial view cannot report a lock
-/// transition (docs/subsystems/launch-gate.md).
-fn record_session<E: std::fmt::Display>(
+fn collect_sessions<E: std::fmt::Display>(
     seen: &Sessions,
-    current: &mut Sessions,
-    unknown: &mut HashSet<u32>,
-    uid: u32,
-    path: &str,
-    state: Result<Option<bool>, E>,
-) {
-    match state {
-        Ok(Some(locked)) => {
-            current.insert(path.to_string(), SessionLock { uid, locked });
-        }
-        Ok(None) => {}
-        Err(e) => {
-            debug!(uid, "logind: session {path}: {e}");
-            unknown.insert(uid);
-            if let Some(previous) = seen.get(path) {
-                current.insert(path.to_string(), *previous);
+    readings: impl Iterator<Item = (u32, String, Result<Option<bool>, E>)>,
+) -> (Sessions, HashSet<u32>) {
+    let mut current = Sessions::new();
+    let mut unknown = HashSet::new();
+    for (uid, path, result) in readings {
+        match result {
+            Ok(Some(locked)) => {
+                current.insert(path, SessionLock { uid, locked });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(uid, "logind: session {path}: {error}");
+                unknown.insert(uid);
             }
         }
     }
+    if !unknown.is_empty() {
+        current.retain(|_, session| !unknown.contains(&session.uid));
+        for (path, session) in seen {
+            if unknown.contains(&session.uid) {
+                current.insert(path.clone(), *session);
+            }
+        }
+    }
+    (current, unknown)
 }
 
 fn sweep_session(
@@ -203,7 +193,9 @@ fn sweep_session(
     if class != "user" || !active || (kind != "wayland" && kind != "x11") {
         return Ok(None);
     }
-    if let Ok(timestamp) = session.get_property::<u64>("Timestamp")
+    let track_start = state.lock().unwrap().prompt_timeout(uid).is_some();
+    if track_start
+        && let Ok(timestamp) = session.get_property::<u64>("Timestamp")
         && let Some(start) = start_instant(timestamp)
     {
         // With more than one graphical session the newest start is the one
@@ -300,6 +292,57 @@ fn start_instant(timestamp_us: u64) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    struct PrivateBus(Child);
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct FakeLoginManager;
+
+    #[zbus::interface(name = "org.freedesktop.login1.Manager")]
+    impl FakeLoginManager {
+        fn list_sessions(&self) -> Vec<(String, u32, String, String, OwnedObjectPath)> {
+            vec![(
+                "1".into(),
+                2_000_000_001,
+                "folder-only".into(),
+                "seat0".into(),
+                OwnedObjectPath::try_from("/org/freedesktop/login1/session/1").unwrap(),
+            )]
+        }
+    }
+
+    struct FakeLoginSession;
+
+    #[zbus::interface(name = "org.freedesktop.login1.Session")]
+    impl FakeLoginSession {
+        #[zbus(property)]
+        fn class(&self) -> &'static str {
+            "user"
+        }
+
+        #[zbus(property, name = "Type")]
+        fn session_type(&self) -> &'static str {
+            "wayland"
+        }
+
+        #[zbus(property)]
+        fn active(&self) -> bool {
+            true
+        }
+
+        #[zbus(property)]
+        fn locked_hint(&self) -> bool {
+            true
+        }
+    }
 
     fn sessions(items: &[(u32, bool)]) -> Sessions {
         items
@@ -410,36 +453,31 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_session_read_is_kept_unknown() {
-        let seen = sessions(&[(1, false)]);
-        let mut current = Sessions::new();
-        let mut unknown = HashSet::new();
-        record_session(
+    fn a_partial_sweep_preserves_the_last_complete_state_per_user() {
+        let seen = sessions(&[(1, false), (1, true), (2, false)]);
+        let (partial, unknown) = collect_sessions(
             &seen,
-            &mut current,
-            &mut unknown,
-            1,
-            "session-0",
-            Err::<Option<bool>, _>("bus error"),
+            [
+                (1, "session-0".into(), Ok(Some(true))),
+                (1, "session-1".into(), Err("bus error")),
+                (2, "session-2".into(), Ok(Some(true))),
+                (3, "session-3".into(), Err("bus error")),
+            ]
+            .into_iter(),
         );
-        assert!(unknown.contains(&1));
-        // The last known state survives for the next comparison.
+        assert_eq!(unknown, HashSet::from([1, 3]));
+        assert_eq!(all_locked(&partial, 3), None);
+        assert_eq!(lock_change(&seen, &partial, 1, true), LockChange::None);
+        assert_eq!(lock_change(&seen, &partial, 2, false), LockChange::Locked);
+        let complete = sessions(&[(1, true), (1, true), (2, true)]);
         assert_eq!(
-            current.get("session-0").map(|session| session.locked),
-            Some(false)
+            lock_change(&partial, &complete, 1, false),
+            LockChange::Locked
         );
-        // A session that was never read contributes no state, but the sweep
-        // is still unknown for the user.
-        let mut current = Sessions::new();
-        record_session(
-            &Sessions::new(),
-            &mut current,
-            &mut unknown,
-            1,
-            "session-9",
-            Err::<Option<bool>, _>("bus error"),
+        assert_eq!(
+            lock_change(&complete, &complete, 1, false),
+            LockChange::None
         );
-        assert!(current.is_empty());
     }
 
     #[test]
@@ -468,5 +506,55 @@ mod tests {
             .unwrap()
             .as_micros() as u64;
         assert!(start_instant(now_us + 5_000_000).is_some());
+    }
+
+    #[test]
+    fn a_locked_session_without_an_app_policy_still_locks_the_screen() {
+        let mut daemon = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .arg(format!(
+                "--address=unix:tmpdir={}",
+                std::env::temp_dir().display()
+            ))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let _daemon = PrivateBus(daemon);
+        let _service = zbus::blocking::connection::Builder::address(address.trim())
+            .unwrap()
+            .name("org.freedesktop.login1")
+            .unwrap()
+            .serve_at("/org/freedesktop/login1", FakeLoginManager)
+            .unwrap()
+            .serve_at("/org/freedesktop/login1/session/1", FakeLoginSession)
+            .unwrap()
+            .build()
+            .unwrap();
+        let connection = zbus::blocking::connection::Builder::address(address.trim())
+            .unwrap()
+            .build()
+            .unwrap();
+        let state = Shared::default();
+        let (notify, messages) = mpsc::channel();
+        let mut seen = Sessions::new();
+        sweep(
+            &connection,
+            &state,
+            &notify,
+            &mut seen,
+            &Mutex::new(()),
+            &Mutex::new(SettingsClients::default()),
+        )
+        .unwrap();
+        assert_eq!(all_locked(&seen, 2_000_000_001), Some(true));
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(Msg::SettingsLocked { .. })
+        ));
     }
 }

@@ -219,7 +219,7 @@ fn run(request: Request, guard: Arc<Guard>) {
         });
     }
 
-    let env = shisa_core::desktop::Env::for_user(uid);
+    let desktop = || shisa_core::desktop::Env::for_user(uid);
     let name = if matches!(
         action,
         shisa_core::dbus::POLKIT_FOLDER_PROTECT
@@ -231,12 +231,13 @@ fn run(request: Request, guard: Arc<Guard>) {
         // Global settings have no app id. The polkit message names Shisa, so
         // it follows the caller's interface language while the action text
         // itself comes from the bilingual .policy file.
-        match env.as_ref().map(|env| env.language()) {
+        match desktop().map(|env| env.language()) {
             Some(shisa_core::i18n::Language::ZhCn) => "Shisa 设置".to_string(),
             _ => "Shisa Settings".to_string(),
         }
     } else {
-        env.map(|env| shisa_core::desktop::display_name(&app, &env))
+        desktop()
+            .map(|env| shisa_core::desktop::display_name(&app, &env))
             .unwrap_or_else(|| app.clone())
     };
     let details: HashMap<&str, &str> =

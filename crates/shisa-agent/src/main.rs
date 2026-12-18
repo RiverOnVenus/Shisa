@@ -990,22 +990,24 @@ fn action_loop(
         |request| unlock(request, backend, faillock_notifier),
         |action| {
             match action {
-                Action::LockAll => match lock("") {
-                    Ok(()) => {
-                        notify_lock_result(handle, dnd_hinted, &check_lock(backend));
-                    }
-                    Err(e) => {
-                        let language = i18n::current();
-                        let message = match language {
-                            Language::ZhCn => format!(
-                                "全局锁定未完成：{}",
-                                i18n::error_text(&e.to_string(), language)
-                            ),
-                            Language::En => format!("Lock incomplete: {e}"),
-                        };
-                        notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
-                    }
-                },
+                Action::LockAll => {
+                    complete_lock_all(
+                        || lock("").map_err(|error| error.to_string()),
+                        || check_lock(backend),
+                        None,
+                        |report| notify_lock_result(handle, dnd_hinted, report),
+                        |error| notify_lock_failure(handle, error),
+                    );
+                }
+                Action::LockAllWithReply(reply) => {
+                    complete_lock_all(
+                        || lock("").map_err(|error| error.to_string()),
+                        || check_lock(backend),
+                        Some(reply),
+                        |report| notify_lock_result(handle, dnd_hinted, report),
+                        |error| notify_lock_failure(handle, error),
+                    );
+                }
                 Action::VerifyLockReport(reply) => {
                     let report = check_lock(backend);
                     // The caller gets its report before the notification, which
@@ -1037,6 +1039,32 @@ fn daemon_reads() -> zbus::Result<Connection> {
 fn lock(app: &str) -> zbus::Result<()> {
     let conn = Connection::system()?;
     ManagerProxyBlocking::new(&conn)?.lock(app)
+}
+
+fn complete_lock_all(
+    lock: impl FnOnce() -> Result<(), String>,
+    check: impl FnOnce() -> LockReport,
+    reply: Option<futures_channel::oneshot::Sender<Result<LockReport, String>>>,
+    notify_report: impl FnOnce(&LockReport),
+    notify_failure: impl FnOnce(&str),
+) {
+    let result = lock().map(|()| check());
+    if let Some(reply) = reply {
+        let _ = reply.send(result.clone());
+    }
+    match &result {
+        Ok(report) => notify_report(report),
+        Err(error) => notify_failure(error),
+    }
+}
+
+fn notify_lock_failure(handle: &Handle<TrayState>, error: &str) {
+    let language = i18n::current();
+    let message = match language {
+        Language::ZhCn => format!("全局锁定未完成：{}", i18n::error_text(error, language)),
+        Language::En => format!("Lock incomplete: {error}"),
+    };
+    notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
 }
 
 /// The compositor reported that the last window of a protected app closed.
@@ -1614,6 +1642,61 @@ mod tests {
         assert!(matches!(requests.recv(), Ok(Action::OpenSettings)));
         queued.lock().unwrap().pending -= 1;
         assert!(actions.send(Action::OpenRestore).is_ok());
+    }
+
+    #[test]
+    fn a_delayed_lock_failure_notifies_once_after_the_settings_window_exits() {
+        let (reply, wait) = futures_channel::oneshot::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let worker_notices = notices.clone();
+        let worker = std::thread::spawn(move || {
+            complete_lock_all(
+                move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err("folder service unavailable".to_string())
+                },
+                || panic!("window check must not run after a failed lock"),
+                Some(reply),
+                |_| panic!("a failed lock has no window report"),
+                |error| {
+                    worker_notices.lock().unwrap().push(error.to_string());
+                },
+            );
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(wait);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            *notices.lock().unwrap(),
+            vec!["folder service unavailable".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_completed_lock_checks_windows_once_and_replies_once() {
+        let (reply, wait) = futures_channel::oneshot::channel();
+        let mut checks = 0;
+        let mut notices = 0;
+        complete_lock_all(
+            || Ok(()),
+            || {
+                checks += 1;
+                (LOCK_CONFIRMED, 1, 2, 2, Vec::new())
+            },
+            Some(reply),
+            |report| {
+                assert_eq!(report.2, 2);
+                notices += 1;
+            },
+            |_| panic!("a completed lock must not report failure"),
+        );
+        let result = futures_lite::future::block_on(wait).unwrap();
+        assert_eq!(result.unwrap().2, 2);
+        assert_eq!((checks, notices), (1, 1));
     }
 
     #[test]
