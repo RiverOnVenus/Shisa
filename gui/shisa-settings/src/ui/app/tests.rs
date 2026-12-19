@@ -45,6 +45,7 @@ struct Mock {
     old: bool,
     delayed: Mutex<Option<async_channel::Receiver<u64>>>,
     locked: bool,
+    recent_files: Mutex<bool>,
     icons: bool,
 }
 
@@ -237,6 +238,9 @@ impl SettingsBackend for Mock {
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>> {
         ready(Ok((!self.old).then_some(false)))
     }
+    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>> {
+        ready(Ok((!self.old).then(|| *self.recent_files.lock().unwrap())))
+    }
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>> {
         ready(Ok((
             vec![LaunchEntry {
@@ -308,6 +312,10 @@ impl SettingsBackend for Mock {
     }
     fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
         self.record(format!("clipboard {on}"))
+    }
+    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>> {
+        *self.recent_files.lock().unwrap() = on;
+        self.record(format!("recent-files {on}"))
     }
     fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>> {
         self.record(format!("timeout {seconds}"))
@@ -485,6 +493,28 @@ fn sidebar_filters_and_disabled_protection(cx: &mut TestAppContext) {
     cx.update(|cx| assert_eq!(view.read(cx).selected.as_deref(), Some("alma")));
     click(cx, handle, "protect");
     assert!(mock.writes.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn recent_files_control_toggles_from_extensions(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    cx.update(|cx| assert_eq!(view.read(cx).recent_files, Some(false)));
+    click(cx, handle, "recent-files");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.recent_files, Some(true));
+        assert!(!view.busy);
+    });
+    click(cx, handle, "recent-files");
+    cx.update(|cx| assert_eq!(view.read(cx).recent_files, Some(false)));
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        ["recent-files true", "recent-files false"]
+    );
 }
 
 #[gpui_kit::test]

@@ -53,6 +53,8 @@ pub struct UserPolicy {
     pub clear_on_lock: bool,
     /// Clear the current clipboard and Klipper history after a global lock.
     pub clear_clipboard_on_lock: bool,
+    /// Stop KDE and GTK from recording recent files and locations.
+    pub disable_recent_files: bool,
     pub apps: Vec<AppPolicy>,
 }
 
@@ -76,6 +78,7 @@ pub enum Change {
     Paths(Vec<PathBuf>),
     ClearOnLock(bool),
     ClearClipboardOnLock(bool),
+    DisableRecentFiles(bool),
     PromptTimeout(u64),
     /// Unfocus relock delay of one app, zero turns it off.
     Relock(u64),
@@ -493,6 +496,15 @@ impl State {
             .users
             .get(&uid)
             .is_some_and(|user| user.clear_clipboard_on_lock)
+    }
+
+    /// Whether recent files and locations recording is disabled. A user
+    /// without a config file gets the off default.
+    pub fn disable_recent_files(&self, uid: u32) -> bool {
+        self.policy
+            .users
+            .get(&uid)
+            .is_some_and(|user| user.disable_recent_files)
     }
 
     pub fn set_session_start(&mut self, uid: u32, start: Instant) {
@@ -1100,6 +1112,7 @@ mod tests {
             global_grace: Duration::from_secs(120),
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             apps: vec![
                 app("app", 300, &[APP_BIN, APP_ALT]),
                 app("once", 0, &[FileId { dev: 1, ino: 30 }]),
@@ -1494,6 +1507,7 @@ mod tests {
                 global_grace: Duration::from_secs(120),
                 clear_on_lock: true,
                 clear_clipboard_on_lock: false,
+                disable_recent_files: false,
                 apps: vec![app("other", 300, &[FileId { dev: 2, ino: 1 }])],
             },
         );
@@ -1732,6 +1746,10 @@ mod tests {
             .clear_clipboard_on_lock = true;
         assert!(s.clear_clipboard_on_lock(UID));
         assert!(!s.clear_clipboard_on_lock(1001));
+        assert!(!s.disable_recent_files(UID));
+        s.policy.users.get_mut(&UID).unwrap().disable_recent_files = true;
+        assert!(s.disable_recent_files(UID));
+        assert!(!s.disable_recent_files(1001));
     }
 
     #[test]
@@ -1860,6 +1878,7 @@ mod tests {
             global_grace: Duration::ZERO,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             apps: vec![b, a],
         };
         let mut s = State::default();

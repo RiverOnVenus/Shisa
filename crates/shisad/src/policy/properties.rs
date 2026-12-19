@@ -95,6 +95,7 @@ fn user_policy(clear_on_lock: bool, apps: Vec<AppPolicy>) -> UserPolicy {
         global_grace: Duration::from_secs(120),
         clear_on_lock,
         clear_clipboard_on_lock: false,
+        disable_recent_files: false,
         apps,
     }
 }

@@ -44,6 +44,11 @@ pub struct Global {
     /// readable by an older shisad, which refuses unknown fields.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_clipboard_on_lock: bool,
+    /// Stop KDE and GTK from recording recent files and locations. Written
+    /// only when on, with the same downgrade caveat as
+    /// `clear_clipboard_on_lock`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disable_recent_files: bool,
     pub prompt_timeout_seconds: u64,
 }
 
@@ -53,6 +58,7 @@ impl Default for Global {
             grace_seconds: DEFAULT_GRACE_SECONDS,
             clear_on_screen_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             prompt_timeout_seconds: DEFAULT_PROMPT_TIMEOUT_SECONDS,
         }
     }
@@ -303,6 +309,20 @@ mod tests {
         assert!(written.contains("clear_clipboard_on_lock = true"));
         assert_eq!(UserConfig::parse(&written).unwrap(), on);
         assert!(UserConfig::parse("[global]\nclear_clipboard_on_lock = 1\n").is_err());
+    }
+
+    #[test]
+    fn disable_recent_files_defaults_off_and_round_trips() {
+        let off = UserConfig::parse("[global]\ndisable_recent_files = false\n").unwrap();
+        assert!(!off.global.disable_recent_files);
+        assert!(!off.to_toml().unwrap().contains("disable_recent_files"));
+
+        let on = UserConfig::parse("[global]\ndisable_recent_files = true\n").unwrap();
+        assert!(on.global.disable_recent_files);
+        let written = on.to_toml().unwrap();
+        assert!(written.contains("disable_recent_files = true"));
+        assert_eq!(UserConfig::parse(&written).unwrap(), on);
+        assert!(UserConfig::parse("[global]\ndisable_recent_files = 1\n").is_err());
     }
 
     #[test]

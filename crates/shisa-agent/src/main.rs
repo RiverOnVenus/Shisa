@@ -37,6 +37,7 @@ mod clipboard;
 mod media;
 mod notifications;
 mod portable;
+mod recent_files;
 mod reconcile;
 mod tray;
 mod window;
@@ -562,25 +563,33 @@ fn poll_tickets(
 enum Mode {
     Agent,
     Notifications(Vec<String>),
+    RecentFiles(Vec<String>),
     Usage,
 }
 
-const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply";
+const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply\n       shisa-agent recent-files sync";
 
 /// Split the arguments before any connection is opened. `None` for the
 /// program name is already consumed by the caller. Everything that is not
-/// `notifications` becomes `Usage`, never the agent: `shisa-agent --help`
+/// `notifications` or `recent-files` becomes `Usage`, never the agent: `shisa-agent --help`
 /// once started a second tray that took over the window bus name.
 fn parse_mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Result<Mode> {
     match args.next() {
         None => Ok(Mode::Agent),
-        Some(command) if command == "notifications" => args
-            .map(|arg| {
-                arg.into_string()
-                    .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
-            })
-            .collect::<std::io::Result<Vec<_>>>()
-            .map(Mode::Notifications),
+        Some(command) if command == "notifications" || command == "recent-files" => {
+            let recent = command == "recent-files";
+            let options = args
+                .map(|arg| {
+                    arg.into_string()
+                        .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if recent {
+                Ok(Mode::RecentFiles(options))
+            } else {
+                Ok(Mode::Notifications(options))
+            }
+        }
         Some(_) => Ok(Mode::Usage),
     }
 }
@@ -610,6 +619,15 @@ fn main() -> std::process::ExitCode {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("notifications: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        Mode::RecentFiles(args) => {
+            return match recent_files::command(&args) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("recent-files: {error}");
                     std::process::ExitCode::FAILURE
                 }
             };
@@ -707,6 +725,17 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    {
+        let conn = conn.clone();
+        thread::Builder::new()
+            .name("recent-files".into())
+            .spawn(move || {
+                if let Err(error) = recent_files::sync_from_daemon(&conn) {
+                    debug!("recent-files settings: {error}");
+                }
+            })
+            .expect("recent-files thread");
+    }
 
     let session = window::start(&backend, tracker.clone(), bus_actions, trusted_actions);
     if session.is_some() {
@@ -1571,6 +1600,10 @@ mod tests {
             (
                 vec!["notifications", "status", "--format=toml"],
                 Mode::Notifications(vec!["status".into(), "--format=toml".into()]),
+            ),
+            (
+                vec!["recent-files", "sync"],
+                Mode::RecentFiles(vec!["sync".into()]),
             ),
             (vec!["--help"], Mode::Usage),
             (vec!["status"], Mode::Usage),

@@ -560,12 +560,49 @@ impl SettingsView {
             ))
     }
 
+    fn recent_files_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
+        let disabled = self.recent_files?;
+        let colors = palette(cx);
+        let lang = self.lang;
+        let contains = |text: &str| text.to_lowercase().contains(needle);
+        let visible = needle.is_empty()
+            || ["recent.title", "recent.note"]
+                .iter()
+                .any(|key| contains(&t(lang, key)));
+        if !visible {
+            return None;
+        }
+        Some(
+            card_list(colors).child(
+                prefrow(true, narrow, colors)
+                    .child(
+                        column()
+                            .child(label(t(lang, "recent.title"), colors.fg))
+                            .child(sub(t(lang, "recent.note"), colors.muted)),
+                    )
+                    .child(shisa_switch(
+                        "recent-files",
+                        disabled,
+                        self.busy,
+                        None,
+                        colors,
+                        cx.listener(move |view, _, window, cx| {
+                            view.change(Change::RecentFiles(!disabled), window, cx)
+                        }),
+                    )),
+            ),
+        )
+    }
+
     pub(super) fn extensions_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let needle = self.settings_search.read(cx).value().trim().to_lowercase();
-        let page = div().flex().flex_col().pt(px(4.0));
-        match self.folder_card(narrow, &needle, cx) {
-            Some(card) => page.child(card),
-            None => page.child(self.search_empty(cx)),
+        let page = div().flex().flex_col().pt(px(4.0)).gap(px(14.0));
+        let folder = self.folder_card(narrow, &needle, cx);
+        let recent = self.recent_files_card(narrow, &needle, cx);
+        match (folder, recent) {
+            (Some(folder), Some(recent)) => page.child(folder).child(recent),
+            (Some(card), None) | (None, Some(card)) => page.child(card),
+            (None, None) => page.child(self.search_empty(cx)),
         }
     }
 }

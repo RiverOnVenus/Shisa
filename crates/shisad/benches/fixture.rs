@@ -92,6 +92,7 @@ pub fn policy() -> Policy {
         global_grace: Duration::from_secs(300),
         clear_on_lock: true,
         clear_clipboard_on_lock: false,
+        disable_recent_files: false,
         apps,
     };
     Policy {

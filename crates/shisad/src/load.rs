@@ -328,6 +328,7 @@ pub fn apply(
         }
         Change::ClearOnLock(on) => config.global.clear_on_screen_lock = *on,
         Change::ClearClipboardOnLock(on) => config.global.clear_clipboard_on_lock = *on,
+        Change::DisableRecentFiles(on) => config.global.disable_recent_files = *on,
         Change::PromptTimeout(seconds) => config.global.prompt_timeout_seconds = *seconds,
         Change::Relock(seconds) => {
             entry(config, app)?.relock_after_unfocus_seconds = *seconds;
@@ -520,6 +521,7 @@ fn load_with(
                 global_grace,
                 clear_on_lock: config.global.clear_on_screen_lock,
                 clear_clipboard_on_lock: config.global.clear_clipboard_on_lock,
+                disable_recent_files: config.global.disable_recent_files,
                 apps,
             },
         );
@@ -673,6 +675,7 @@ mod tests {
             global_grace: Duration::ZERO,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             apps: vec![app.clone()],
         };
         let policy = Policy {
@@ -715,6 +718,7 @@ mod tests {
                     global_grace: Duration::ZERO,
                     clear_on_lock: true,
                     clear_clipboard_on_lock: false,
+                    disable_recent_files: false,
                     apps: vec![AppPolicy {
                         id: "app".into(),
                         grace: Duration::ZERO,
@@ -786,6 +790,7 @@ mod tests {
                     global_grace: Duration::ZERO,
                     clear_on_lock: true,
                     clear_clipboard_on_lock: false,
+                    disable_recent_files: false,
                     apps: vec![AppPolicy {
                         id: "app".into(),
                         grace: Duration::ZERO,
@@ -947,6 +952,14 @@ mod tests {
         )
         .unwrap();
         assert!(config.global.clear_clipboard_on_lock);
+        apply(
+            &mut config,
+            "",
+            &Change::DisableRecentFiles(true),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(config.global.disable_recent_files);
         apply(
             &mut config,
             "",
@@ -1468,6 +1481,7 @@ mod tests {
             global_grace: Duration::from_secs(300),
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             apps: vec![AppPolicy {
                 id: "app".into(),
                 grace: Duration::from_secs(300),

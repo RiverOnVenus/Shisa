@@ -91,6 +91,10 @@ Protecting a folder locks it immediately. Protect, unlock and unprotect each req
 
 Shisa covers the path with a bind mount without reading or encrypting the files. Open files, cached previews and apps in an existing private mount namespace may retain access. Check **Folder protection** or `shisa folder list` before handing over the desktop. The tray ring reports app and window state only. If a path is unavailable, restore the original folder and retry the lock, or remove its registration before protecting a replacement.
 
+### Recent files and locations
+
+Under **Shisa Settings → Extensions**, **Recent files and locations** stops KDE and GTK apps from recording recently opened files and locations. Existing records and app-private lists stay. Turning the switch off restores the configuration fields while keeping later edits and unrelated settings. Shisa keeps the first snapshots of changed config files under `$XDG_STATE_HOME/shisa/recent-files` for manual recovery. A change to the KDE setting restarts `plasma-kactivitymanagerd.service`.
+
 ### Focus-loss hiding
 
 Off by default. With **Hide when focus is lost** on, a protected window hides when it loses focus but keeps its launch ticket, so it can return without a password within the grace period, five minutes by default.
@@ -139,13 +143,14 @@ Shisa leaves desktop entries, app binaries, processes, and app data untouched. I
 - A copied binary, a direct call to the sandbox runtime, or a configuration the resolver cannot read can escape launch protection.
 - App data is not encrypted. Programs under the same account can read it and can interfere with window hiding.
 - Clipboard cleanup covers Klipper only. Other clipboard managers are left alone.
+- **Recent files and locations** stops new KDE and GTK records only. Existing records, application-private lists, and same-account config edits are outside it.
 - Notifications stay visible unless an app's **Notification hiding** is set to **With windows** or **Always**. Notifications that arrive during Do Not Disturb still enter the history.
 
 See the [threat model](docs/architecture.md#threat-model) for the full list.
 
 ## Uninstall
 
-Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → Extensions → Folder protection**. Then choose **Undo changes** under **File changes** to restore notification settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
+Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → Extensions → Folder protection**, turn off **Recent files and locations** under **Extensions**, and choose **Undo changes** under **File changes** to restore notification settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
 
 Stop the services and remove the package:
 

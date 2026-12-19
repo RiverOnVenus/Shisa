@@ -52,6 +52,7 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>>;
     fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>>;
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>>;
+    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>>;
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>>;
     fn refusals_since_lock(&self) -> BoxFuture<'_, R<Option<LockRefusalSummary>>>;
     fn faillock_status(&self) -> BoxFuture<'_, R<Option<FaillockStatus>>>;
@@ -66,6 +67,7 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn set_paths(&self, app_id: String, paths: Vec<String>) -> BoxFuture<'_, R<()>>;
     fn set_clear_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>>;
     fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>>;
+    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>>;
     fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>>;
     fn lock(
         &self,
@@ -293,10 +295,10 @@ async fn lock_all_via_agent() -> Option<zbus::Result<LockReport>> {
     Some(agent.lock_all().await)
 }
 
-async fn notification_command(args: Vec<String>) -> R<String> {
+async fn agent_command(command: &'static str, args: Vec<String>) -> R<String> {
     smol::unblock(move || {
         let output = std::process::Command::new("/usr/bin/shisa-agent")
-            .arg("notifications")
+            .arg(command)
             .args(args)
             .output()
             .map_err(|error| error.to_string())?;
@@ -306,6 +308,10 @@ async fn notification_command(args: Vec<String>) -> R<String> {
         String::from_utf8(output.stdout).map_err(|error| error.to_string())
     })
     .await
+}
+
+async fn notification_command(args: Vec<String>) -> R<String> {
+    agent_command("notifications", args).await
 }
 
 async fn read_notification_status() -> R<NotificationStatus> {
@@ -633,6 +639,18 @@ impl SettingsBackend for LiveBackend {
         })
     }
 
+    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>> {
+        Box::pin(async {
+            let conn = self.links.system().await?;
+            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+            match manager.disable_recent_files().await {
+                Ok(on) => Ok(Some(on)),
+                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
+                Err(error) => Err(err(error)),
+            }
+        })
+    }
+
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>> {
         Box::pin(async {
             let conn = self.links.system().await?;
@@ -828,6 +846,20 @@ impl SettingsBackend for LiveBackend {
                     )
                     .await,
             )
+        })
+    }
+
+    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>> {
+        Box::pin(async move {
+            let manager = self.bus.settings_manager().await?;
+            self.changed(
+                manager
+                    .set_option("", "disable_recent_files", zbus::zvariant::Value::from(on))
+                    .await,
+            )?;
+            agent_command("recent-files", vec!["sync".into()])
+                .await
+                .map(|_| ())
         })
     }
 

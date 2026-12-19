@@ -45,6 +45,7 @@ enum Change {
     DefaultGrace(u64),
     Clear(bool),
     Clipboard(bool),
+    RecentFiles(bool),
     Timeout(u64),
     LockAll,
     Revoke,
@@ -60,6 +61,7 @@ struct Reads {
     global: Option<Task<()>>,
     diagnostics: Option<Task<()>>,
     faillock: Option<Task<()>>,
+    recent: Option<Task<()>>,
     activity: Option<Task<()>>,
 }
 
@@ -89,6 +91,7 @@ pub struct SettingsView {
     advanced: bool,
     custom_grace: bool,
     global: Option<GlobalConfigState>,
+    recent_files: Option<bool>,
     custom_default: bool,
     files: Option<Entity<FileChangesCard>>,
     diag_open: bool,
@@ -176,6 +179,7 @@ impl SettingsView {
             advanced: false,
             custom_grace: false,
             global: None,
+            recent_files: None,
             custom_default: false,
             files: None,
             diag_open: false,
@@ -272,6 +276,22 @@ impl SettingsView {
         if self.reads.folders.is_none() {
             self.load_folders(cx);
         }
+        if self.page == SettingsPage::Extensions && self.reads.recent.is_none() {
+            self.load_recent_files(cx);
+        }
+    }
+
+    fn load_recent_files(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.recent = Some(cx.spawn(async move |this, cx| {
+            let result = backend.recent_files_disabled().await;
+            let _ = this.update(cx, |view, cx| {
+                view.reads.recent = None;
+                view.recent_files = result.ok().flatten();
+                view.finish_reload();
+                cx.notify();
+            });
+        }));
     }
 
     fn load_folders(&mut self, cx: &mut Context<Self>) {
@@ -443,7 +463,10 @@ impl SettingsView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.folders = None;
             self.reads.folders = None;
+            self.recent_files = None;
+            self.reads.recent = None;
             self.load_folders(cx);
+            self.load_recent_files(cx);
         } else {
             self.load_activity(cx);
         }
@@ -665,6 +688,7 @@ impl SettingsView {
             && self.reads.apps.is_none()
             && self.reads.global.is_none()
             && self.reads.selection.is_none()
+            && self.reads.recent.is_none()
             && !self.folder_refresh_pending
         {
             self.reloading_change = false;
@@ -689,7 +713,8 @@ impl SettingsView {
         );
         let all = matches!(change, Change::LockAll);
         let folder = matches!(change, Change::Folder(..));
-        let id = if global || all || folder {
+        let recent = matches!(change, Change::RecentFiles(_));
+        let id = if global || all || folder || recent {
             String::new()
         } else if let Some(id) = &self.selected {
             id.clone()
@@ -762,6 +787,7 @@ impl SettingsView {
                 Change::Paths(paths) => backend.set_paths(id.clone(), paths).await,
                 Change::Clear(on) => backend.set_clear_on_lock(on).await,
                 Change::Clipboard(on) => backend.set_clipboard_on_lock(on).await,
+                Change::RecentFiles(on) => backend.set_recent_files_disabled(on).await,
                 Change::Timeout(seconds) => backend.set_prompt_timeout(seconds).await,
                 Change::LockAll => backend
                     .lock(String::new(), Some(lang))
@@ -812,6 +838,9 @@ impl SettingsView {
                     view.folders = None;
                     view.folder_refresh_pending = true;
                     view.load_folders(cx);
+                }
+                if recent {
+                    view.load_recent_files(cx);
                 }
                 view.finish_reload();
                 cx.notify();

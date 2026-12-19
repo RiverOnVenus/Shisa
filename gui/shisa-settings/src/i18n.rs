@@ -156,6 +156,8 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "folder.remove" => "取消保护",
         "folder.selectError" => "无法读取所选文件夹。",
         "folder.readError" => "无法读取文件夹状态，请检查文件夹服务和 shisad 版本。",
+        "recent.title" => "最近文件和最近位置",
+        "recent.note" => "停止记录最近打开的文件和位置，已有记录保留。",
         "top.minimize" => "最小化",
         "top.close" => "关闭",
 
@@ -434,6 +436,10 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "folder.selectError" => "Could not read the selected folder.",
         "folder.readError" => {
             "Could not read folder status. Check the folder service and shisad version."
+        }
+        "recent.title" => "Recent files and locations",
+        "recent.note" => {
+            "Stop recording recently opened files and locations. Existing records stay."
         }
         "top.minimize" => "Minimize",
         "top.close" => "Close",

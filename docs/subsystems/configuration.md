@@ -30,6 +30,28 @@ start has no last good policy to fall back to. The
 global `Lock` clear the current clipboard and Klipper history in the user's
 session (see [Lock protected apps](window-management.md#lock-protected-apps-and-its-result)).
 
+`disable_recent_files` is omitted when false. Enabling it makes the settings
+window ask the agent to sync the user configuration after the authenticated
+change. The agent sets `[RecentDocuments] UseRecent=false` in `kdeglobals`,
+`[Plugin-org.kde.ActivityManager.Resources.Scoring] what-to-remember=2` in
+`kactivitymanagerd-pluginsrc` (NoApplications),
+`[Plugins] krunner_recentdocumentsEnabled=false` in `krunnerrc`, and
+`[Settings] gtk-recent-files-enabled=false` in `gtk-3.0/settings.ini` and
+`gtk-4.0/settings.ini` under `$XDG_CONFIG_HOME`. When `gsettings` and the
+`org.gnome.desktop.privacy` schema are available it also sets
+`remember-recent-files=false`, which GTK 3 on Wayland reads through GSettings
+and GTK 4 reads through the settings portal; those sources override the
+settings files. Before the first write it records each original value or
+absence and a whole-file snapshot for the config files in
+`$XDG_STATE_HOME/shisa/recent-files`, with a 0700 directory and 0600 checksummed
+state. The GSettings original is stored in the same state without a file
+snapshot. Turning the setting off restores fields that still hold Shisa's
+values (`false` or `2`) and leaves later edits and unrelated settings. Existing
+records and application-private lists stay. Changed KConfig files receive an
+`org.kde.kconfig.notify.ConfigChanged` signal under their sanitized D-Bus path,
+and a change to `kactivitymanagerd-pluginsrc` restarts
+`plasma-kactivitymanagerd.service`.
+
 ### Interface language
 
 `$XDG_CONFIG_HOME/shisa/ui.toml` belongs to the desktop user so changing
@@ -61,6 +83,10 @@ credentials.
 - `ListApps` exposes both configured and successfully marked paths so a
   configured app with no effective coverage is distinguishable from an
   unprotected app.
+- `DisableRecentFiles` returns the caller's recent-files setting.
+  `SetOption("", "disable_recent_files", bool)` changes it through the same
+  authentication as other settings. The settings window then asks the agent
+  to sync the user configuration.
 - `HasFolders` checks for a per-UID registry. `ListFolders` returns path and
   state pairs. `Folder` changes a registration or its lock state. The agent
   refreshes on `FoldersChanged`. [Folder registrations](folder-protection.md)

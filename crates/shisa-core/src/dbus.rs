@@ -198,6 +198,8 @@ pub trait Manager {
     fn global_config(&self) -> zbus::Result<(u64, bool, u64)>;
     /// Whether a global lock clears the clipboard and Klipper history.
     fn clear_clipboard_on_lock(&self) -> zbus::Result<bool>;
+    /// Whether recent files and locations tracking is disabled.
+    fn disable_recent_files(&self) -> zbus::Result<bool>;
     /// Generation that invalidates a settings window's retained polkit
     /// authorization after a global or screen lock.
     fn settings_generation(&self) -> zbus::Result<u64>;

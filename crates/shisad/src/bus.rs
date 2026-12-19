@@ -879,6 +879,17 @@ impl ManagerIface {
         Ok(self.state.lock().unwrap().clear_clipboard_on_lock(uid))
     }
 
+    /// Whether KDE and GTK recording of recent files and locations is
+    /// disabled. The settings window asks, then tells the agent to apply it.
+    async fn disable_recent_files(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<bool> {
+        let uid = caller_uid(conn, &hdr).await?;
+        Ok(self.state.lock().unwrap().disable_recent_files(uid))
+    }
+
     /// Current `pam_faillock` lockout state for `shisa-lock`. Runs on the
     /// blocking worker pool because reading `/etc/security/faillock.conf` and
     /// `/var/run/faillock/shisa-lock` touches the filesystem.
@@ -930,7 +941,8 @@ impl ManagerIface {
     /// Change one option. An empty app id addresses the user's global
     /// settings. Supported keys: grace_seconds, autostart, paths,
     /// relock_after_unfocus_seconds, notification_hiding,
-    /// clear_on_screen_lock, clear_clipboard_on_lock, prompt_timeout_seconds.
+    /// clear_on_screen_lock, clear_clipboard_on_lock, disable_recent_files,
+    /// prompt_timeout_seconds.
     /// `notification_hiding`
     /// takes "off", "with_windows", or "always" and writes both stored flags.
     async fn set_option(
@@ -952,7 +964,10 @@ impl ManagerIface {
         // lands in the global section (docs/subsystems/configuration.md).
         let global_only = matches!(
             key,
-            "clear_on_screen_lock" | "clear_clipboard_on_lock" | "prompt_timeout_seconds"
+            "clear_on_screen_lock"
+                | "clear_clipboard_on_lock"
+                | "disable_recent_files"
+                | "prompt_timeout_seconds"
         );
         let app_only = matches!(
             key,
@@ -1233,6 +1248,10 @@ fn parse_option(key: &str, value: &zbus::zvariant::Value<'_>) -> zbus::fdo::Resu
             Value::Bool(on) => Ok(Change::ClearClipboardOnLock(*on)),
             _ => Err(invalid()),
         },
+        "disable_recent_files" => match value {
+            Value::Bool(on) => Ok(Change::DisableRecentFiles(*on)),
+            _ => Err(invalid()),
+        },
         "notification_hiding" => match value {
             Value::Str(mode) => match mode.as_str() {
                 "off" => Ok(Change::NotificationHiding(NotificationHidingMode::Off)),
@@ -1360,6 +1379,17 @@ mod tests {
         assert!(take_waiter(&waiting, 0).is_none());
         let (tx, _rx) = oneshot::channel();
         assert!(register_waiter(&waiting, 101, 0, tx));
+    }
+
+    #[test]
+    fn disable_recent_files_option_parses_a_boolean() {
+        let value = zbus::zvariant::Value::from(true);
+        assert_eq!(
+            parse_option("disable_recent_files", &value).unwrap(),
+            Change::DisableRecentFiles(true)
+        );
+        let value = zbus::zvariant::Value::from(1u64);
+        assert!(parse_option("disable_recent_files", &value).is_err());
     }
 
     #[test]

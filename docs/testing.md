@@ -34,6 +34,7 @@ These are the checks the matrix does not cover. A green cell is not a full verif
 - **Package postinstall D-Bus reload.** The warning branch was exercised with a fake `systemctl`. A real upgrade where an active bus refuses a reload was not run.
 - **Notification hiding.** Removing the package leaves user files alone. Use **Undo changes** in General before uninstalling. Fedora's `kf6-kconfig` and Debian 13's `libkf6config-bin` provide the editor. The package hooks and live desktop behavior still need verification on Fedora and Debian. The Arch Plasma session confirmed live `ShowInHistory` filtering, all three notification modes, and Undo changes on 2026-12-04.
 - **Restore close timing.** `restore_closes_only_after_confirming_the_last_window` checks the confirmation and the 560 ms close using a simulated clock. Live timing still needs verification.
+- **Recent files and locations.** Config patching, journal, restore, conflict handling, and the settings controls are covered by unit tests. A live Plasma 6.8.4 session on 2026-12-19 verified the effective fields, KRecentDocument, ActivityManager recording, KIO recent files and locations, and GTK 3 and GTK 4 settings under Wayland and X11. KRunner's recent-documents UI and Fedora and Debian checks have not been exercised live.
 
 ## Simulating an app's notification
 
@@ -54,6 +55,14 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 ## Verification log
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
+
+### 2026-12-19 — Recent files and locations
+
+- Verified in a live KDE Plasma 6.8.4 Wayland session on Arch with a private system bus serving the daemon reply and the built agent's `recent-files sync` changing the real user configuration. All backed-up configuration files and the activity database were restored after the run.
+- Enabled: the agent wrote `kdeglobals` `UseRecent=false`, `kactivitymanagerd-pluginsrc` `what-to-remember=2`, `krunnerrc` `krunner_recentdocumentsEnabled=false`, both GTK `settings.ini` keys, and `gsettings` `org.gnome.desktop.privacy remember-recent-files false`, recording originals under `$XDG_STATE_HOME/shisa/recent-files`. New ActivityManager `ResourceEvent` calls for a test file and directory changed no database rows, KRecentDocument made no xbel access, and GTK 3 and GTK 4 probes reported `gtk-recent-files-enabled=0` under Wayland and X11. KIO `recentlyused:/files` and `recentlyused:/locations`, and KFileWidget dialogs, kept existing records and omitted the new ones.
+- Disabled: all fields were restored and `remember-recent-files` returned to true. New file and directory resource events appeared in `ResourceEvent` and KIO `recentlyused:/files` and `recentlyused:/locations`. The user's pre-existing immutable mode `000` `recently-used.xbel` was left untouched, so KRecentDocument's restored write attempt still failed with `EACCES`.
+- Corrections found during verification: `kactivitymanagerdrc` `org.kde.ActivityManager.ResourceScoringEnabled=false` does not stop recording in kactivitymanagerd 6.8.4; the effective switch is `kactivitymanagerd-pluginsrc` `Plugin-org.kde.ActivityManager.Resources.Scoring` `what-to-remember=2`. GTK Wayland apps take `gtk-recent-files-enabled` from GSettings `org.gnome.desktop.privacy remember-recent-files` (GTK 3 directly and GTK 4 through the settings portal), which overrides `settings.ini`. KConfig notifications need the D-Bus-sanitized path `/kactivitymanagerd_pluginsrc`.
+- Not run: KRunner's recent-documents UI, Fedora and Debian sessions, and the settings window with a real polkit prompt.
 
 ### 2026-12-18 — Folder protection
 
