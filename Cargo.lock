@@ -6673,7 +6673,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-agent"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-io",
  "futures-channel",
@@ -6694,7 +6694,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-cli"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "libc",
  "proptest",
@@ -6704,7 +6704,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "criterion",
  "libc",
@@ -6717,7 +6717,7 @@ dependencies = [
 
 [[package]]
 name = "shisa-settings"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "async-channel",
  "async-io",
@@ -6735,7 +6735,7 @@ dependencies = [
 
 [[package]]
 name = "shisad"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "criterion",
  "futures-channel",
