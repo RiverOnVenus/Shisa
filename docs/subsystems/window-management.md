@@ -52,7 +52,7 @@ If shisad disappears during a notification-policy read, the agent keeps the live
 
 ### Undoing file changes
 
-The **File changes** card in General lists notification hiding with the path to `plasmanotifyrc` and shows how many apps' notification settings Shisa still holds when saved fields are present. Its **Undo changes** action first disables notification hiding and muting for all apps through the existing settings authorization. Under the journal and KConfig locks the agent uses the same field recovery as an ordinary unlock. New application groups, unrelated settings, comments, and the current file mode survive. Shisa leaves the file and any empty group headers in place, including when the file was originally absent.
+The **File changes** card in Extensions lists notification hiding with the path to `plasmanotifyrc` and shows how many apps' notification settings Shisa still holds when saved fields are present. Its **Undo changes** action first disables notification hiding and muting for all apps through the existing settings authorization. Under the journal and KConfig locks the agent uses the same field recovery as an ordinary unlock. New application groups, unrelated settings, comments, and the current file mode survive. Shisa leaves the file and any empty group headers in place, including when the file was originally absent.
 
 The agent syncs the field commit, signals `ConfigChanged` for the saved keys, then removes their journal entries. A retry after the commit can resend the signal without rewriting the file. Background refresh may recover the fields first. Explicit undo retires the backup after all fields have been processed. The next first write captures a new original.
 
@@ -74,7 +74,7 @@ The settings page and `shisa status` show the matching status for each protected
 - Turning on Do Not Disturb while an app is hidden or muted lists its new notifications in the history.
 - The app's own tray icon, its unread badge there, and sounds the app plays itself are outside Plasma's notification settings.
 - Same-account processes, including System Settings, can change the keys back.
-- Before uninstalling, choose **Undo changes** in the **File changes** card in General. Package scripts leave user files alone.
+- Before uninstalling, choose **Undo changes** in the **File changes** card in Extensions. Package scripts leave user files alone.
 
 ## Hiding playback
 

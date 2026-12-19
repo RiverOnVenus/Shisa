@@ -449,12 +449,6 @@ impl SettingsView {
             self.diag_open = false;
             self.settings_search
                 .update(cx, |state, cx| state.set_value("", window, cx));
-            let files =
-                cx.new(|cx| FileChangesCard::new(self.backend.clone(), self.lang, window, cx));
-            cx.observe(&files, |_, _, cx| cx.notify()).detach();
-            self.files = Some(files);
-            self.reads.folders = None;
-            self.load_folders(cx);
             self.load_global(window, cx);
             self.diagnostics(false, cx);
             self.check_faillock(false, cx);
@@ -465,8 +459,14 @@ impl SettingsView {
             self.reads.folders = None;
             self.recent_files = None;
             self.reads.recent = None;
+            self.global = None;
+            let files =
+                cx.new(|cx| FileChangesCard::new(self.backend.clone(), self.lang, window, cx));
+            cx.observe(&files, |_, _, cx| cx.notify()).detach();
+            self.files = Some(files);
             self.load_folders(cx);
             self.load_recent_files(cx);
+            self.load_global(window, cx);
         } else {
             self.load_activity(cx);
         }
@@ -825,7 +825,7 @@ impl SettingsView {
                         view.say(text, cx)
                     }
                 }
-                if global && view.page == SettingsPage::General {
+                if global && matches!(view.page, SettingsPage::General | SettingsPage::Extensions) {
                     view.load_global(window, cx)
                 }
                 if reload && view.selected.as_ref() == Some(&id) {

@@ -136,7 +136,7 @@ The libalpm hook marks a replaced protected file's new inode during the transact
 
 `/etc/shisa` and `/etc/shisa/users` are created by `shisad.service` at startup, not by the install script. Uninstall keeps both, plus the `shisa-lock` account. Remove them by hand if needed. The old `/etc/pam.d/shisa` is no longer part of the package. A modified copy is left as `.pacsave` and `post_upgrade` only warns about it.
 
-Before uninstalling, remove each user's registrations with **Unprotect** in **Extensions → Folder protection** and use **Undo changes** in **General → File changes**. Run both while the services are available. A clean stop releases mounts. The package manager leaves the private registry directory `/var/lib/shisa-folders` in place.
+Before uninstalling, remove each user's registrations with **Unprotect** in **Extensions → Folder protection** and use **Undo changes** in **Extensions → File changes**. Run both while the services are available. A clean stop releases mounts. The package manager leaves the private registry directory `/var/lib/shisa-folders` in place.
 
 ## Dependency advisories
 

@@ -192,26 +192,6 @@ impl SettingsView {
                     }),
                 )),
         );
-        if let Some(clipboard) = global.clipboard_on_lock {
-            card = card.child(
-                prefrow(true, narrow, colors)
-                    .child(
-                        column()
-                            .child(label(t(lang, "general.clipboard.name"), colors.fg))
-                            .child(sub(t(lang, "general.clipboard.note"), colors.muted)),
-                    )
-                    .child(shisa_switch(
-                        "clipboard",
-                        clipboard,
-                        false,
-                        None,
-                        colors,
-                        cx.listener(move |view, _, window, cx| {
-                            view.change(Change::Clipboard(!clipboard), window, cx)
-                        }),
-                    )),
-            );
-        }
         card.child(
             prefrow(true, narrow, colors)
                 .child(
@@ -491,11 +471,7 @@ impl SettingsView {
             .iter()
             .any(|key| contains(&t(lang, key)))
                 || grace_presets(lang).iter().any(|(_, name)| contains(name))
-                || (self.custom_default && contains(&t(lang, "common.seconds")))
-                || (global.clipboard_on_lock.is_some()
-                    && ["general.clipboard.name", "general.clipboard.note"]
-                        .iter()
-                        .any(|key| contains(&t(lang, key))));
+                || (self.custom_default && contains(&t(lang, "common.seconds")));
             if hit {
                 found = true;
                 page = page.child(
@@ -594,15 +570,65 @@ impl SettingsView {
         )
     }
 
+    fn clipboard_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
+        let clipboard = self.global.as_ref()?.clipboard_on_lock?;
+        let colors = palette(cx);
+        let lang = self.lang;
+        let contains = |text: &str| text.to_lowercase().contains(needle);
+        let visible = needle.is_empty()
+            || ["general.clipboard.name", "general.clipboard.note"]
+                .iter()
+                .any(|key| contains(&t(lang, key)));
+        if !visible {
+            return None;
+        }
+        Some(
+            card_list(colors).child(
+                prefrow(true, narrow, colors)
+                    .child(
+                        column()
+                            .child(label(t(lang, "general.clipboard.name"), colors.fg))
+                            .child(sub(t(lang, "general.clipboard.note"), colors.muted)),
+                    )
+                    .child(shisa_switch(
+                        "clipboard",
+                        clipboard,
+                        false,
+                        None,
+                        colors,
+                        cx.listener(move |view, _, window, cx| {
+                            view.change(Change::Clipboard(!clipboard), window, cx)
+                        }),
+                    )),
+            ),
+        )
+    }
+
     pub(super) fn extensions_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let needle = self.settings_search.read(cx).value().trim().to_lowercase();
-        let page = div().flex().flex_col().pt(px(4.0)).gap(px(14.0));
-        let folder = self.folder_card(narrow, &needle, cx);
-        let recent = self.recent_files_card(narrow, &needle, cx);
-        match (folder, recent) {
-            (Some(folder), Some(recent)) => page.child(folder).child(recent),
-            (Some(card), None) | (None, Some(card)) => page.child(card),
-            (None, None) => page.child(self.search_empty(cx)),
+        let mut page = div().flex().flex_col().pt(px(4.0)).gap(px(14.0));
+        let mut any = false;
+        for card in [
+            self.folder_card(narrow, &needle, cx),
+            self.recent_files_card(narrow, &needle, cx),
+            self.clipboard_card(narrow, &needle, cx),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            any = true;
+            page = page.child(card);
+        }
+        if let Some(files) = &self.files
+            && files.read(cx).matches_query(&needle)
+        {
+            any = true;
+            page = page.child(files.clone());
+        }
+        if any {
+            page
+        } else {
+            page.child(self.search_empty(cx))
         }
     }
 }

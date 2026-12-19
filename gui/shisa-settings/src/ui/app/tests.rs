@@ -449,7 +449,7 @@ fn undo_retries_and_discards_pending_status_reads(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
     *mock.undo_error.lock().unwrap() = Some("retry".into());
     update(cx, handle, &card, |card, window, cx| {
@@ -824,8 +824,9 @@ fn notifications_clipboard_and_language_controls(cx: &mut TestAppContext) {
     assert!(mock.writes.lock().unwrap().is_empty());
     click(cx, handle, ("notifications", 1usize));
     click(cx, handle, ("notifications", 0usize));
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     click(cx, handle, "clipboard");
+    click(cx, handle, "general");
     click(cx, handle, ("language", 0usize));
     cx.update(|cx| assert_eq!(view.read(cx).lang, Language::ZhCn));
     assert_eq!(
@@ -1016,6 +1017,12 @@ fn general_search_and_undo_confirmation(cx: &mut TestAppContext) {
         assert!(view.diag_open);
         view.settings_search
             .update(cx, |state, cx| state.replace_all("", window, cx));
+    });
+    update(cx, handle, &view, |view, window, cx| {
+        assert!(!view.diag_open);
+        view.navigate(SettingsPage::Extensions, window, cx);
+    });
+    update(cx, handle, &view, |view, window, cx| {
         view.files
             .as_ref()
             .unwrap()
@@ -1023,7 +1030,6 @@ fn general_search_and_undo_confirmation(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(handle, "escape");
     update(cx, handle, &view, |view, window, cx| {
-        assert!(!view.diag_open);
         view.files.as_ref().unwrap().update(cx, |files, cx| {
             assert!(!files.confirming);
             files.apply_undo(window, cx);
