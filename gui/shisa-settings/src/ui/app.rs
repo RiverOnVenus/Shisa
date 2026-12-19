@@ -276,7 +276,7 @@ impl SettingsView {
 
     fn load_folders(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
-        let details = self.page == SettingsPage::General;
+        let details = self.page == SettingsPage::Extensions;
         self.folders_generation += 1;
         let generation = self.folders_generation;
         self.reads.folders = Some(cx.spawn(async move |this, cx| {
@@ -438,6 +438,12 @@ impl SettingsView {
             self.load_global(window, cx);
             self.diagnostics(false, cx);
             self.check_faillock(false, cx);
+        } else if page == SettingsPage::Extensions {
+            self.settings_search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.folders = None;
+            self.reads.folders = None;
+            self.load_folders(cx);
         } else {
             self.load_activity(cx);
         }

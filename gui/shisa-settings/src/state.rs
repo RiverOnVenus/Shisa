@@ -165,6 +165,7 @@ pub enum ActivityFilter {
 pub enum SettingsPage {
     App,
     General,
+    Extensions,
     Activity,
 }
 

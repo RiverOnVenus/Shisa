@@ -47,15 +47,17 @@ impl SettingsView {
     }
 
     pub(super) fn search_settings(&mut self, cx: &mut Context<Self>) {
-        let needle = self.settings_search.read(cx).value().trim().to_lowercase();
-        let (_, body) =
-            diagnostics_searchable_text(self.lang, self.diag.as_ref(), self.faillock.as_ref());
-        self.diag_open = !needle.is_empty() && body.contains(&needle);
-        self.pinned = !needle.is_empty()
-            && t(self.lang, "general.timeout.note")
-                .to_lowercase()
-                .contains(&needle);
-        self.hint = self.pinned.then_some("timeout");
+        if self.page == SettingsPage::General {
+            let needle = self.settings_search.read(cx).value().trim().to_lowercase();
+            let (_, body) =
+                diagnostics_searchable_text(self.lang, self.diag.as_ref(), self.faillock.as_ref());
+            self.diag_open = !needle.is_empty() && body.contains(&needle);
+            self.pinned = !needle.is_empty()
+                && t(self.lang, "general.timeout.note")
+                    .to_lowercase()
+                    .contains(&needle);
+            self.hint = self.pinned.then_some("timeout");
+        }
         self.scroll.set_offset(Point::default());
         cx.notify();
     }
@@ -283,7 +285,7 @@ impl SettingsView {
                 )
                 .test_support(),
             );
-        let mut card = card_list(colors).mt(px(14.0)).child(header).child(
+        let mut card = card_list(colors).child(header).child(
             sub(t(lang, "folder.note"), colors.muted)
                 .px(px(14.0))
                 .pb(px(9.0)),
@@ -504,10 +506,6 @@ impl SettingsView {
         } else if self.error.is_empty() {
             page = page.child(skeleton_card(colors).mt(px(14.0)));
         }
-        if let Some(card) = self.folder_card(narrow, &needle, cx) {
-            found = true;
-            page = page.child(card);
-        }
         if let Some(files) = &self.files
             && files.read(cx).matches_query(&needle)
         {
@@ -534,27 +532,40 @@ impl SettingsView {
             ));
         }
         if !found {
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .mt(px(18.0))
-                    .text_color(colors.muted)
-                    .child(t(lang, "settings.empty.match"))
-                    .child(text_button(
-                        "clear-settings",
-                        t(lang, "settings.empty.clear"),
-                        false,
-                        colors,
-                        cx.listener(|view, _, window, cx| {
-                            view.settings_search
-                                .update(cx, |state, cx| state.set_value("", window, cx));
-                            view.search_settings(cx);
-                        }),
-                    )),
-            );
+            page = page.child(self.search_empty(cx));
         }
         page
+    }
+
+    fn search_empty(&self, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
+        let lang = self.lang;
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .mt(px(18.0))
+            .text_color(colors.muted)
+            .child(t(lang, "settings.empty.match"))
+            .child(text_button(
+                "clear-settings",
+                t(lang, "settings.empty.clear"),
+                false,
+                colors,
+                cx.listener(|view, _, window, cx| {
+                    view.settings_search
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    view.search_settings(cx);
+                }),
+            ))
+    }
+
+    pub(super) fn extensions_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let needle = self.settings_search.read(cx).value().trim().to_lowercase();
+        let page = div().flex().flex_col().pt(px(4.0));
+        match self.folder_card(narrow, &needle, cx) {
+            Some(card) => page.child(card),
+            None => page.child(self.search_empty(cx)),
+        }
     }
 }

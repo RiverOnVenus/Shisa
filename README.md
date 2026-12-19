@@ -55,7 +55,7 @@ systemctl --user enable --now shisa-agent.service
 
 **Protect your apps.** Open **Shisa Settings** and turn on **Require authentication before launch** for each app you want to protect.
 
-**Protect a folder.** In **Shisa Settings → General → Folder protection**, choose **Add and lock…**. You can also right-click one local folder in Dolphin and use the **Shisa** menu.
+**Protect a folder.** In **Shisa Settings → Extensions → Folder protection**, choose **Add and lock…**. You can also right-click one local folder in Dolphin and use the **Shisa** menu.
 
 **Before lending the desktop**, right-click the tray icon and choose **Lock apps and folders** or **Lock protected apps** if you have no registered folders. Shisa locks the folders, hides protected windows and revokes launch tickets. If no protected app has notification hiding enabled, the confirmation can suggest Do Not Disturb to silence popups. With mixed settings, it warns that notifications arriving during Do Not Disturb remain visible in history.
 
@@ -145,7 +145,7 @@ See the [threat model](docs/architecture.md#threat-model) for the full list.
 
 ## Uninstall
 
-Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → General → Folder protection**. Then choose **Undo changes** under **File changes** to restore notification settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
+Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → Extensions → Folder protection**. Then choose **Undo changes** under **File changes** to restore notification settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
 
 Stop the services and remove the package:
 

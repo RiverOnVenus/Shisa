@@ -325,6 +325,22 @@ impl SettingsView {
                     .child(svg().path(ICON_GEAR).size(px(16.0)).text_color(colors.fg_2))
                     .child(t(lang, "sidebar.general")),
             )
+            .child(
+                nav_row("extensions", self.page == SettingsPage::Extensions, colors)
+                    .test_support()
+                    .focusable()
+                    .tab_stop(true)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.navigate(SettingsPage::Extensions, window, cx)
+                    }))
+                    .child(
+                        svg()
+                            .path(ICON_EXTENSIONS)
+                            .size(px(16.0))
+                            .text_color(colors.fg_2),
+                    )
+                    .child(t(lang, "sidebar.extensions")),
+            )
             .child(self.health_row(colors));
         div()
             .flex()
@@ -343,6 +359,7 @@ impl SettingsView {
         let lang = self.lang;
         let title = match self.page {
             SettingsPage::General => t(lang, "crumb.general"),
+            SettingsPage::Extensions => t(lang, "crumb.extensions"),
             SettingsPage::Activity => t(lang, "crumb.activity"),
             SettingsPage::App => self
                 .current()
@@ -402,14 +419,17 @@ impl SettingsView {
                             .child(title),
                     ),
             )
-            .when(self.page == SettingsPage::General, |top| {
-                top.child(
-                    shisa_input(&self.settings_search, TEXT_SM, true, colors, window, cx)
-                        .w(px(220.0))
-                        .min_w(px(120.0))
-                        .mr(px(4.0)),
-                )
-            })
+            .when(
+                matches!(self.page, SettingsPage::General | SettingsPage::Extensions),
+                |top| {
+                    top.child(
+                        shisa_input(&self.settings_search, TEXT_SM, true, colors, window, cx)
+                            .w(px(220.0))
+                            .min_w(px(120.0))
+                            .mr(px(4.0)),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -604,6 +624,7 @@ impl Render for SettingsView {
         let page = match self.page {
             SettingsPage::App => self.detail_page(narrow, window, cx),
             SettingsPage::General => self.general_page(narrow, window, cx),
+            SettingsPage::Extensions => self.extensions_page(narrow, cx),
             SettingsPage::Activity => self.activity_page(cx),
         };
         let key = SharedString::from(format!(

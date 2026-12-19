@@ -7,6 +7,7 @@ use std::borrow::Cow;
 pub const ICON_SHISA_RING: &str = "shisa/shisa-ring.svg";
 pub const ICON_SHISA_KEYHOLE: &str = "shisa/shisa-keyhole.svg";
 pub const ICON_GEAR: &str = "shisa/gear.svg";
+pub const ICON_EXTENSIONS: &str = "shisa/extensions.svg";
 pub const ICON_LOCK: &str = "shisa/lock.svg";
 pub const ICON_MINIMIZE: &str = "shisa/minimize.svg";
 pub const ICON_CLOSE: &str = "shisa/close.svg";
@@ -24,6 +25,10 @@ const BUNDLED: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/shisa-keyhole.svg"),
     ),
     (ICON_GEAR, include_bytes!("../assets/icons/gear.svg")),
+    (
+        ICON_EXTENSIONS,
+        include_bytes!("../assets/icons/extensions.svg"),
+    ),
     (ICON_LOCK, include_bytes!("../assets/icons/lock.svg")),
     (
         ICON_MINIMIZE,

@@ -497,7 +497,7 @@ fn folder_controls_refresh_after_each_change(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     update(cx, handle, &view, |view, window, cx| {
         view.settings_search.update(cx, |state, cx| {
             state.replace_all("Video library", window, cx)
@@ -578,7 +578,7 @@ fn app_rows_do_not_wait_for_folder_reads(cx: &mut TestAppContext) {
     sender.try_send(()).unwrap();
     cx.run_until_parked();
     cx.update(|cx| assert_eq!(view.read(cx).has_folders, Some(false)));
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     assert_eq!(*mock.folder_lists.lock().unwrap(), 1);
     cx.update(|cx| {
         assert!(matches!(&view.read(cx).folders, Some(Ok(rows)) if rows.is_empty()));
@@ -604,7 +604,7 @@ fn folder_search_matches_visible_rows_and_actions(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     update(cx, handle, &view, |view, window, cx| {
         view.settings_search
             .update(cx, |state, cx| state.replace_all("Camera-B", window, cx));
@@ -647,7 +647,7 @@ fn folder_search_finds_unlock_action(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     update(cx, handle, &view, |view, window, cx| {
         view.settings_search
             .update(cx, |state, cx| state.replace_all("Unlock", window, cx));
@@ -666,7 +666,7 @@ fn folder_path_expands_to_the_full_path(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     click(cx, handle, ("folder-path", 0usize));
     cx.update(|cx| assert_eq!(view.read(cx).expanded_folder.as_deref(), Some(path)));
     click(cx, handle, ("folder-path", 0usize));
@@ -682,7 +682,7 @@ fn folder_change_keeps_controls_disabled_until_details_refresh(cx: &mut TestAppC
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     let (sender, receiver) = async_channel::bounded(1);
     *mock.folder_gate.lock().unwrap() = Some(receiver);
     click(cx, handle, ("folder-toggle", 0usize));
@@ -718,7 +718,7 @@ fn folder_read_failure_keeps_lock_all_and_warns(cx: &mut TestAppContext) {
     });
     *mock.folder_error.lock().unwrap() = true;
     *mock.has_folders_error.lock().unwrap() = true;
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(view.has_folders, Some(true));
@@ -741,7 +741,7 @@ fn unknown_folder_status_warns_and_retries(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(view.has_folders, None);
@@ -771,7 +771,7 @@ fn unavailable_folder_warns_and_keeps_lock_all(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(
@@ -1381,7 +1381,11 @@ fn render_settings_windows() {
         })
         .unwrap();
         capture(&mut cx, handle, &format!("advanced-{width}"));
-        for page in [SettingsPage::General, SettingsPage::Activity] {
+        for page in [
+            SettingsPage::General,
+            SettingsPage::Extensions,
+            SettingsPage::Activity,
+        ] {
             cx.update_window(handle, |_, window, cx| {
                 view.update(cx, |view, cx| view.navigate(page, window, cx))
             })
@@ -1390,11 +1394,8 @@ fn render_settings_windows() {
         }
         cx.update_window(handle, |_, window, cx| {
             view.update(cx, |view, cx| {
-                view.navigate(SettingsPage::General, window, cx);
+                view.navigate(SettingsPage::Extensions, window, cx);
                 view.language(Language::En, window, cx);
-                view.settings_search.update(cx, |state, cx| {
-                    state.replace_all("Folder protection", window, cx)
-                });
             })
         })
         .unwrap();
@@ -1406,8 +1407,6 @@ fn render_settings_windows() {
                 view.folders = Some(Err("service unavailable".into()));
                 view.registration_failed = true;
                 view.language(Language::ZhCn, window, cx);
-                view.settings_search
-                    .update(cx, |state, cx| state.replace_all("文件夹保护", window, cx));
                 cx.notify();
             })
         })
