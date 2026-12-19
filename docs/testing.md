@@ -56,6 +56,15 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-19 — 0.1.16 release
+
+- Tag `v0.1.16` points to `9c54395`. [Packages workflow run 50500802768](https://github.com/RiverOnVenus/Shisa/actions/runs/50500802768) passed all five jobs: kwin, arch, fedora, debian, and upload.
+- The release attached `shisa-0.1.16-1-x86_64.pkg.tar.zst` (sha256 `e0ac47e57d18657b2d347142bdd7056dff0d1c1380665c66426f65f2dba7bcbb`), `shisa-0.1.16-1.x86_64.rpm` (`1a0c4f457874d8198b023b422bbf1c902f7d86f9c2dd1834b88305278aa21441`), `shisa_0.1.16-1_amd64.deb` (`c6290d0405e5fc2635c69d12544f2a378669e6fd119fb660d9bbe258d5db2c6c`), `SHA256SUMS` (`c0ec511e436111697a732ac775b0674f6a905ab1f69a6450fdc479702937858f`), and `shisa-0.1.16.tar.gz` (`8573f45cb7acde122e130d544853779080d584675e37d74dbf684162c823155e`).
+- All three packages passed `sha256sum -c SHA256SUMS`, and the downloaded source archive matched the PKGBUILD checksum.
+- Before publication, the uploaded archive was downloaded again from the draft release and matched the local copy byte for byte.
+- The generated notes list pull requests #119 to #121 and exclude release pull request #122.
+- Not run: a local `makepkg` build or install of 0.1.16, live KDE window, tray, and settings checks on 0.1.16, the Fedora and Debian live package checks, `tests/auth.sh`, `tests/settings.sh`, and `tests/gate.sh`. The AUR update was skipped and remains at 0.1.15-1.
+
 ### 2026-12-19 — File changes card includes recent files
 
 - `shisa-agent recent-files status --format=toml` reports saved configuration files and GSettings presence without creating the journal directory. The settings card lists both notification hiding and recent files and locations, searches their paths, and Undo disables both features and restores their saved fields.
