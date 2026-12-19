@@ -22,7 +22,7 @@ options=('!lto')
 # The release tarball is built by make-source.sh from tag v$pkgver.
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 # prepare-build.sh or release.sh fills this from the source archive.
-sha256sums=('0a88c37cabf82d0e2e418d0824a419fce5745374d8444ac95ba9bc2b5bcab32e')
+sha256sums=('8573f45cb7acde122e130d544853779080d584675e37d74dbf684162c823155e')
 
 prepare() {
     cd "$pkgname-$pkgver" || return 1
