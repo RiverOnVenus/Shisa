@@ -17,6 +17,8 @@ optdepends=(
     'kconfig: hide the notifications of locked apps (kwriteconfig6)'
 )
 install=shisa.install
+# wayland-backend's C log shim fails to link from GCC LTO objects under rust-lld.
+options=('!lto')
 # The release tarball is built by make-source.sh from tag v$pkgver.
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 # prepare-build.sh or release.sh fills this from the source archive.
