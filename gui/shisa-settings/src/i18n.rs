@@ -159,7 +159,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "folder.remove" => "取消保护",
         "folder.selectError" => "无法读取所选文件夹。",
         "folder.readError" => "无法读取文件夹状态，请检查文件夹服务和 shisad 版本。",
-        "recent.title" => "最近文件和最近位置",
+        "recent.title" => "停用最近文件记录",
         "recent.note" => "停止记录最近打开的文件和位置，已有记录保留。",
         "top.minimize" => "最小化",
         "top.close" => "关闭",
@@ -219,14 +219,18 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "general.custom" => "自定义",
         "general.language.name" => "语言",
         "fileChanges.title" => "文件改动",
+        "fileChanges.summary.apps" => "{count} 个应用",
+        "fileChanges.summary.settings" => "{count} 处设置",
         "fileChanges.notifications.name" => "隐藏通知",
         "fileChanges.notifications.count" => "涉及 {count} 个应用",
+        "fileChanges.recent.name" => "最近文件记录",
         "fileChanges.recent.count" => "涉及 {count} 处设置",
+        "fileChanges.recent.none" => "无待撤销改动",
         "fileChanges.recent.gsettings" => {
             "GSettings org.gnome.desktop.privacy remember-recent-files"
         }
         "fileChanges.effects" => {
-            "关闭所有应用的通知隐藏，关闭最近文件和最近位置记录，并恢复仍由 Shisa 管理的配置字段。"
+            "关闭所有应用的通知隐藏，取消停用最近文件记录，并恢复仍由 Shisa 管理的配置字段。"
         }
         "fileChanges.action" => "撤销改动",
         "fileChanges.restored" => "已撤销 Shisa 的改动。",
@@ -454,7 +458,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "folder.readError" => {
             "Could not read folder status. Check the folder service and shisad version."
         }
-        "recent.title" => "Recent files and locations",
+        "recent.title" => "Disable recent files",
         "recent.note" => {
             "Stop recording recently opened files and locations. Existing records stay."
         }
@@ -526,14 +530,18 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "general.custom" => "Custom",
         "general.language.name" => "Language",
         "fileChanges.title" => "File changes",
+        "fileChanges.summary.apps" => "{count} app|{count} apps",
+        "fileChanges.summary.settings" => "{count} setting|{count} settings",
         "fileChanges.notifications.name" => "Notification hiding",
         "fileChanges.notifications.count" => "Affects {count} app|Affects {count} apps",
+        "fileChanges.recent.name" => "Recent files",
         "fileChanges.recent.count" => "Affects {count} setting|Affects {count} settings",
+        "fileChanges.recent.none" => "No pending changes",
         "fileChanges.recent.gsettings" => {
             "GSettings org.gnome.desktop.privacy remember-recent-files"
         }
         "fileChanges.effects" => {
-            "Turns off notification hiding, turns off recent files and locations, and restores the configuration fields still managed by Shisa."
+            "Turns off notification hiding, re-enables recent files and locations, and restores configuration fields still managed by Shisa."
         }
         "fileChanges.action" => "Undo changes",
         "fileChanges.restored" => "Shisa's changes have been undone.",

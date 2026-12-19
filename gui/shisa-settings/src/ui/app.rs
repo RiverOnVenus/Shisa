@@ -245,7 +245,12 @@ impl SettingsView {
             help_focus: HashMap::from([
                 ("relock", cx.focus_handle().tab_stop(true)),
                 ("notifications", cx.focus_handle().tab_stop(true)),
+                ("autostart", cx.focus_handle().tab_stop(true)),
+                ("clear", cx.focus_handle().tab_stop(true)),
                 ("timeout", cx.focus_handle().tab_stop(true)),
+                ("folder", cx.focus_handle().tab_stop(true)),
+                ("recent", cx.focus_handle().tab_stop(true)),
+                ("clipboard", cx.focus_handle().tab_stop(true)),
             ]),
             help_bounds: Rc::new(RefCell::new(HashMap::new())),
             error: String::new(),

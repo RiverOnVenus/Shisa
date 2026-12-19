@@ -781,7 +781,7 @@ impl Render for SettingsView {
         let page = match self.page {
             SettingsPage::App => self.detail_page(narrow, window, cx),
             SettingsPage::General => self.general_page(narrow, window, cx),
-            SettingsPage::Extensions => self.extensions_page(narrow, cx),
+            SettingsPage::Extensions => self.extensions_page(narrow, window, cx),
             SettingsPage::Activity => self.activity_page(cx),
         };
         let content = div()

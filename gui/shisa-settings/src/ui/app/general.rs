@@ -47,17 +47,39 @@ impl SettingsView {
     }
 
     pub(super) fn search_settings(&mut self, cx: &mut Context<Self>) {
+        let needle = self.settings_search.read(cx).value().trim().to_lowercase();
+        let help_candidates: &[(&'static str, &'static str)] = match self.page {
+            SettingsPage::General => &[
+                ("clear", "general.clear.note"),
+                ("timeout", "general.timeout.note"),
+            ],
+            SettingsPage::Extensions => &[
+                ("folder", "folder.note"),
+                ("recent", "recent.note"),
+                ("clipboard", "general.clipboard.note"),
+            ],
+            _ => &[],
+        };
         if self.page == SettingsPage::General {
-            let needle = self.settings_search.read(cx).value().trim().to_lowercase();
             let (_, body) =
                 diagnostics_searchable_text(self.lang, self.diag.as_ref(), self.faillock.as_ref());
             self.diag_open = !needle.is_empty() && body.contains(&needle);
-            self.pinned = !needle.is_empty()
-                && t(self.lang, "general.timeout.note")
-                    .to_lowercase()
-                    .contains(&needle);
-            self.hint = self.pinned.then_some("timeout");
         }
+        if self.page == SettingsPage::Extensions
+            && let Some(files) = &self.files
+        {
+            files.update(cx, |card, cx| card.reveal_for_query(&needle, cx));
+        }
+        let matched_help = (!needle.is_empty())
+            .then(|| {
+                help_candidates
+                    .iter()
+                    .find(|(_, key)| t(self.lang, key).to_lowercase().contains(&needle))
+                    .map(|(id, _)| *id)
+            })
+            .flatten();
+        self.pinned = matched_help.is_some();
+        self.hint = matched_help;
         self.scroll.set_offset(Point::default());
         cx.notify();
     }
@@ -231,15 +253,20 @@ impl SettingsView {
                 .child(self.grace_picker(true, narrow, window, cx)),
         );
         let clear = global.clear_on_lock;
+        let clear_keys: &[&str] = &["general.clear.note"];
         let clear_pending = self
             .pending_global()
             .filter(|pending| matches!(pending.control, PendingControl::Clear(_)));
         card = card.child(
             prefrow(true, narrow, colors)
                 .child(
-                    column()
-                        .child(label(t(lang, "general.clear.name"), colors.fg))
-                        .child(sub(t(lang, "general.clear.note"), colors.muted)),
+                    column().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(label(t(lang, "general.clear.name"), colors.fg))
+                            .child(self.help("clear", clear_keys, window, cx)),
+                    ),
                 )
                 .child(
                     group(false)
@@ -263,6 +290,9 @@ impl SettingsView {
                         )),
                 ),
         );
+        if let Some(inline) = self.inline_help("clear", clear_keys, window, cx) {
+            card = card.child(inline);
+        }
         let timeout_keys: &[&str] = &["general.timeout.note"];
         let timeout_pending = self
             .pending_global()
@@ -328,9 +358,16 @@ impl SettingsView {
         .detach();
     }
 
-    fn folder_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
+    fn folder_card(
+        &self,
+        narrow: bool,
+        needle: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let colors = palette(cx);
         let lang = self.lang;
+        let folder_keys: &[&str] = &["folder.note"];
         let contains = |text: &str| text.to_lowercase().contains(needle);
         let show_all = needle.is_empty()
             || contains(&t(lang, "folder.title"))
@@ -341,9 +378,15 @@ impl SettingsView {
         let loading = t(lang, "folder.loading");
         let error_matches = show_all || contains(&read_error) || contains(&retry_read);
         let header = prefrow(false, narrow, colors)
-            .pb(px(0.0))
-            .min_h(px(0.0))
-            .child(column().child(label(t(lang, "folder.title"), colors.fg)))
+            .child(
+                column().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(label(t(lang, "folder.title"), colors.fg))
+                        .child(self.help("folder", folder_keys, window, cx)),
+                ),
+            )
             .child(
                 text_button(
                     "folder-add",
@@ -354,11 +397,10 @@ impl SettingsView {
                 )
                 .test_support(),
             );
-        let mut card = card_list(colors).child(header).child(
-            sub(t(lang, "folder.note"), colors.muted)
-                .px(px(14.0))
-                .pb(px(9.0)),
-        );
+        let mut card = card_list(colors).child(header);
+        if let Some(inline) = self.inline_help("folder", folder_keys, window, cx) {
+            card = card.child(inline);
+        }
         let rows = match &self.folders {
             Some(Ok(rows)) => rows,
             Some(Err(_)) => {
@@ -575,12 +617,6 @@ impl SettingsView {
         } else if self.error.is_empty() {
             page = page.child(skeleton_card(colors));
         }
-        if let Some(files) = &self.files
-            && files.read(cx).matches_query(&needle)
-        {
-            found = true;
-            page = page.child(files.clone());
-        }
         let (header, body) =
             diagnostics_searchable_text(lang, self.diag.as_ref(), self.faillock.as_ref());
         if self.global.is_some() && (header.contains(&needle) || body.contains(&needle)) {
@@ -629,28 +665,52 @@ impl SettingsView {
             ))
     }
 
-    fn recent_files_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
-        let disabled = self.recent_files?;
+    fn integrations_card(
+        &self,
+        narrow: bool,
+        needle: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let colors = palette(cx);
         let lang = self.lang;
         let contains = |text: &str| text.to_lowercase().contains(needle);
-        let visible = needle.is_empty()
-            || ["recent.title", "recent.note"]
-                .iter()
-                .any(|key| contains(&t(lang, key)));
-        if !visible {
+        let recent = self.recent_files.filter(|_| {
+            needle.is_empty()
+                || ["recent.title", "recent.note"]
+                    .iter()
+                    .any(|key| contains(&t(lang, key)))
+        });
+        let clipboard = self
+            .global
+            .as_ref()
+            .and_then(|g| g.clipboard_on_lock)
+            .filter(|_| {
+                needle.is_empty()
+                    || ["general.clipboard.name", "general.clipboard.note"]
+                        .iter()
+                        .any(|key| contains(&t(lang, key)))
+            });
+        if recent.is_none() && clipboard.is_none() {
             return None;
         }
-        let recent_pending = self
-            .pending_global()
-            .filter(|pending| matches!(pending.control, PendingControl::RecentFiles(_)));
-        Some(
-            card_list(colors).child(
-                prefrow(true, narrow, colors)
+        let mut card = card_list(colors);
+        let mut has_rows = false;
+        if let Some(disabled) = recent {
+            let recent_keys: &[&str] = &["recent.note"];
+            let recent_pending = self
+                .pending_global()
+                .filter(|pending| matches!(pending.control, PendingControl::RecentFiles(_)));
+            card = card.child(
+                prefrow(has_rows, narrow, colors)
                     .child(
-                        column()
-                            .child(label(t(lang, "recent.title"), colors.fg))
-                            .child(sub(t(lang, "recent.note"), colors.muted)),
+                        column().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(label(t(lang, "recent.title"), colors.fg))
+                                .child(self.help("recent", recent_keys, window, cx)),
+                        ),
                     )
                     .child(
                         group(false)
@@ -673,32 +733,27 @@ impl SettingsView {
                                 }),
                             )),
                     ),
-            ),
-        )
-    }
-
-    fn clipboard_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
-        let clipboard = self.global.as_ref()?.clipboard_on_lock?;
-        let colors = palette(cx);
-        let lang = self.lang;
-        let contains = |text: &str| text.to_lowercase().contains(needle);
-        let visible = needle.is_empty()
-            || ["general.clipboard.name", "general.clipboard.note"]
-                .iter()
-                .any(|key| contains(&t(lang, key)));
-        if !visible {
-            return None;
+            );
+            if let Some(inline) = self.inline_help("recent", recent_keys, window, cx) {
+                card = card.child(inline);
+            }
+            has_rows = true;
         }
-        let clipboard_pending = self
-            .pending_global()
-            .filter(|pending| matches!(pending.control, PendingControl::Clipboard(_)));
-        Some(
-            card_list(colors).child(
-                prefrow(true, narrow, colors)
+        if let Some(clipboard) = clipboard {
+            let clipboard_keys: &[&str] = &["general.clipboard.note"];
+            let clipboard_pending = self
+                .pending_global()
+                .filter(|pending| matches!(pending.control, PendingControl::Clipboard(_)));
+            card = card.child(
+                prefrow(has_rows, narrow, colors)
                     .child(
-                        column()
-                            .child(label(t(lang, "general.clipboard.name"), colors.fg))
-                            .child(sub(t(lang, "general.clipboard.note"), colors.muted)),
+                        column().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(label(t(lang, "general.clipboard.name"), colors.fg))
+                                .child(self.help("clipboard", clipboard_keys, window, cx)),
+                        ),
                     )
                     .child(
                         group(false)
@@ -721,18 +776,26 @@ impl SettingsView {
                                 }),
                             )),
                     ),
-            ),
-        )
+            );
+            if let Some(inline) = self.inline_help("clipboard", clipboard_keys, window, cx) {
+                card = card.child(inline);
+            }
+        }
+        Some(card)
     }
 
-    pub(super) fn extensions_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn extensions_page(
+        &self,
+        narrow: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let needle = self.settings_search.read(cx).value().trim().to_lowercase();
         let mut page = div().flex().flex_col().pt(px(4.0)).gap(px(14.0));
         let mut any = false;
         for card in [
-            self.folder_card(narrow, &needle, cx),
-            self.recent_files_card(narrow, &needle, cx),
-            self.clipboard_card(narrow, &needle, cx),
+            self.folder_card(narrow, &needle, window, cx),
+            self.integrations_card(narrow, &needle, window, cx),
         ]
         .into_iter()
         .flatten()

@@ -798,6 +798,82 @@ fn file_changes_lists_recent_files_and_undo_clears_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn file_changes_collapses_paths_by_default_and_reveals_on_toggle_or_search(
+    cx: &mut TestAppContext,
+) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!card.read(cx).open);
+        assert!(window.try_find("file-changes-notifications-row").is_none());
+        assert!(window.try_find("file-changes-recent-row").is_none());
+    })
+    .unwrap();
+    click(cx, handle, "file-changes-undo");
+    cx.update(|cx| {
+        let card = card.read(cx);
+        assert!(card.confirming);
+        assert!(!card.open);
+    });
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update(|cx| assert!(!card.read(cx).confirming));
+    click(cx, handle, "file-changes-toggle");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(card.read(cx).open);
+        assert!(window.try_find("file-changes-notifications-row").is_some());
+        assert!(window.try_find("file-changes-recent-row").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "file-changes-toggle");
+    cx.update(|cx| assert!(!card.read(cx).open));
+    click(cx, handle, "recent-files");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("kdeglobals", window, cx));
+    });
+    cx.update(|cx| assert!(card.read(cx).open));
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("", window, cx));
+    });
+    cx.update(|cx| assert!(!card.read(cx).open));
+}
+
+#[gpui_kit::test]
+fn moved_notes_open_via_help_buttons(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    update(cx, handle, &view, |view, _, cx| {
+        view.advanced = true;
+        cx.notify();
+    });
+    click(cx, handle, "help-btn-autostart");
+    cx.update(|cx| assert_eq!(view.read(cx).hint, Some("autostart")));
+    click(cx, handle, "general");
+    click(cx, handle, "help-btn-clear");
+    cx.update(|cx| assert_eq!(view.read(cx).hint, Some("clear")));
+    click(cx, handle, "extensions");
+    for id in ["folder", "recent", "clipboard"] {
+        click(
+            cx,
+            handle,
+            gpui_kit::SharedString::from(format!("help-btn-{id}")),
+        );
+        cx.update(|cx| assert_eq!(view.read(cx).hint, Some(id)));
+        cx.simulate_keystrokes(handle, "escape");
+        cx.update(|cx| assert!(view.read(cx).hint.is_none()));
+    }
+}
+
+#[gpui_kit::test]
 fn sidebar_filters_and_disabled_protection(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| {

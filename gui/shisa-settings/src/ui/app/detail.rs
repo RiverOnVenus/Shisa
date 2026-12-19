@@ -204,6 +204,7 @@ impl SettingsView {
             ),
         );
         if protected {
+            let autostart_keys: &[&str] = &["app.autostart.warn"];
             let autostart_pending =
                 self.pending_for_app()
                     .and_then(|pending| match pending.control {
@@ -219,9 +220,13 @@ impl SettingsView {
                 .child(
                     prefrow(true, narrow, colors)
                         .child(
-                            column()
-                                .child(label(t(lang, "app.autostart.name"), colors.fg))
-                                .child(sub(t(lang, "app.autostart.warn"), colors.amber)),
+                            column().child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(label(t(lang, "app.autostart.name"), colors.fg))
+                                    .child(self.help("autostart", autostart_keys, window, cx)),
+                            ),
                         )
                         .child(
                             group(narrow)
@@ -252,6 +257,9 @@ impl SettingsView {
                                 }),
                         ),
                 );
+            if let Some(inline) = self.inline_help("autostart", autostart_keys, window, cx) {
+                rows = rows.child(inline);
+            }
         }
         let paths_pending = self
             .pending_for_app()
