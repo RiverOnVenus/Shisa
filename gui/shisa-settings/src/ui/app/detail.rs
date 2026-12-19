@@ -15,21 +15,28 @@ impl SettingsView {
             .filter(|path| !app.effective.contains(path))
             .count();
         if app.effective.is_empty() {
-            Some(notice_card(colors).child(prefrow(false, false, colors).child(
-                sub(t(lang, "app.paths.noneEffective"), colors.red).mt(px(0.0)),
-            )))
+            Some(
+                notice_card(colors).child(
+                    prefrow(false, false, colors)
+                        .child(sub(t(lang, "app.paths.noneEffective"), colors.red).mt(px(0.0))),
+                ),
+            )
         } else if inactive > 0 {
-            Some(notice_card(colors).child(prefrow(false, false, colors).child(
-                sub(
-                    t_args(
-                        lang,
-                        "app.inactive.count",
-                        &[("count", &inactive.to_string())],
+            Some(
+                notice_card(colors).child(
+                    prefrow(false, false, colors).child(
+                        sub(
+                            t_args(
+                                lang,
+                                "app.inactive.count",
+                                &[("count", &inactive.to_string())],
+                            ),
+                            colors.amber,
+                        )
+                        .mt(px(0.0)),
                     ),
-                    colors.amber,
-                )
-                .mt(px(0.0)),
-            )))
+                ),
+            )
         } else {
             None
         }
@@ -267,17 +274,16 @@ impl SettingsView {
         for note in &self.notes {
             paths = paths.child(sub(note.clone(), colors.red))
         }
-        rows = rows.child(
-            prefrow(true, narrow, colors)
-                .child(paths)
-                .when_some(paths_pending, |row, pending| {
-                    row.child(inline_progress(
-                        "saving-indicator",
-                        self.pending_status(pending),
-                        colors,
-                    ))
-                }),
-        );
+        rows = rows.child(prefrow(true, narrow, colors).child(paths).when_some(
+            paths_pending,
+            |row, pending| {
+                row.child(inline_progress(
+                    "saving-indicator",
+                    self.pending_status(pending),
+                    colors,
+                ))
+            },
+        ));
         if !protected {
             return rows;
         }
@@ -482,25 +488,28 @@ impl SettingsView {
             );
         let weak = cx.entity().downgrade();
         page.child(card.child(toggle).when(self.advanced, |card| {
-            card.child(self.coverage(app, narrow, window, cx).on_children_prepainted(
-                move |bounds: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |view, cx| {
-                        if !view.reveal_advanced {
-                            return;
-                        }
-                        view.reveal_advanced = false;
-                        if let Some(first) = bounds.first() {
-                            let visible_bottom = window.viewport_size().height - px(16.0);
-                            if first.bottom() > visible_bottom {
-                                let mut offset = view.scroll.offset();
-                                offset.y -= first.bottom() - visible_bottom;
-                                view.scroll.set_offset(offset);
-                                cx.notify();
-                            }
-                        }
-                    });
-                },
-            ))
+            card.child(
+                self.coverage(app, narrow, window, cx)
+                    .on_children_prepainted(
+                        move |bounds: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+                            let _ = weak.update(cx, |view, cx| {
+                                if !view.reveal_advanced {
+                                    return;
+                                }
+                                view.reveal_advanced = false;
+                                if let Some(first) = bounds.first() {
+                                    let visible_bottom = window.viewport_size().height - px(16.0);
+                                    if first.bottom() > visible_bottom {
+                                        let mut offset = view.scroll.offset();
+                                        offset.y -= first.bottom() - visible_bottom;
+                                        view.scroll.set_offset(offset);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        },
+                    ),
+            )
         }))
     }
 }

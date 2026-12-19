@@ -313,7 +313,10 @@ impl SettingsBackend for Mock {
         self.record(format!("protect {id} {on}"))
     }
     fn set_grace(&self, id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
-        self.writes.lock().unwrap().push(format!("grace {id} {seconds}"));
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("grace {id} {seconds}"));
         let gate = self.write_gate.lock().unwrap().take();
         Box::pin(async move {
             let outcome = if let Some(receiver) = gate {

@@ -307,12 +307,7 @@ impl SettingsView {
                 )
                 .child(
                     group(narrow)
-                        .child(self.number(
-                            &self.timeout,
-                            "general.timeout.unit",
-                            window,
-                            cx,
-                        ))
+                        .child(self.number(&self.timeout, "general.timeout.unit", window, cx))
                         .when_some(timeout_pending, |row, pending| {
                             row.child(inline_progress(
                                 "saving-indicator",
@@ -508,9 +503,9 @@ impl SettingsView {
                 .child(sub(state_text, colors.muted));
             let target = path.clone();
             let remove = path.clone();
-            let folder_pending = self.pending_global().filter(|pending| {
-                matches!(&pending.control, PendingControl::Folder(p) if p == path)
-            });
+            let folder_pending = self.pending_global().filter(
+                |pending| matches!(&pending.control, PendingControl::Folder(p) if p == path),
+            );
             let buttons = group(narrow)
                 .when_some(folder_pending, |row, pending| {
                     row.child(inline_progress(

@@ -210,15 +210,17 @@ impl SettingsView {
             (self.config.grace, self.custom_grace, &self.grace)
         };
         let pending = if global {
-            self.pending_global().and_then(|pending| match pending.control {
-                PendingControl::DefaultGrace(value) => Some((value, pending)),
-                _ => None,
-            })
+            self.pending_global()
+                .and_then(|pending| match pending.control {
+                    PendingControl::DefaultGrace(value) => Some((value, pending)),
+                    _ => None,
+                })
         } else {
-            self.pending_for_app().and_then(|pending| match pending.control {
-                PendingControl::Grace(value) => Some((value, pending)),
-                _ => None,
-            })
+            self.pending_for_app()
+                .and_then(|pending| match pending.control {
+                    PendingControl::Grace(value) => Some((value, pending)),
+                    _ => None,
+                })
         };
         let pending_option = pending.map(|(value, _)| is_preset(value).then_some(value));
         let mut options: Vec<_> = grace_presets(self.lang)

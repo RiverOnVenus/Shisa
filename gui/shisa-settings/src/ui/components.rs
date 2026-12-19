@@ -285,8 +285,9 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
                         .text_color(p.fg)
                 })
                 .when(!is_on && !is_pending, |this| {
-                    this.text_color(p.muted)
-                        .when(!disabled, |el| el.hover(move |style| style.text_color(p.fg_2)))
+                    this.text_color(p.muted).when(!disabled, |el| {
+                        el.hover(move |style| style.text_color(p.fg_2))
+                    })
                 })
                 .child(label),
         );

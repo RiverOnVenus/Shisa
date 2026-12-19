@@ -124,7 +124,10 @@ impl FileChangesCard {
     }
 
     fn searchable_text(&self) -> (Vec<String>, Vec<String>) {
-        let mut header = vec![t(self.lang, "fileChanges.title"), t(self.lang, "fileChanges.action")];
+        let mut header = vec![
+            t(self.lang, "fileChanges.title"),
+            t(self.lang, "fileChanges.action"),
+        ];
         if let Some(summary) = self.summary_text() {
             header.push(summary);
         }
@@ -159,7 +162,10 @@ impl FileChangesCard {
             .map(|s| s.apps.len())
             .unwrap_or(0)
             .to_string();
-        let mut body = vec![t(self.lang, "fileChanges.notifications.name"), path.to_owned()];
+        let mut body = vec![
+            t(self.lang, "fileChanges.notifications.name"),
+            path.to_owned(),
+        ];
         if count_str != "0" {
             body.push(t_args(
                 self.lang,
