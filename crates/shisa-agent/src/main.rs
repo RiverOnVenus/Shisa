@@ -2322,7 +2322,7 @@ mod tests {
                 || true
             )
             .summary,
-            "已锁定，已隐藏 2/2 个受保护窗口"
+            "已锁定。已隐藏 2 个窗口。"
         );
         assert_eq!(
             lock_notification(
@@ -2332,7 +2332,7 @@ mod tests {
                 || true
             )
             .summary,
-            "Lock applied. Hid 2 of 2 protected windows"
+            "Locked. Hid 2 windows."
         );
     }
 

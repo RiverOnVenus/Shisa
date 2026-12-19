@@ -282,5 +282,5 @@ pub fn render_diagnostics_card(
         }
     }
 
-    div().mt(px(14.0)).child(list)
+    list
 }

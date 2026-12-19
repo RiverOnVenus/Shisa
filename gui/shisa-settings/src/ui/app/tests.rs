@@ -44,6 +44,8 @@ struct Mock {
     offline: bool,
     old: bool,
     delayed: Mutex<Option<async_channel::Receiver<u64>>>,
+    write_gate: Mutex<Option<async_channel::Receiver<R<()>>>>,
+    missing_password: bool,
     locked: bool,
     recent_files: Mutex<bool>,
     icons: bool,
@@ -171,12 +173,13 @@ impl SettingsBackend for Mock {
         })
     }
     fn app_config(&self, id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>> {
-        if id == "ayugram"
+        let pending = self.delayed.lock().unwrap().take();
+        if pending.is_none()
             && let Some(grace) = *self.applied_grace.lock().unwrap()
+            && (id == "ayugram" || id == CHAT)
         {
             return ready(Ok((grace, false, true, 1800)));
         }
-        let pending = self.delayed.lock().unwrap().take();
         Box::pin(async move {
             let grace = if let Some(receiver) = pending {
                 receiver.recv().await.unwrap()
@@ -278,7 +281,7 @@ impl SettingsBackend for Mock {
             apps: 2,
             marked: 1,
             config: "apps.toml".into(),
-            admin_ready: true,
+            admin_ready: !self.missing_password,
             config_failed: 0,
         }))
     }
@@ -292,8 +295,19 @@ impl SettingsBackend for Mock {
         self.record(format!("protect {id} {on}"))
     }
     fn set_grace(&self, id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
-        *self.applied_grace.lock().unwrap() = Some(seconds);
-        self.record(format!("grace {id} {seconds}"))
+        self.writes.lock().unwrap().push(format!("grace {id} {seconds}"));
+        let gate = self.write_gate.lock().unwrap().take();
+        Box::pin(async move {
+            let outcome = if let Some(receiver) = gate {
+                receiver.recv().await.unwrap()
+            } else {
+                Ok(())
+            };
+            if outcome.is_ok() {
+                *self.applied_grace.lock().unwrap() = Some(seconds);
+            }
+            outcome
+        })
     }
     fn set_autostart(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
         self.record(format!("autostart {id} {on}"))
@@ -382,19 +396,28 @@ fn init(cx: &mut App) {
     apply_theme(false, None, cx);
 }
 
-fn mount<View: Render>(
+fn mount_sized<View: Render>(
     cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<View>,
 ) -> (AnyWindowHandle, Entity<View>) {
     cx.update(init);
     let mut view = None;
-    let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
         let content = build(window, cx);
         view = Some(content.clone());
         Root::new(content, window, cx)
     });
     cx.run_until_parked();
     (handle.into(), view.unwrap())
+}
+
+fn mount<View: Render>(
+    cx: &mut TestAppContext,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<View>,
+) -> (AnyWindowHandle, Entity<View>) {
+    mount_sized(cx, 940., 620., build)
 }
 
 fn update<View: Render>(
@@ -426,6 +449,249 @@ fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<gpui_ki
     cx.update_window(handle, |_, window, cx| window.click(id, cx))
         .unwrap();
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn narrow_help_popover_avoids_options_and_falls_back_inline(cx: &mut TestAppContext) {
+    let (handle, _) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    click(cx, handle, "help-btn-notifications");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let popup = window.find("help-popup").bounds();
+        let control = window.find("notifications").bounds();
+        assert!(popup.top() >= px(0.) && popup.bottom() <= px(520.));
+        assert!(
+            popup.bottom() <= control.top(),
+            "floating popover should open above options: popup={popup:?}, control={control:?}"
+        );
+    })
+    .unwrap();
+
+    // Scroll the row near the top of a compact viewport so there is not enough
+    // headroom above `?` and help expands inline below the option instead.
+    let (short_handle, short_view) = mount_sized(cx, 760., 280., |window, cx| {
+        cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
+    });
+    update(cx, short_handle, &short_view, |view, _, cx| {
+        view.scroll.set_offset(gpui_kit::point(px(0.), px(-190.)));
+        cx.notify();
+    });
+    cx.update_window(short_handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    click(cx, short_handle, "help-btn-notifications");
+    cx.update_window(short_handle, |_, window, cx| {
+        window.render_frame(cx);
+        let popup = window.find("help-popup").bounds();
+        let control = window.find("notifications").bounds();
+        assert!(
+            popup.top() >= control.bottom(),
+            "inline fallback should expand below options: popup={popup:?}, control={control:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn help_escape_restores_focus_then_keyboard_changes_option(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "help-btn-notifications");
+    update(cx, handle, &view, |view, window, _| {
+        assert_eq!(view.hint, Some("notifications"));
+        assert!(view.help_focus["notifications"].is_focused(window));
+    });
+    cx.simulate_keystrokes(handle, "escape");
+    update(cx, handle, &view, |view, window, _| {
+        assert!(view.hint.is_none());
+        assert!(view.help_focus["notifications"].is_focused(window));
+    });
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        [format!("notifications {CHAT} Off")]
+    );
+}
+
+#[gpui_kit::test]
+fn delayed_write_shows_inline_progress_blocks_double_click_and_recovers_on_cancel_or_retry(
+    cx: &mut TestAppContext,
+) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+
+    // 1. Delayed write shows immediate pending feedback and ignores a rapid second click.
+    let (tx, rx) = async_channel::bounded(1);
+    *mock.write_gate.lock().unwrap() = Some(rx);
+    click(cx, handle, ("grace", 1usize));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx);
+        assert!(state.busy);
+        assert_eq!(state.config.grace, 3600);
+        assert!(window.try_find("saving-indicator").is_some());
+    })
+    .unwrap();
+    click(cx, handle, ("grace", 2usize));
+    assert_eq!(*mock.writes.lock().unwrap(), [format!("grace {CHAT} 300")]);
+
+    // 2. Cancelling authentication reverts pending UI cleanly without an error banner.
+    tx.try_send(Err("authentication cancelled".into())).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let state = view.read(cx);
+        assert!(!state.busy);
+        assert!(state.pending.is_none());
+        assert!(state.error.is_empty());
+        assert_eq!(state.config.grace, 3600);
+    });
+
+    // 3. A real save error surfaces Retry and replays the write cleanly without a success toast.
+    let (tx, rx) = async_channel::bounded(1);
+    *mock.write_gate.lock().unwrap() = Some(rx);
+    click(cx, handle, ("grace", 1usize));
+    tx.try_send(Err("polkit error".into())).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).error, "polkit error");
+        assert!(window.try_find("banner-retry").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "banner-retry");
+    cx.update(|cx| {
+        let state = view.read(cx);
+        assert!(!state.busy);
+        assert!(state.error.is_empty());
+        assert!(state.toast.is_empty());
+        assert_eq!(state.config.grace, 300);
+    });
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        [
+            format!("grace {CHAT} 300"),
+            format!("grace {CHAT} 300"),
+            format!("grace {CHAT} 300"),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn switching_apps_during_delayed_write_does_not_clobber_new_app(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    let (tx, rx) = async_channel::bounded(1);
+    *mock.write_gate.lock().unwrap() = Some(rx);
+    click(cx, handle, ("grace", 1usize));
+    click(cx, handle, format!("app-{TELEGRAM}"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx);
+        assert_eq!(state.selected.as_deref(), Some(TELEGRAM));
+        assert!(window.try_find("saving-indicator").is_none());
+    })
+    .unwrap();
+    tx.try_send(Ok(())).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let state = view.read(cx);
+        assert!(!state.busy);
+        assert_eq!(state.selected.as_deref(), Some(TELEGRAM));
+        assert_eq!(state.config.relock, 1);
+        assert_eq!(
+            state.config.notifications.as_ref().map(|n| n.mode),
+            Some(NotificationMode::Off)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn header_deduplicates_title_sizes_narrow_segments_and_reveals_advanced(cx: &mut TestAppContext) {
+    let (handle, _) = mount_sized(cx, 760., 400., |window, cx| {
+        cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("app-header-title").is_some());
+        assert!(window.try_find("header-app-id").is_none());
+        let notif_w = window.find("notifications").bounds().size.width;
+        let relock_w = window.find("relock").bounds().size.width;
+        assert!(
+            notif_w < relock_w,
+            "narrow notifications track should fit its content rather than stretching: notif={notif_w:?}, relock={relock_w:?}"
+        );
+    })
+    .unwrap();
+    click(cx, handle, "advanced");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let app_id = window.find("coverage-app-id").bounds();
+        assert!(
+            app_id.bottom() <= px(400.),
+            "expanding advanced in a short narrow window should reveal the first row: {app_id:?}"
+        );
+    })
+    .unwrap();
+
+    // Duplicate display names still disambiguate in the header.
+    let dup = Arc::new(Mock {
+        duplicate_name: true,
+        ..Default::default()
+    });
+    let (dup_handle, _) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(dup, window, cx))
+    });
+    cx.update_window(dup_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("header-app-id").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn first_screen_surfaces_setup_lockout_disclosure_and_choose_apps(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        missing_password: true,
+        locked: true,
+        no_protected_apps: true,
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock, window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("password-notice").is_some());
+        assert!(window.try_find("password-recheck").is_some());
+        assert!(window.try_find("faillock-notice").is_some());
+        assert!(window.try_find("faillock-details").is_none());
+        assert!(window.try_find("choose-apps").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "faillock-details-toggle");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("faillock-details").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "choose-apps");
+    update(cx, handle, &view, |view, window, cx| {
+        assert_eq!(view.filter, SidebarFilter::All);
+        assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+    });
 }
 
 #[gpui_kit::test]

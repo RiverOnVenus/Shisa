@@ -12,7 +12,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shisa_core::i18n::Language;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +36,7 @@ enum Field {
     Path,
 }
 
+#[derive(Clone)]
 enum Change {
     Protect(bool),
     Grace(u64),
@@ -50,6 +53,44 @@ enum Change {
     LockAll,
     Revoke,
     Unlock,
+}
+
+#[derive(Clone, PartialEq)]
+enum PendingControl {
+    Protect(bool),
+    Grace(u64),
+    Relock(u64),
+    Autostart(bool),
+    Notifications(NotificationMode),
+    Paths,
+    Folder(String),
+    DefaultGrace(u64),
+    Clear(bool),
+    Clipboard(bool),
+    RecentFiles(bool),
+    Timeout(u64),
+    LockAll,
+    Revoke,
+    Unlock,
+}
+
+struct PendingChange {
+    app_id: String,
+    control: PendingControl,
+    status_key: &'static str,
+}
+
+#[derive(Clone)]
+struct FailedChange {
+    app_id: String,
+    change: Change,
+}
+
+fn is_auth_cancelled(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication cancelled")
+        || lower.contains("authentication canceled")
+        || err.contains("认证取消")
 }
 
 #[derive(Default)]
@@ -89,12 +130,14 @@ pub struct SettingsView {
     resolved: Option<Vec<String>>,
     notes: Vec<String>,
     advanced: bool,
+    reveal_advanced: bool,
     custom_grace: bool,
     global: Option<GlobalConfigState>,
     recent_files: Option<bool>,
     custom_default: bool,
     files: Option<Entity<FileChangesCard>>,
     diag_open: bool,
+    faillock_details: bool,
     diag: Option<DiagInfo>,
     faillock: Option<FaillockStatus>,
     daemon: bool,
@@ -106,6 +149,8 @@ pub struct SettingsView {
     fresh: HashSet<u64>,
     hint: Option<&'static str>,
     pinned: bool,
+    help_focus: HashMap<&'static str, FocusHandle>,
+    help_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     search: Entity<InputState>,
     settings_search: Entity<InputState>,
     grace: Entity<InputState>,
@@ -117,9 +162,10 @@ pub struct SettingsView {
     toast: String,
     busy: bool,
     reloading_change: bool,
-    busy_label: Option<&'static str>,
+    pending: Option<PendingChange>,
+    failed_change: Option<FailedChange>,
+    restore_focus: Option<FocusHandle>,
     reads: Reads,
-    busy_timer: Option<Task<()>>,
     toast_timer: Option<Task<()>>,
     fresh_timer: Option<Task<()>>,
     _poll: Task<()>,
@@ -177,12 +223,14 @@ impl SettingsView {
             resolved: None,
             notes: Vec::new(),
             advanced: false,
+            reveal_advanced: false,
             custom_grace: false,
             global: None,
             recent_files: None,
             custom_default: false,
             files: None,
             diag_open: false,
+            faillock_details: false,
             diag: None,
             faillock: None,
             daemon: false,
@@ -194,13 +242,20 @@ impl SettingsView {
             fresh: HashSet::new(),
             hint: None,
             pinned: false,
+            help_focus: HashMap::from([
+                ("relock", cx.focus_handle().tab_stop(true)),
+                ("notifications", cx.focus_handle().tab_stop(true)),
+                ("timeout", cx.focus_handle().tab_stop(true)),
+            ]),
+            help_bounds: Rc::new(RefCell::new(HashMap::new())),
             error: String::new(),
             toast: String::new(),
             busy: false,
             reloading_change: false,
-            busy_label: None,
+            pending: None,
+            failed_change: None,
+            restore_focus: None,
             reads: Reads::default(),
-            busy_timer: None,
             toast_timer: None,
             fresh_timer: None,
             _poll: cx.spawn_in(window, async move |this, cx| {
@@ -258,6 +313,37 @@ impl SettingsView {
         self.apps
             .iter()
             .find(|app| Some(&app.id) == self.selected.as_ref())
+    }
+
+    pub(super) fn is_duplicate_name(&self, name: &str) -> bool {
+        self.apps.iter().filter(|app| app.name == name).count() > 1
+    }
+
+    pub(super) fn has_protected_apps(&self) -> bool {
+        self.apps.iter().any(|app| app.protected)
+    }
+
+    fn pending_for_app(&self) -> Option<&PendingChange> {
+        self.pending
+            .as_ref()
+            .filter(|pending| self.selected.as_deref() == Some(pending.app_id.as_str()))
+    }
+
+    fn pending_global(&self) -> Option<&PendingChange> {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.app_id.is_empty())
+    }
+
+    fn pending_status(&self, pending: &PendingChange) -> String {
+        t(self.lang, pending.status_key)
+    }
+
+    pub(super) fn focus_app_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = SidebarFilter::All;
+        self.sidebar_scroll.set_offset(Point::default());
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -442,7 +528,9 @@ impl SettingsView {
         self.page = page;
         self.selected = None;
         self.advanced = false;
+        self.reveal_advanced = false;
         self.scroll.set_offset(Point::default());
+        self.help_bounds.borrow_mut().clear();
         self.hide_hint(cx);
         if page == SettingsPage::General {
             self.global = None;
@@ -480,6 +568,7 @@ impl SettingsView {
         self.selected = Some(id.clone());
         self.path
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.custom_grace = false;
         self.config = AppConfigState::default();
         self.load_selection(id, window, cx);
     }
@@ -693,12 +782,53 @@ impl SettingsView {
         {
             self.reloading_change = false;
             self.busy = false;
-            self.busy_timer = None;
-            self.busy_label = None;
+            self.pending = None;
+            self.restore_focus = None;
         }
     }
 
+    fn revert_draft_inputs(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == SettingsPage::App
+            && self.selected.as_deref() == Some(app_id)
+            && self.config.ready
+        {
+            self.custom_grace = !is_preset(self.config.grace);
+            self.grace.update(cx, |state, cx| {
+                state.set_value(self.config.grace.to_string(), window, cx)
+            });
+            self.relock.update(cx, |state, cx| {
+                state.set_value(self.config.relock.to_string(), window, cx)
+            });
+        }
+        if let Some(global) = &self.global {
+            self.custom_default = !is_preset(global.grace);
+            self.default_grace.update(cx, |state, cx| {
+                state.set_value(global.grace.to_string(), window, cx)
+            });
+            self.timeout.update(cx, |state, cx| {
+                state.set_value(global.prompt_timeout.to_string(), window, cx)
+            });
+        }
+    }
+
+    fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(failed) = self.failed_change.take() else {
+            return;
+        };
+        self.apply_change(Some(failed.app_id), failed.change, window, cx);
+    }
+
     fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_change(None, change, window, cx);
+    }
+
+    fn apply_change(
+        &mut self,
+        explicit_id: Option<String>,
+        change: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy
             || self
                 .files
@@ -716,8 +846,8 @@ impl SettingsView {
         let recent = matches!(change, Change::RecentFiles(_));
         let id = if global || all || folder || recent {
             String::new()
-        } else if let Some(id) = &self.selected {
-            id.clone()
+        } else if let Some(id) = explicit_id.or_else(|| self.selected.clone()) {
+            id
         } else {
             return;
         };
@@ -737,18 +867,35 @@ impl SettingsView {
                 | Change::Autostart(_)
         );
         let name = self
-            .current()
+            .apps
+            .iter()
+            .find(|app| app.id == id)
             .map(|app| app.name.clone())
             .unwrap_or_default();
         let lang = self.lang;
-        let label = if matches!(
-            change,
-            Change::LockAll | Change::Revoke | Change::Folder("lock", _)
-        ) {
-            "busy.lock"
-        } else {
-            "busy.auth"
+        let status_key = match &change {
+            Change::LockAll | Change::Revoke | Change::Folder("lock", _) => "busy.lock",
+            Change::Unlock => "busy.auth",
+            _ => "busy.saving",
         };
+        let control = match &change {
+            Change::Protect(on) => PendingControl::Protect(*on),
+            Change::Grace(seconds) => PendingControl::Grace(*seconds),
+            Change::Relock(seconds) => PendingControl::Relock(*seconds),
+            Change::Autostart(on) => PendingControl::Autostart(*on),
+            Change::Notifications(mode) => PendingControl::Notifications(*mode),
+            Change::Paths(_) => PendingControl::Paths,
+            Change::Folder(_, path) => PendingControl::Folder(path.clone()),
+            Change::DefaultGrace(seconds) => PendingControl::DefaultGrace(*seconds),
+            Change::Clear(on) => PendingControl::Clear(*on),
+            Change::Clipboard(on) => PendingControl::Clipboard(*on),
+            Change::RecentFiles(on) => PendingControl::RecentFiles(*on),
+            Change::Timeout(seconds) => PendingControl::Timeout(*seconds),
+            Change::LockAll => PendingControl::LockAll,
+            Change::Revoke => PendingControl::Revoke,
+            Change::Unlock => PendingControl::Unlock,
+        };
+        let retry_change = change.clone();
         if refresh {
             self.reads.apps = None;
         }
@@ -758,18 +905,16 @@ impl SettingsView {
             self.folder_refresh_pending = true;
         }
         self.reads.faillock = None;
+        self.restore_focus = window.focused(cx);
         self.busy = true;
+        self.pending = Some(PendingChange {
+            app_id: id.clone(),
+            control,
+            status_key,
+        });
+        self.failed_change = None;
         self.error.clear();
         self.toast.clear();
-        self.busy_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.busy_label = Some(label);
-                cx.notify();
-            });
-        }));
         let backend = self.backend.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut message = None;
@@ -814,16 +959,33 @@ impl SettingsView {
                         view.faillock = failure
                     }
                     let banner = format_faillock_banner(view.faillock.as_ref(), ADMIN_USER, lang);
-                    view.error = if banner.is_empty() { err } else { banner };
-                } else {
-                    if view.faillock.as_ref().is_some_and(|status| status.locked) {
-                        view.check_faillock(false, cx)
+                    view.folder_refresh_pending = false;
+                    view.revert_draft_inputs(&id, window, cx);
+                    if is_auth_cancelled(&err) && banner.is_empty() {
+                        view.error.clear();
+                        view.failed_change = None;
+                        if let Some(focus) = view.restore_focus.take() {
+                            focus.focus(window, cx);
+                        }
+                    } else {
+                        view.error = if banner.is_empty() { err } else { banner };
+                        view.failed_change = Some(FailedChange {
+                            app_id: id.clone(),
+                            change: retry_change,
+                        });
+                        view.restore_focus = None;
                     }
-                    if let Some(text) = message
-                        && (all || view.selected.as_ref() == Some(&id))
-                    {
-                        view.say(text, cx)
-                    }
+                    view.finish_reload();
+                    cx.notify();
+                    return;
+                }
+                if view.faillock.as_ref().is_some_and(|status| status.locked) {
+                    view.check_faillock(false, cx)
+                }
+                if let Some(text) = message
+                    && (all || view.selected.as_ref() == Some(&id))
+                {
+                    view.say(text, cx)
                 }
                 if global && matches!(view.page, SettingsPage::General | SettingsPage::Extensions) {
                     view.load_global(window, cx)

@@ -1095,6 +1095,7 @@ impl Render for RestoreView {
                         error_text,
                         true,
                         t(lang, "common.close"),
+                        None,
                         px(16.0),
                         p,
                         cx.listener(|view, _, _, cx| {

@@ -74,7 +74,7 @@ impl SettingsView {
         }
     }
 
-    fn notices(&self, mut page: Div, cx: &Context<Self>) -> Div {
+    pub(super) fn critical_notices(&self, mut page: Div, cx: &Context<Self>) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
         let notice = |name: &str, text: String| {
@@ -89,56 +89,109 @@ impl SettingsView {
                 t(lang, "password.after")
             );
             page = page.child(
-                notice_card(colors).mb(px(14.0)).child(
+                notice_card(colors).child(
                     prefrow(false, false, colors)
+                        .id("password-notice")
+                        .test_support()
                         .child(notice("password.name", text))
-                        .child(action_button(
-                            "password-recheck",
-                            t(lang, "password.recheck"),
-                            false,
-                            colors,
-                            cx.listener(|view, _, _, cx| view.diagnostics(true, cx)),
-                        )),
+                        .child(
+                            action_button(
+                                "password-recheck",
+                                t(lang, "password.recheck"),
+                                false,
+                                colors,
+                                cx.listener(|view, _, _, cx| view.diagnostics(true, cx)),
+                            )
+                            .test_support(),
+                        ),
                 ),
             );
         }
         if self.locked_out()
             && let Some(status) = &self.faillock
         {
-            let message = t_args(
+            let summary = format_faillock_retry(status.remaining_seconds, lang);
+            let details_text = t_args(
                 lang,
                 if status.failures > 0 && status.deny > 0 {
-                    "faillock.sub.counts"
+                    "faillock.details.counts"
                 } else {
-                    "faillock.sub.generic"
+                    "faillock.details.generic"
                 },
                 &[
+                    ("user", ADMIN_USER),
                     ("failures", &status.failures.to_string()),
                     ("deny", &status.deny.to_string()),
-                    (
-                        "remaining",
-                        &format_faillock_remaining(status.remaining_seconds, lang),
-                    ),
                 ],
             );
-            let text = format!(
-                "{message} sudo faillock --user {ADMIN_USER} --reset{}",
-                t(lang, "faillock.after")
+            let reset_cmd = format!("sudo faillock --user {ADMIN_USER} --reset");
+            let mut card = notice_card(colors).child(
+                prefrow(false, false, colors)
+                    .id("faillock-notice")
+                    .test_support()
+                    .child(notice("faillock.name", summary))
+                    .child(
+                        group(false)
+                            .child(
+                                text_button(
+                                    "faillock-details-toggle",
+                                    t(
+                                        lang,
+                                        if self.faillock_details {
+                                            "faillock.details.hide"
+                                        } else {
+                                            "faillock.details.show"
+                                        },
+                                    ),
+                                    false,
+                                    colors,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.faillock_details = !view.faillock_details;
+                                        cx.notify();
+                                    }),
+                                )
+                                .test_support(),
+                            )
+                            .child(
+                                action_button(
+                                    "faillock-recheck",
+                                    t(lang, "faillock.recheck"),
+                                    false,
+                                    colors,
+                                    cx.listener(|view, _, _, cx| view.check_faillock(true, cx)),
+                                )
+                                .test_support(),
+                            ),
+                    ),
             );
-            page = page.child(
-                notice_card(colors).mb(px(14.0)).child(
-                    prefrow(false, false, colors)
-                        .child(notice("faillock.name", text))
-                        .child(action_button(
-                            "faillock-recheck",
-                            t(lang, "faillock.recheck"),
-                            false,
-                            colors,
-                            cx.listener(|view, _, _, cx| view.check_faillock(true, cx)),
-                        )),
-                ),
-            );
+            if self.faillock_details {
+                card = card.child(
+                    prefrow(true, false, colors)
+                        .id("faillock-details")
+                        .test_support()
+                        .child(
+                            column()
+                                .child(sub(details_text, colors.fg_2).mt(px(0.0)))
+                                .child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .font_family(MONO_FONT)
+                                        .text_size(TEXT_XS)
+                                        .text_color(colors.fg)
+                                        .child(reset_cmd),
+                                ),
+                        ),
+                );
+            }
+            page = page.child(card);
         }
+        page
+    }
+
+    fn notices(&self, mut page: Div, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
+        let lang = self.lang;
+        page = self.critical_notices(page, cx);
         if self.mismatch()
             && let Some(diag) = &self.diag
         {
@@ -151,9 +204,13 @@ impl SettingsView {
                 ],
             );
             page = page.child(
-                notice_card(colors)
-                    .mb(px(14.0))
-                    .child(prefrow(false, false, colors).child(notice("version.name", text))),
+                notice_card(colors).child(
+                    prefrow(false, false, colors).child(
+                        column()
+                            .child(label(t(lang, "version.name"), colors.amber))
+                            .child(sub(text, colors.fg_2)),
+                    ),
+                ),
             );
         }
         page
@@ -174,6 +231,9 @@ impl SettingsView {
                 .child(self.grace_picker(true, narrow, window, cx)),
         );
         let clear = global.clear_on_lock;
+        let clear_pending = self
+            .pending_global()
+            .filter(|pending| matches!(pending.control, PendingControl::Clear(_)));
         card = card.child(
             prefrow(true, narrow, colors)
                 .child(
@@ -181,18 +241,33 @@ impl SettingsView {
                         .child(label(t(lang, "general.clear.name"), colors.fg))
                         .child(sub(t(lang, "general.clear.note"), colors.muted)),
                 )
-                .child(shisa_switch(
-                    "clear",
-                    clear,
-                    false,
-                    None,
-                    colors,
-                    cx.listener(move |view, _, window, cx| {
-                        view.change(Change::Clear(!clear), window, cx)
-                    }),
-                )),
+                .child(
+                    group(false)
+                        .when_some(clear_pending, |row, pending| {
+                            row.child(inline_progress(
+                                "saving-indicator",
+                                self.pending_status(pending),
+                                colors,
+                            ))
+                        })
+                        .child(shisa_switch(
+                            "clear",
+                            clear,
+                            clear_pending.is_some(),
+                            self.busy,
+                            None,
+                            colors,
+                            cx.listener(move |view, _, window, cx| {
+                                view.change(Change::Clear(!clear), window, cx)
+                            }),
+                        )),
+                ),
         );
-        card.child(
+        let timeout_keys: &[&str] = &["general.timeout.note"];
+        let timeout_pending = self
+            .pending_global()
+            .filter(|pending| matches!(pending.control, PendingControl::Timeout(_)));
+        card = card.child(
             prefrow(true, narrow, colors)
                 .child(
                     column().child(
@@ -200,16 +275,30 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .child(label(t(lang, "general.timeout.name"), colors.fg))
-                            .child(self.help("timeout", &["general.timeout.note"], cx)),
+                            .child(self.help("timeout", timeout_keys, window, cx)),
                     ),
                 )
-                .child(group(narrow).child(self.number(
-                    &self.timeout,
-                    "general.timeout.unit",
-                    window,
-                    cx,
-                ))),
-        )
+                .child(
+                    group(narrow)
+                        .child(self.number(
+                            &self.timeout,
+                            "general.timeout.unit",
+                            window,
+                            cx,
+                        ))
+                        .when_some(timeout_pending, |row, pending| {
+                            row.child(inline_progress(
+                                "saving-indicator",
+                                self.pending_status(pending),
+                                colors,
+                            ))
+                        }),
+                ),
+        );
+        if let Some(inline) = self.inline_help("timeout", timeout_keys, window, cx) {
+            card = card.child(inline);
+        }
+        card
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -392,7 +481,17 @@ impl SettingsView {
                 .child(sub(state_text, colors.muted));
             let target = path.clone();
             let remove = path.clone();
+            let folder_pending = self.pending_global().filter(|pending| {
+                matches!(&pending.control, PendingControl::Folder(p) if p == path)
+            });
             let buttons = group(narrow)
+                .when_some(folder_pending, |row, pending| {
+                    row.child(inline_progress(
+                        "saving-indicator",
+                        self.pending_status(pending),
+                        colors,
+                    ))
+                })
                 .child(
                     text_button(
                         ("folder-toggle", index),
@@ -430,7 +529,7 @@ impl SettingsView {
         let contains = |text: &str| text.to_lowercase().contains(&needle);
         let language = contains(&t(lang, "general.language.name"))
             || LANGUAGES.iter().any(|(_, name)| contains(name));
-        let mut page = self.notices(div().flex().flex_col().pt(px(4.0)), cx);
+        let mut page = self.notices(div().flex().flex_col().pt(px(4.0)).gap(px(14.0)), cx);
         if language {
             let options = LANGUAGES
                 .iter()
@@ -440,20 +539,17 @@ impl SettingsView {
                 card_list(colors).child(
                     prefrow(false, narrow, colors)
                         .child(column().child(label(t(lang, "general.language.name"), colors.fg)))
-                        .child(
-                            segmented_control(
-                                "language",
-                                options,
-                                Some(lang),
-                                true,
-                                false,
-                                colors,
-                                cx.listener(|view, lang, window, cx| {
-                                    view.language(*lang, window, cx)
-                                }),
-                            )
-                            .when(narrow, |control| control.w_full()),
-                        ),
+                        .child(group(narrow).child(segmented_control(
+                            "language",
+                            options,
+                            Some(lang),
+                            None,
+                            false,
+                            true,
+                            false,
+                            colors,
+                            cx.listener(|view, lang, window, cx| view.language(*lang, window, cx)),
+                        ))),
                 ),
             );
         }
@@ -474,13 +570,10 @@ impl SettingsView {
                 || (self.custom_default && contains(&t(lang, "common.seconds")));
             if hit {
                 found = true;
-                page = page.child(
-                    self.global_card(global, narrow, window, cx)
-                        .when(language, |card| card.mt(px(14.0))),
-                );
+                page = page.child(self.global_card(global, narrow, window, cx));
             }
         } else if self.error.is_empty() {
-            page = page.child(skeleton_card(colors).mt(px(14.0)));
+            page = page.child(skeleton_card(colors));
         }
         if let Some(files) = &self.files
             && files.read(cx).matches_query(&needle)
@@ -548,6 +641,9 @@ impl SettingsView {
         if !visible {
             return None;
         }
+        let recent_pending = self
+            .pending_global()
+            .filter(|pending| matches!(pending.control, PendingControl::RecentFiles(_)));
         Some(
             card_list(colors).child(
                 prefrow(true, narrow, colors)
@@ -556,16 +652,27 @@ impl SettingsView {
                             .child(label(t(lang, "recent.title"), colors.fg))
                             .child(sub(t(lang, "recent.note"), colors.muted)),
                     )
-                    .child(shisa_switch(
-                        "recent-files",
-                        disabled,
-                        self.busy,
-                        None,
-                        colors,
-                        cx.listener(move |view, _, window, cx| {
-                            view.change(Change::RecentFiles(!disabled), window, cx)
-                        }),
-                    )),
+                    .child(
+                        group(false)
+                            .when_some(recent_pending, |row, pending| {
+                                row.child(inline_progress(
+                                    "saving-indicator",
+                                    self.pending_status(pending),
+                                    colors,
+                                ))
+                            })
+                            .child(shisa_switch(
+                                "recent-files",
+                                disabled,
+                                recent_pending.is_some(),
+                                self.busy,
+                                None,
+                                colors,
+                                cx.listener(move |view, _, window, cx| {
+                                    view.change(Change::RecentFiles(!disabled), window, cx)
+                                }),
+                            )),
+                    ),
             ),
         )
     }
@@ -582,6 +689,9 @@ impl SettingsView {
         if !visible {
             return None;
         }
+        let clipboard_pending = self
+            .pending_global()
+            .filter(|pending| matches!(pending.control, PendingControl::Clipboard(_)));
         Some(
             card_list(colors).child(
                 prefrow(true, narrow, colors)
@@ -590,16 +700,27 @@ impl SettingsView {
                             .child(label(t(lang, "general.clipboard.name"), colors.fg))
                             .child(sub(t(lang, "general.clipboard.note"), colors.muted)),
                     )
-                    .child(shisa_switch(
-                        "clipboard",
-                        clipboard,
-                        false,
-                        None,
-                        colors,
-                        cx.listener(move |view, _, window, cx| {
-                            view.change(Change::Clipboard(!clipboard), window, cx)
-                        }),
-                    )),
+                    .child(
+                        group(false)
+                            .when_some(clipboard_pending, |row, pending| {
+                                row.child(inline_progress(
+                                    "saving-indicator",
+                                    self.pending_status(pending),
+                                    colors,
+                                ))
+                            })
+                            .child(shisa_switch(
+                                "clipboard",
+                                clipboard,
+                                clipboard_pending.is_some(),
+                                self.busy,
+                                None,
+                                colors,
+                                cx.listener(move |view, _, window, cx| {
+                                    view.change(Change::Clipboard(!clipboard), window, cx)
+                                }),
+                            )),
+                    ),
             ),
         )
     }

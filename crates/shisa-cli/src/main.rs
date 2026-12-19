@@ -1056,37 +1056,40 @@ mod tests {
             };
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 2, vec![]), Language::ZhCn),
-            "已锁定，已隐藏 2/2 个受保护窗口"
+            "已锁定。已隐藏 2 个窗口。"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 1, 1, vec![]), Language::En),
-            "Lock applied. Hid 1 of 1 protected window"
+            "Locked. Hid 1 window."
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 0, 0, vec![]), Language::En),
-            "Lock applied. No protected window matched on this desktop"
+            "Locked. No protected windows found on this desktop."
         );
         let partial = report(LOCK_PARTIAL, 3, 2, vec![("shisa.test.missing", 1)]);
-        assert!(lock_report_text(&partial, Language::ZhCn).contains("未确认：shisa.test.missing"));
+        assert_eq!(
+            lock_report_text(&partial, Language::ZhCn),
+            "shisa.test.missing 的窗口仍可见。已隐藏 2/3 个窗口。已收回免密权限。"
+        );
         assert_eq!(
             lock_report_text(&report(LOCK_UNCONFIRMED, 0, 0, vec![]), Language::En),
-            "Lock applied, but the window state was not confirmed"
+            "Could not confirm whether windows were hidden. Check your desktop before lending this computer."
         );
         assert_eq!(
             lock_report_text(&report(LOCK_NO_LAYER, 0, 0, vec![]), Language::ZhCn),
-            "已锁定，本桌面没有窗口层，未能隐藏窗口"
+            "此桌面无法隐藏窗口。已收回免密权限。"
         );
         assert_eq!(
             lock_report_text(&report(99, 0, 0, vec![]), Language::ZhCn),
-            "已锁定，窗口状态未确认"
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_PARTIAL, 2, 1, vec![]), Language::ZhCn),
-            "已锁定，窗口状态未确认"
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 1, vec![]), Language::ZhCn),
-            "已锁定，窗口状态未确认"
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
         );
     }
 }

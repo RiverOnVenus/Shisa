@@ -92,6 +92,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "common.add" => "添加",
         "common.remove" => "移除",
         "common.close" => "关闭",
+        "common.retry" => "重试",
         "common.helpFor" => "关于{label}的说明",
 
         "filters.all" => "全部",
@@ -101,6 +102,8 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "sidebar.apps" => "应用",
         "sidebar.empty.match" => "没有匹配的应用",
         "sidebar.empty.none" => "没有可显示的应用",
+        "sidebar.empty.protected" => "还没有受保护的应用",
+        "sidebar.empty.choose" => "选择应用",
         "sidebar.empty.clear" => "清除筛选",
         "sidebar.general" => "通用",
         "sidebar.extensions" => "扩展",
@@ -117,7 +120,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "health.agentOff" => "会话代理未运行",
         "health.bothOff" => "应用锁和会话代理都未运行",
         "health.password" => "应用锁密码未设置",
-        "health.faillock" => "应用锁账号已被锁定",
+        "health.faillock" => "应用锁已暂时锁定",
         "health.version" => "shisad 版本不一致",
         "health.folders" => "无法读取文件夹状态",
         "health.folderUnavailable" => "部分受保护文件夹不可用",
@@ -161,7 +164,8 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "top.minimize" => "最小化",
         "top.close" => "关闭",
 
-        "busy.auth" => "等待认证…",
+        "busy.saving" => "正在保存…",
+        "busy.auth" => "正在认证…",
         "busy.lock" => "正在锁定…",
 
         "password.name" => "还没设置应用锁密码",
@@ -170,26 +174,30 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "password.recheck" => "重新检查",
         "password.ready" => "应用锁密码已设置。",
         "password.missing" => "应用锁密码仍未设置。",
-        "faillock.name" => "应用锁账号已被 pam_faillock 锁定",
-        "faillock.sub.counts" => {
-            "连续 {failures}/{deny} 次认证失败（含取消或超时），{remaining}。锁定期间输入正确密码也会失败。运行"
+        "faillock.name" => "应用锁已暂时锁定",
+        "faillock.retry.manual" => "需要管理员手动解除。锁定期间输入正确密码也会失败。",
+        "faillock.retry.minutes" => "约 {count} 分钟后可重试。锁定期间输入正确密码也会失败。",
+        "faillock.retry.seconds" => "约 {count} 秒后可重试。锁定期间输入正确密码也会失败。",
+        "faillock.details.show" => "查看修复命令",
+        "faillock.details.hide" => "收起修复命令",
+        "faillock.details.counts" => {
+            "账号 {user} 连续 {failures}/{deny} 次认证失败（含取消或超时），已触发 pam_faillock 锁定。运行以下命令可立即解除，完成后点击「重新检查」："
         }
-        "faillock.sub.generic" => {
-            "多次认证失败（含取消或超时），{remaining}。锁定期间输入正确密码也会失败。运行"
+        "faillock.details.generic" => {
+            "账号 {user} 多次认证失败（含取消或超时），已触发 pam_faillock 锁定。运行以下命令可立即解除，完成后点击「重新检查」："
         }
-        "faillock.after" => " 可立即解除，完成后点击「重新检查」。",
         "faillock.recheck" => "重新检查",
-        "faillock.cleared" => "pam_faillock 锁定已解除。",
-        "faillock.stillLocked" => "应用锁账号仍处于 pam_faillock 锁定状态。",
-        "faillock.unknown" => "无法确认 pam_faillock 状态，请稍后重试。",
+        "faillock.cleared" => "应用锁暂时锁定已解除。",
+        "faillock.stillLocked" => "应用锁仍处于暂时锁定状态。",
+        "faillock.unknown" => "无法确认应用锁锁定状态，请稍后重试。",
         "faillock.remaining.manual" => "需手动解除",
         "faillock.remaining.minutes" => "约 {count} 分钟后自动解除",
         "faillock.remaining.seconds" => "约 {count} 秒后自动解除",
         "faillock.banner.counts" => {
-            "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{failures}/{deny} 次失败，{remaining}），即使密码正确也会失败。运行 {cmd} 解除。"
+            "应用锁已暂时锁定（{failures}/{deny} 次失败，{remaining}）。锁定期间输入正确密码也会失败。如需立即解除，请运行 {cmd}。"
         }
         "faillock.banner.generic" => {
-            "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{remaining}），即使密码正确也会失败。运行 {cmd} 解除。"
+            "应用锁已暂时锁定（{remaining}）。锁定期间输入正确密码也会失败。如需立即解除，请运行 {cmd}。"
         }
         "version.name" => "shisad 与设置程序版本不一致",
         "version.sub" => {
@@ -205,7 +213,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         }
         "general.timeout.name" => "认证超时",
         "general.timeout.note" => {
-            "超时将拒绝启动并计入失败次数，连续失败可能触发 pam_faillock 临时锁定（不影响系统登录）。"
+            "超时会阻止启动，并计为一次失败。多次失败会暂时锁定应用锁，不影响系统登录。"
         }
         "general.timeout.unit" => "秒 · 5 到 85",
         "general.custom" => "自定义",
@@ -262,9 +270,9 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "app.inactive.count" => "{count} 条保护路径未生效，启动拦截不完整。",
         "app.grace.name" => "免密时长",
         "app.relock.name" => "失焦后隐藏",
-        "app.relock.help" => "仅隐藏窗口，免密期内可从恢复面板或应用托盘免密恢复。",
+        "app.relock.help" => "窗口隐藏后，免密期内仍可直接恢复。",
         "app.relock.warn" => "借出设备前请先锁定受保护应用。",
-        "app.relock.authOnly" => "仅隐藏窗口。当前为「每次认证」，恢复时需重新输入密码。",
+        "app.relock.authOnly" => "窗口隐藏后，由于当前为「每次认证」，恢复时仍需输入密码。",
         "app.notifications.name" => "隐藏通知",
         "app.notifications.mode.off" => "不隐藏",
         "app.notifications.mode.withWindows" => "随窗口",
@@ -275,12 +283,15 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "app.notifications.note.always" => "窗口可见时也持续隐藏。",
         "app.notifications.warn" => "勿扰模式下，新通知仍会进入通知历史。",
         "app.advanced" => "高级设置与保护范围",
+        "app.id.name" => "应用 ID",
         "app.customRelock" => "自定义失焦时长",
         "app.autostart.name" => "自启动",
-        "app.autostart.sub" => "登录 30 秒内自启动免认证。",
         "app.autostart.warn" => "同账号进程可伪造单元名，仅在信任该时段时开启。",
         "app.autostart.prompt" => "要求认证",
-        "app.autostart.allow" => "放行",
+        "app.autostart.allow" => "登录后 30 秒内免密",
+        "onboarding.noProtected.title" => "还没有受保护的应用",
+        "onboarding.noProtected.sub" => "从左侧选择应用并开启「启动时要求认证」。",
+        "onboarding.noProtected.action" => "选择应用",
         "app.path.inactive" => {
             "未生效，当前没有被监视。检查文件是否存在，或者它是不是 shell、解释器。"
         }
@@ -369,6 +380,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "common.add" => "Add",
         "common.remove" => "Remove",
         "common.close" => "Close",
+        "common.retry" => "Retry",
         "common.helpFor" => "More information about {label}",
 
         "filters.all" => "All",
@@ -378,6 +390,8 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "sidebar.apps" => "Apps",
         "sidebar.empty.match" => "No matching apps",
         "sidebar.empty.none" => "No apps to show",
+        "sidebar.empty.protected" => "No protected apps yet",
+        "sidebar.empty.choose" => "Choose apps",
         "sidebar.empty.clear" => "Clear filters",
         "sidebar.general" => "General",
         "sidebar.extensions" => "Extensions",
@@ -394,7 +408,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "health.agentOff" => "Session agent is not running",
         "health.bothOff" => "Both services are down",
         "health.password" => "App-lock password is not set",
-        "health.faillock" => "App-lock account is locked",
+        "health.faillock" => "App lock is temporarily locked",
         "health.version" => "shisad version differs",
         "health.folders" => "Folder status unavailable",
         "health.folderUnavailable" => "Some protected folders are unavailable",
@@ -444,7 +458,8 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "top.minimize" => "Minimize",
         "top.close" => "Close",
 
-        "busy.auth" => "Waiting for authentication…",
+        "busy.saving" => "Saving…",
+        "busy.auth" => "Authenticating…",
         "busy.lock" => "Locking…",
 
         "password.name" => "The app-lock password is not set",
@@ -453,18 +468,28 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "password.recheck" => "Check again",
         "password.ready" => "The app-lock password is set.",
         "password.missing" => "The app-lock password is still not set.",
-        "faillock.name" => "The app-lock account is locked by pam_faillock",
-        "faillock.sub.counts" => {
-            "Locked after {failures}/{deny} failures, cancellations, or timeouts ({remaining}). Even the correct password fails until cleared. Run"
+        "faillock.name" => "App lock is temporarily locked",
+        "faillock.retry.manual" => {
+            "An administrator must reset it manually. Even the correct password fails until cleared."
         }
-        "faillock.sub.generic" => {
-            "Locked after repeated failures, cancellations, or timeouts ({remaining}). Even the correct password fails until cleared. Run"
+        "faillock.retry.minutes" => {
+            "Try again in about {count} minute. Even the correct password fails until cleared.|Try again in about {count} minutes. Even the correct password fails until cleared."
         }
-        "faillock.after" => " to clear it now, then choose Check again.",
+        "faillock.retry.seconds" => {
+            "Try again in about {count} second. Even the correct password fails until cleared.|Try again in about {count} seconds. Even the correct password fails until cleared."
+        }
+        "faillock.details.show" => "Repair details",
+        "faillock.details.hide" => "Hide details",
+        "faillock.details.counts" => {
+            "Account {user} hit {failures}/{deny} failures, cancellations, or timeouts under pam_faillock. Run this command to clear it now, then choose Check again:"
+        }
+        "faillock.details.generic" => {
+            "Account {user} hit repeated failures, cancellations, or timeouts under pam_faillock. Run this command to clear it now, then choose Check again:"
+        }
         "faillock.recheck" => "Check again",
-        "faillock.cleared" => "The pam_faillock lockout has cleared.",
-        "faillock.stillLocked" => "The app-lock account is still locked by pam_faillock.",
-        "faillock.unknown" => "Could not verify pam_faillock status. Try again later.",
+        "faillock.cleared" => "The temporary app-lock lockout has cleared.",
+        "faillock.stillLocked" => "App lock is still temporarily locked.",
+        "faillock.unknown" => "Could not verify lockout status. Try again later.",
         "faillock.remaining.manual" => "until manually reset",
         "faillock.remaining.minutes" => {
             "about {count} minute remaining|about {count} minutes remaining"
@@ -473,10 +498,10 @@ fn lookup_en(key: &str) -> Option<&'static str> {
             "about {count} second remaining|about {count} seconds remaining"
         }
         "faillock.banner.counts" => {
-            "shisa-lock is locked by pam_faillock ({failures}/{deny} failures, {remaining}), so even the correct password will fail. Run {cmd} to clear it."
+            "App lock is temporarily locked ({failures}/{deny} failures, {remaining}). Even the correct password will fail. Run {cmd} to clear it now."
         }
         "faillock.banner.generic" => {
-            "shisa-lock is locked by pam_faillock ({remaining}), so even the correct password will fail. Run {cmd} to clear it."
+            "App lock is temporarily locked ({remaining}). Even the correct password will fail. Run {cmd} to clear it now."
         }
         "version.name" => "shisad and the settings app have different versions",
         "version.sub" => {
@@ -492,7 +517,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         }
         "general.timeout.name" => "Authentication timeout",
         "general.timeout.note" => {
-            "A timeout refuses the launch and counts as a failure. Repeated failures can trigger a pam_faillock lockout (login is unaffected)."
+            "A timeout blocks the launch and counts as a failure. Repeated failures temporarily lock the app lock without affecting system login."
         }
         "general.timeout.unit" => "seconds · 5 to 85",
         "general.custom" => "Custom",
@@ -550,7 +575,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "activity.open" => "Open this app's page",
 
         "app.state.unlocked" => "Authorized",
-        "app.state.locked" => "Authentication required",
+        "app.state.locked" => "Auth required",
         "app.lockNow" => "Revoke",
         "app.unlockNow" => "Authenticate now",
         "app.failure" => "Last launch failed",
@@ -562,11 +587,11 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "app.grace.name" => "Grace period",
         "app.relock.name" => "Hide when focus is lost",
         "app.relock.help" => {
-            "Hides the window only. Restore without a password from the restore panel or the app’s tray icon during the grace period."
+            "Once hidden, windows can still be restored without authentication during the grace period."
         }
         "app.relock.warn" => "Lock protected apps before lending your desktop.",
         "app.relock.authOnly" => {
-            "Hides the window only. With an Every time grace period, restoring asks for authentication."
+            "Once hidden, restoring still asks for authentication because Grace period is set to Every time."
         }
         "app.notifications.name" => "Notification hiding",
         "app.notifications.mode.off" => "Off",
@@ -584,16 +609,19 @@ fn lookup_en(key: &str) -> Option<&'static str> {
             "Notifications arriving during Do Not Disturb still appear in history."
         }
         "app.advanced" => "Advanced settings and coverage",
+        "app.id.name" => "App ID",
         "app.customRelock" => "Custom focus-loss delay",
         "app.autostart.name" => "Autostart",
-        "app.autostart.sub" => {
-            "Allows autostart launches within 30 seconds of login without a prompt."
-        }
         "app.autostart.warn" => {
             "Same-account processes can forge the unit name. Enable only if you trust that window."
         }
-        "app.autostart.prompt" => "Ask for authentication",
-        "app.autostart.allow" => "Allow",
+        "app.autostart.prompt" => "Require auth",
+        "app.autostart.allow" => "Skip for 30s after login",
+        "onboarding.noProtected.title" => "No protected apps yet",
+        "onboarding.noProtected.sub" => {
+            "Select an app on the left and turn on Require authentication before launch."
+        }
+        "onboarding.noProtected.action" => "Choose apps",
         "app.path.inactive" => {
             "Inactive and not monitored. Check that the file exists and is not a shell or interpreter."
         }

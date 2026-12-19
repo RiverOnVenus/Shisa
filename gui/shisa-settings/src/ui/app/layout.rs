@@ -175,6 +175,8 @@ impl SettingsView {
                     "filter",
                     filters,
                     Some(self.filter),
+                    None,
+                    false,
                     false,
                     true,
                     colors,
@@ -205,8 +207,11 @@ impl SettingsView {
         let visible = self.visible(cx);
         let focused = self.focus_index(&visible);
         if visible.is_empty() && self.apps_ready {
-            let filtered =
-                self.filter != SidebarFilter::All || !self.search.read(cx).value().is_empty();
+            let search_empty = self.search.read(cx).value().is_empty();
+            let no_protected = self.filter == SidebarFilter::Protected
+                && search_empty
+                && !self.has_protected_apps();
+            let filtered = self.filter != SidebarFilter::All || !search_empty;
             list = list.child(
                 div()
                     .flex()
@@ -217,13 +222,29 @@ impl SettingsView {
                     .text_color(colors.muted)
                     .child(t(
                         lang,
-                        if filtered {
+                        if no_protected {
+                            "sidebar.empty.protected"
+                        } else if filtered {
                             "sidebar.empty.match"
                         } else {
                             "sidebar.empty.none"
                         },
                     ))
-                    .when(filtered, |empty| {
+                    .when(no_protected, |empty| {
+                        empty.child(
+                            text_button(
+                                "sidebar-choose-apps",
+                                t(lang, "sidebar.empty.choose"),
+                                false,
+                                colors,
+                                cx.listener(|view, _, window, cx| {
+                                    view.focus_app_chooser(window, cx)
+                                }),
+                            )
+                            .test_support(),
+                        )
+                    })
+                    .when(filtered && !no_protected, |empty| {
                         empty.child(text_button(
                             "clear-filter",
                             t(lang, "sidebar.empty.clear"),
@@ -357,15 +378,6 @@ impl SettingsView {
     fn top(&self, window: &Window, cx: &Context<Self>) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
-        let title = match self.page {
-            SettingsPage::General => t(lang, "crumb.general"),
-            SettingsPage::Extensions => t(lang, "crumb.extensions"),
-            SettingsPage::Activity => t(lang, "crumb.activity"),
-            SettingsPage::App => self
-                .current()
-                .map(|app| app.name.clone())
-                .unwrap_or_else(|| "—".into()),
-        };
         let enabled = self.daemon
             && (self.apps.iter().any(|app| app.protected) || self.has_folders == Some(true));
         let tip = if !self.daemon {
@@ -383,100 +395,243 @@ impl SettingsView {
         } else {
             t(lang, "top.lockAllNone")
         };
-        div()
+        let lock_all_pending = self
+            .pending_global()
+            .filter(|pending| matches!(pending.control, PendingControl::LockAll));
+        let mut bar = div()
             .flex()
             .flex_none()
             .h(px(46.0))
             .items_center()
             .gap(px(8.0))
-            .pl(px(20.0))
-            .pr(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .h_full()
-                    .min_w_0()
-                    .gap(px(6.5))
-                    .text_size(TEXT_LG)
-                    .text_color(colors.muted)
-                    .on_mouse_down(MouseButton::Left, title_drag)
-                    .child(t(
-                        lang,
-                        if self.page == SettingsPage::App {
-                            "crumb.apps"
-                        } else {
-                            "crumb.settings"
-                        },
-                    ))
-                    .child(div().opacity(0.6).child("/"))
+            .pl(px(16.0))
+            .pr(px(10.0));
+        if self.page == SettingsPage::App {
+            if let Some(app) = self.current() {
+                let duplicate = self.is_duplicate_name(&app.name);
+                let protected = self.config.ready && app.protected;
+                let unlocked = app.unlocked;
+                let ticket_pending = self.pending_for_app().filter(|pending| {
+                    matches!(
+                        pending.control,
+                        PendingControl::Unlock | PendingControl::Revoke
+                    )
+                });
+                bar = bar
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.fg)
-                            .truncate()
-                            .child(title),
-                    ),
-            )
-            .when(
-                matches!(self.page, SettingsPage::General | SettingsPage::Extensions),
-                |top| {
-                    top.child(
-                        shisa_input(&self.settings_search, TEXT_SM, true, colors, window, cx)
-                            .w(px(220.0))
-                            .min_w(px(120.0))
+                            .id("app-header-title")
+                            .test_support()
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .gap(px(8.0))
+                            .on_mouse_down(MouseButton::Left, title_drag)
+                            .when(
+                                self.icons.get(&app.icon).is_some_and(Option::is_some),
+                                |el| el.child(self.icon(app, 20.0)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(TEXT_LG)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.fg)
+                                    .truncate()
+                                    .child(app.name.clone()),
+                            )
+                            .when(duplicate, |el| {
+                                el.child(
+                                    div()
+                                        .id("header-app-id")
+                                        .test_support()
+                                        .font_family(MONO_FONT)
+                                        .text_size(TEXT_XS)
+                                        .text_color(colors.muted)
+                                        .truncate()
+                                        .child(app.id.clone()),
+                                )
+                            }),
+                    )
+                    .when(protected, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(status_dot(
+                                    6.0,
+                                    if unlocked { colors.green } else { colors.fg_2 },
+                                    unlocked.then_some(colors.green_soft),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(TEXT_SM)
+                                        .whitespace_nowrap()
+                                        .text_color(if unlocked {
+                                            colors.green
+                                        } else {
+                                            colors.muted
+                                        })
+                                        .child(t(
+                                            lang,
+                                            if unlocked {
+                                                "app.state.unlocked"
+                                            } else {
+                                                "app.state.locked"
+                                            },
+                                        )),
+                                )
+                                .when_some(ticket_pending, |el, pending| {
+                                    el.child(inline_progress(
+                                        "saving-indicator",
+                                        self.pending_status(pending),
+                                        colors,
+                                    ))
+                                })
+                                .child(
+                                    action_button(
+                                        "ticket",
+                                        t(
+                                            lang,
+                                            if unlocked {
+                                                "app.lockNow"
+                                            } else {
+                                                "app.unlockNow"
+                                            },
+                                        ),
+                                        self.busy,
+                                        colors,
+                                        cx.listener(move |view, _, window, cx| {
+                                            view.change(
+                                                if unlocked {
+                                                    Change::Revoke
+                                                } else {
+                                                    Change::Unlock
+                                                },
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    )
+                                    .test_support(),
+                                ),
+                        )
+                        .child(div().w(px(1.0)).h(px(16.0)).flex_none().bg(colors.line))
+                    });
+            } else {
+                bar = bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .text_size(TEXT_LG)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .on_mouse_down(MouseButton::Left, title_drag)
+                        .child(t(lang, "crumb.apps")),
+                );
+            }
+        } else {
+            let title = match self.page {
+                SettingsPage::General => t(lang, "crumb.general"),
+                SettingsPage::Extensions => t(lang, "crumb.extensions"),
+                SettingsPage::Activity => t(lang, "crumb.activity"),
+                SettingsPage::App => unreachable!(),
+            };
+            bar = bar
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .gap(px(6.5))
+                        .text_size(TEXT_LG)
+                        .text_color(colors.muted)
+                        .on_mouse_down(MouseButton::Left, title_drag)
+                        .child(t(lang, "crumb.settings"))
+                        .child(div().opacity(0.6).child("/"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.fg)
+                                .truncate()
+                                .child(title),
+                        ),
+                )
+                .when(
+                    matches!(self.page, SettingsPage::General | SettingsPage::Extensions),
+                    |top| {
+                        top.child(
+                            shisa_input(&self.settings_search, TEXT_SM, true, colors, window, cx)
+                                .w(px(220.0))
+                                .min_w(px(120.0))
+                                .mr(px(4.0)),
+                        )
+                    },
+                );
+        }
+        bar.child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.0))
+                .when_some(lock_all_pending, |actions, pending| {
+                    actions.child(
+                        inline_progress("saving-indicator", self.pending_status(pending), colors)
                             .mr(px(4.0)),
                     )
-                },
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(2.0))
-                    .when(
-                        self.page != SettingsPage::App
-                            || self.current().is_some()
-                            || self.has_folders != Some(false),
-                        |actions| {
-                            actions.child(
-                                icon_button(
-                                    "lock-all",
-                                    ICON_LOCK,
-                                    px(16.0),
-                                    tip,
-                                    !enabled,
-                                    colors,
-                                    cx.listener(|view, _, window, cx| {
-                                        view.change(Change::LockAll, window, cx)
-                                    }),
-                                )
-                                .test_support(),
+                })
+                .when(
+                    self.page != SettingsPage::App
+                        || self.current().is_some()
+                        || self.has_folders != Some(false),
+                    |actions| {
+                        actions.child(
+                            icon_button(
+                                "lock-all",
+                                ICON_LOCK,
+                                px(16.0),
+                                tip,
+                                !enabled || self.busy,
+                                colors,
+                                cx.listener(|view, _, window, cx| {
+                                    view.change(Change::LockAll, window, cx)
+                                }),
                             )
-                        },
-                    )
-                    .child(icon_button(
-                        "minimize",
-                        ICON_MINIMIZE,
-                        px(14.0),
-                        t(lang, "top.minimize"),
+                            .test_support(),
+                        )
+                    },
+                )
+                .child(icon_button(
+                    "minimize",
+                    ICON_MINIMIZE,
+                    px(14.0),
+                    t(lang, "top.minimize"),
+                    false,
+                    colors,
+                    |_, window, _| window.minimize_window(),
+                ))
+                .child(
+                    icon_button(
+                        "close",
+                        ICON_CLOSE,
+                        px(16.0),
+                        t(lang, "top.close"),
                         false,
                         colors,
-                        |_, window, _| window.minimize_window(),
-                    ))
-                    .child(
-                        icon_button(
-                            "close",
-                            ICON_CLOSE,
-                            px(16.0),
-                            t(lang, "top.close"),
-                            false,
-                            colors,
-                            |_, window, _| window.remove_window(),
-                        )
-                        .ml(px(8.0)),
-                    ),
-            )
+                        |_, window, _| window.remove_window(),
+                    )
+                    .ml(px(8.0)),
+                ),
+        )
     }
 
     fn activity_page(&self, cx: &Context<Self>) -> Div {
@@ -521,6 +676,8 @@ impl SettingsView {
                     (ActivityFilter::Denied, t(lang, "activity.denied")),
                 ],
                 Some(self.activity_filter),
+                None,
+                false,
                 false,
                 false,
                 colors,
@@ -627,11 +784,6 @@ impl Render for SettingsView {
             SettingsPage::Extensions => self.extensions_page(narrow, cx),
             SettingsPage::Activity => self.activity_page(cx),
         };
-        let key = SharedString::from(format!(
-            "page-{:?}-{}",
-            self.page,
-            self.selected.as_deref().unwrap_or_default()
-        ));
         let content = div()
             .flex()
             .flex_col()
@@ -648,13 +800,16 @@ impl Render for SettingsView {
                     .pt(px(10.0))
                     .px(px(16.0))
                     .pb(px(16.0))
-                    .child(page.w_full().max_w(px(1200.0)).mx_auto().with_animation(
-                        key,
-                        Animation::new(Duration::from_millis(150)),
-                        |page, delta| page.opacity(delta),
-                    )),
+                    .child(page.w_full().max_w(px(1200.0)).mx_auto()),
             );
         let error = !self.error.is_empty();
+        let retry: Option<BannerAction> = (error && self.failed_change.is_some()).then(|| {
+            (
+                t(self.lang, "common.retry"),
+                Box::new(cx.listener(|view, _, window, cx| view.retry_failed(window, cx)))
+                    as Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+            )
+        });
         let root = div()
             .relative()
             .flex()
@@ -665,7 +820,8 @@ impl Render for SettingsView {
                     return;
                 }
                 if view.hint.is_some() {
-                    view.hide_hint(cx);
+                    view.close_hint(window, cx);
+                    cx.stop_propagation();
                 } else if let Some(files) = &view.files
                     && files.read(cx).confirming
                 {
@@ -680,9 +836,6 @@ impl Render for SettingsView {
             }))
             .child(self.sidebar(window, cx))
             .child(content)
-            .when_some(self.busy_label, |root, key| {
-                root.child(busy_overlay(t(self.lang, key), colors))
-            })
             .when(error || !self.toast.is_empty(), |root| {
                 root.child(floating_banner(
                     if error {
@@ -692,10 +845,12 @@ impl Render for SettingsView {
                     },
                     error,
                     t(self.lang, "common.close"),
+                    retry,
                     px(228.0),
                     colors,
                     cx.listener(|view, _, _, cx| {
                         view.error.clear();
+                        view.failed_change = None;
                         cx.notify();
                     }),
                 ))

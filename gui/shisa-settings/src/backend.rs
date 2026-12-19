@@ -1027,7 +1027,7 @@ mod tests {
     #[test]
     fn a_lock_report_carries_the_summary_and_when_to_wait_for_inventory() {
         let full = LockResult::from_reply(&(LOCK_CONFIRMED, 7, 2, 2, Vec::new()), Language::ZhCn);
-        assert_eq!(full.summary, "已锁定，已隐藏 2/2 个受保护窗口");
+        assert_eq!(full.summary, "已锁定。已隐藏 2 个窗口。");
         assert!(full.wait_for_inventory);
 
         for report in [
@@ -1047,7 +1047,7 @@ mod tests {
         assert!(unknown.wait_for_inventory);
         assert_eq!(
             unknown.summary,
-            "Lock applied, but the window state was not confirmed"
+            "Could not confirm whether windows were hidden. Check your desktop before lending this computer."
         );
     }
 

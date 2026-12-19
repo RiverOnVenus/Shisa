@@ -2,91 +2,37 @@ use super::controls::{column, group, label, sub};
 use super::*;
 
 impl SettingsView {
-    fn app_header(&self, app: &AppEntry, narrow: bool, cx: &Context<Self>) -> Div {
+    fn path_warning(&self, app: &AppEntry, cx: &Context<Self>) -> Option<Div> {
+        let protected = self.config.ready && app.protected;
+        if !protected {
+            return None;
+        }
         let colors = palette(cx);
         let lang = self.lang;
-        let protected = self.config.ready && app.protected;
         let inactive = app
             .paths
             .iter()
             .filter(|path| !app.effective.contains(path))
             .count();
-        let mut info = column()
-            .child(label(app.name.clone(), colors.fg).truncate())
-            .child(
-                sub(app.id.clone(), colors.muted)
-                    .mt(px(2.0))
-                    .line_height(px(18.0)),
-            );
-        if protected && app.effective.is_empty() {
-            info = info.child(sub(t(lang, "app.paths.noneEffective"), colors.red));
-        } else if protected && inactive > 0 {
-            info = info.child(sub(
-                t_args(
-                    lang,
-                    "app.inactive.count",
-                    &[("count", &inactive.to_string())],
-                ),
-                colors.amber,
-            ));
-        }
-        let unlocked = app.unlocked;
-        let row = prefrow(false, narrow, colors)
-            .min_h(px(51.0))
-            .gap(px(13.0))
-            .when(
-                self.icons.get(&app.icon).is_some_and(Option::is_some),
-                |row| row.child(self.icon(app, 22.0)),
-            )
-            .child(info)
-            .when(protected, |row| {
-                row.child(
-                    group(narrow)
-                        .child(status_dot(
-                            6.0,
-                            if unlocked { colors.green } else { colors.fg_2 },
-                            unlocked.then_some(colors.green_soft),
-                        ))
-                        .child(
-                            div()
-                                .text_size(TEXT_SM)
-                                .text_color(if unlocked { colors.green } else { colors.muted })
-                                .child(t(
-                                    lang,
-                                    if unlocked {
-                                        "app.state.unlocked"
-                                    } else {
-                                        "app.state.locked"
-                                    },
-                                )),
-                        )
-                        .child(action_button(
-                            "ticket",
-                            t(
-                                lang,
-                                if unlocked {
-                                    "app.lockNow"
-                                } else {
-                                    "app.unlockNow"
-                                },
-                            ),
-                            false,
-                            colors,
-                            cx.listener(move |view, _, window, cx| {
-                                view.change(
-                                    if unlocked {
-                                        Change::Revoke
-                                    } else {
-                                        Change::Unlock
-                                    },
-                                    window,
-                                    cx,
-                                )
-                            }),
-                        )),
+        if app.effective.is_empty() {
+            Some(notice_card(colors).child(prefrow(false, false, colors).child(
+                sub(t(lang, "app.paths.noneEffective"), colors.red).mt(px(0.0)),
+            )))
+        } else if inactive > 0 {
+            Some(notice_card(colors).child(prefrow(false, false, colors).child(
+                sub(
+                    t_args(
+                        lang,
+                        "app.inactive.count",
+                        &[("count", &inactive.to_string())],
+                    ),
+                    colors.amber,
                 )
-            });
-        card_list(colors).child(row)
+                .mt(px(0.0)),
+            )))
+        } else {
+            None
+        }
     }
 
     fn protection_rows(
@@ -101,40 +47,38 @@ impl SettingsView {
         let config = &self.config;
         card = card.child(
             prefrow(true, narrow || self.custom_grace, colors)
-                .min_h(px(48.0))
-                .pt(px(8.0))
-                .pb(px(6.0))
                 .child(column().child(label(t(lang, "app.grace.name"), colors.fg)))
                 .child(self.grace_picker(false, narrow, window, cx)),
         );
+        let relock_keys: &[&str] = if config.grace == 0 {
+            &["app.relock.authOnly"]
+        } else {
+            &["app.relock.help", "app.relock.warn"]
+        };
         let mut relock = div()
             .flex()
             .items_center()
             .child(label(t(lang, "app.relock.name"), colors.fg));
         if config.relock > 0 {
-            relock = relock.child(self.help(
-                "relock",
-                if config.grace == 0 {
-                    &["app.relock.authOnly"]
-                } else {
-                    &["app.relock.help", "app.relock.warn"]
-                },
-                cx,
-            ));
+            relock = relock.child(self.help("relock", relock_keys, window, cx));
         }
+        let relock_pending = self
+            .pending_for_app()
+            .and_then(|pending| match pending.control {
+                PendingControl::Relock(value) => Some((value, pending)),
+                _ => None,
+            });
         card = card.child(
             prefrow(true, narrow, colors)
-                .min_h(px(51.0))
                 .child(column().child(relock))
                 .child(
                     group(narrow)
-                        .mt(px(10.0))
-                        .relative()
-                        .top(px(1.0))
                         .child(segmented_control(
                             "relock",
                             relock_presets(lang),
                             Some(config.relock),
+                            relock_pending.map(|(value, _)| value),
+                            self.busy,
                             false,
                             false,
                             colors,
@@ -149,29 +93,45 @@ impl SettingsView {
                                 format!("{} {}", config.relock, t(lang, "common.seconds")),
                                 colors.muted,
                             ))
+                        })
+                        .when_some(relock_pending, |row, (_, pending)| {
+                            row.child(inline_progress(
+                                "saving-indicator",
+                                self.pending_status(pending),
+                                colors,
+                            ))
                         }),
                 ),
         );
+        if config.relock > 0
+            && let Some(inline) = self.inline_help("relock", relock_keys, window, cx)
+        {
+            card = card.child(inline);
+        }
         let Some(settings) = &config.notifications else {
             return card;
         };
         let mode = settings.mode;
+        let note = if mode == NotificationMode::Always {
+            "app.notifications.note.always"
+        } else {
+            "app.notifications.note.withWindows"
+        };
+        let notification_keys: &[&str] =
+            &["app.notifications.help", note, "app.notifications.warn"];
         let mut name = div()
             .flex()
             .items_center()
             .child(label(t(lang, "app.notifications.name"), colors.fg));
         if mode != NotificationMode::Off {
-            let note = if mode == NotificationMode::Always {
-                "app.notifications.note.always"
-            } else {
-                "app.notifications.note.withWindows"
-            };
-            name = name.child(self.help(
-                "notifications",
-                &["app.notifications.help", note, "app.notifications.warn"],
-                cx,
-            ));
+            name = name.child(self.help("notifications", notification_keys, window, cx));
         }
+        let notifications_pending =
+            self.pending_for_app()
+                .and_then(|pending| match pending.control {
+                    PendingControl::Notifications(value) => Some((value, pending)),
+                    _ => None,
+                });
         let options = vec![
             (NotificationMode::Off, t(lang, "app.notifications.mode.off")),
             (
@@ -183,32 +143,43 @@ impl SettingsView {
                 t(lang, "app.notifications.mode.always"),
             ),
         ];
-        card.child(
+        card = card.child(
             prefrow(true, narrow, colors)
-                .min_h(px(51.0))
                 .child(column().child(name).when(!settings.recognized, |col| {
                     col.child(sub(t(lang, "app.notifications.unconfirmed"), colors.amber))
                 }))
                 .child(
-                    segmented_control(
-                        "notifications",
-                        options,
-                        Some(mode),
-                        false,
-                        false,
-                        colors,
-                        cx.listener(move |view, value, window, cx| {
-                            if *value != mode {
-                                view.change(Change::Notifications(*value), window, cx)
-                            }
+                    group(narrow)
+                        .child(segmented_control(
+                            "notifications",
+                            options,
+                            Some(mode),
+                            notifications_pending.map(|(value, _)| value),
+                            self.busy,
+                            false,
+                            false,
+                            colors,
+                            cx.listener(move |view, value, window, cx| {
+                                if *value != mode {
+                                    view.change(Change::Notifications(*value), window, cx)
+                                }
+                            }),
+                        ))
+                        .when_some(notifications_pending, |row, (_, pending)| {
+                            row.child(inline_progress(
+                                "saving-indicator",
+                                self.pending_status(pending),
+                                colors,
+                            ))
                         }),
-                    )
-                    .mt(px(10.0))
-                    .relative()
-                    .top(px(1.0))
-                    .when(narrow, |control| control.w_full()),
                 ),
-        )
+        );
+        if mode != NotificationMode::Off
+            && let Some(inline) = self.inline_help("notifications", notification_keys, window, cx)
+        {
+            card = card.child(inline);
+        }
+        card
     }
 
     fn coverage(&self, app: &AppEntry, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
@@ -216,7 +187,29 @@ impl SettingsView {
         let lang = self.lang;
         let protected = self.config.protected;
         let mut rows = div().flex().flex_col();
+        rows = rows.child(
+            prefrow(true, narrow, colors).child(
+                column()
+                    .child(label(t(lang, "app.id.name"), colors.fg))
+                    .child(
+                        div()
+                            .id("coverage-app-id")
+                            .test_support()
+                            .mt(px(1.0))
+                            .font_family(MONO_FONT)
+                            .text_size(TEXT_XS)
+                            .text_color(colors.muted)
+                            .child(app.id.clone()),
+                    ),
+            ),
+        );
         if protected {
+            let autostart_pending =
+                self.pending_for_app()
+                    .and_then(|pending| match pending.control {
+                        PendingControl::Autostart(value) => Some((value, pending)),
+                        _ => None,
+                    });
             rows = rows
                 .child(
                     prefrow(true, narrow, colors)
@@ -228,30 +221,41 @@ impl SettingsView {
                         .child(
                             column()
                                 .child(label(t(lang, "app.autostart.name"), colors.fg))
-                                .child(sub(t(lang, "app.autostart.sub"), colors.muted))
                                 .child(sub(t(lang, "app.autostart.warn"), colors.amber)),
                         )
                         .child(
-                            segmented_control(
-                                "autostart",
-                                vec![
-                                    (false, t(lang, "app.autostart.prompt")),
-                                    (true, t(lang, "app.autostart.allow")),
-                                ],
-                                Some(self.config.autostart),
-                                true,
-                                false,
-                                colors,
-                                cx.listener(|view, value, window, cx| {
-                                    if *value != view.config.autostart {
-                                        view.change(Change::Autostart(*value), window, cx);
-                                    }
+                            group(narrow)
+                                .child(segmented_control(
+                                    "autostart",
+                                    vec![
+                                        (false, t(lang, "app.autostart.prompt")),
+                                        (true, t(lang, "app.autostart.allow")),
+                                    ],
+                                    Some(self.config.autostart),
+                                    autostart_pending.map(|(value, _)| value),
+                                    self.busy,
+                                    false,
+                                    false,
+                                    colors,
+                                    cx.listener(|view, value, window, cx| {
+                                        if *value != view.config.autostart {
+                                            view.change(Change::Autostart(*value), window, cx);
+                                        }
+                                    }),
+                                ))
+                                .when_some(autostart_pending, |row, (_, pending)| {
+                                    row.child(inline_progress(
+                                        "saving-indicator",
+                                        self.pending_status(pending),
+                                        colors,
+                                    ))
                                 }),
-                            )
-                            .when(narrow, |control| control.w_full()),
                         ),
                 );
         }
+        let paths_pending = self
+            .pending_for_app()
+            .filter(|pending| matches!(pending.control, PendingControl::Paths));
         let mut paths = column().child(label(t(lang, "app.paths.name"), colors.fg));
         if !protected && let Some(resolved) = &self.resolved {
             if resolved.is_empty() {
@@ -268,7 +272,17 @@ impl SettingsView {
         for note in &self.notes {
             paths = paths.child(sub(note.clone(), colors.red))
         }
-        rows = rows.child(prefrow(true, narrow, colors).child(paths));
+        rows = rows.child(
+            prefrow(true, narrow, colors)
+                .child(paths)
+                .when_some(paths_pending, |row, pending| {
+                    row.child(inline_progress(
+                        "saving-indicator",
+                        self.pending_status(pending),
+                        colors,
+                    ))
+                }),
+        );
         if !protected {
             return rows;
         }
@@ -293,7 +307,7 @@ impl SettingsView {
                     .child(danger_text_button(
                         ("remove", index),
                         t(lang, "common.remove"),
-                        keep,
+                        keep || self.busy,
                         keep.then(|| t(lang, "app.path.keep").into()),
                         colors,
                         cx.listener(move |view, _, window, cx| {
@@ -324,7 +338,7 @@ impl SettingsView {
                 .child(action_button(
                     "add-path",
                     t(lang, "common.add"),
-                    self.path.read(cx).value().trim().is_empty(),
+                    self.busy || self.path.read(cx).value().trim().is_empty(),
                     colors,
                     cx.listener(|view, _, window, cx| view.add_path(window, cx)),
                 )),
@@ -334,7 +348,33 @@ impl SettingsView {
     pub(super) fn detail_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let lang = self.lang;
         let colors = palette(cx);
-        let mut page = div().flex().flex_col().pt(px(5.0)).gap(px(14.0));
+        let mut page = self.critical_notices(div().flex().flex_col().pt(px(4.0)).gap(px(14.0)), cx);
+        if self.apps_ready && !self.apps.is_empty() && !self.has_protected_apps() {
+            page = page.child(
+                card_list(colors).child(
+                    prefrow(false, narrow, colors)
+                        .id("onboarding-card")
+                        .test_support()
+                        .child(
+                            column()
+                                .child(label(t(lang, "onboarding.noProtected.title"), colors.fg))
+                                .child(sub(t(lang, "onboarding.noProtected.sub"), colors.muted)),
+                        )
+                        .child(
+                            action_button(
+                                "choose-apps",
+                                t(lang, "onboarding.noProtected.action"),
+                                false,
+                                colors,
+                                cx.listener(|view, _, window, cx| {
+                                    view.focus_app_chooser(window, cx)
+                                }),
+                            )
+                            .test_support(),
+                        ),
+                ),
+            );
+        }
         let Some(app) = self.current() else {
             return if self.apps_ready {
                 page.text_center()
@@ -344,7 +384,9 @@ impl SettingsView {
                 page.child(skeleton_card(colors))
             };
         };
-        page = page.child(self.app_header(app, narrow, cx));
+        if let Some(warning) = self.path_warning(app, cx) {
+            page = page.child(warning);
+        }
         if !self.activity_error
             && let Some(row) = self
                 .activity
@@ -372,6 +414,9 @@ impl SettingsView {
         }
         let protected = self.config.protected;
         let blocked = !protected && self.resolved.as_ref().is_some_and(Vec::is_empty);
+        let protect_pending = self
+            .pending_for_app()
+            .filter(|pending| matches!(pending.control, PendingControl::Protect(_)));
         let mut card = card_list(colors).child(
             prefrow(false, narrow, colors)
                 .child(
@@ -381,22 +426,34 @@ impl SettingsView {
                             col.child(sub(t(lang, "app.protect.nopath"), colors.amber))
                         }),
                 )
-                .child(shisa_switch(
-                    "protect",
-                    protected,
-                    blocked,
-                    blocked.then(|| t(lang, "app.protect.nopath").into()),
-                    colors,
-                    cx.listener(move |view, _, window, cx| {
-                        view.change(Change::Protect(!protected), window, cx)
-                    }),
-                )),
+                .child(
+                    group(false)
+                        .when_some(protect_pending, |row, pending| {
+                            row.child(inline_progress(
+                                "saving-indicator",
+                                self.pending_status(pending),
+                                colors,
+                            ))
+                        })
+                        .child(shisa_switch(
+                            "protect",
+                            protected,
+                            protect_pending.is_some(),
+                            blocked || self.busy,
+                            blocked.then(|| t(lang, "app.protect.nopath").into()),
+                            colors,
+                            cx.listener(move |view, _, window, cx| {
+                                view.change(Change::Protect(!protected), window, cx)
+                            }),
+                        )),
+                ),
         );
         if protected {
             card = self.protection_rows(card, narrow, window, cx);
         }
         let toggle = prefrow(true, false, colors)
             .id("advanced")
+            .test_support()
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
@@ -404,6 +461,7 @@ impl SettingsView {
             .focus_visible(move |style| style.bg(colors.accent_ring))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.advanced = !view.advanced;
+                view.reveal_advanced = view.advanced;
                 cx.notify();
             }))
             .child(label(
@@ -427,11 +485,26 @@ impl SettingsView {
                         icon.with_transformation(Transformation::rotate(percentage(0.5)))
                     }),
             );
+        let weak = cx.entity().downgrade();
         page.child(card.child(toggle).when(self.advanced, |card| {
-            card.child(self.coverage(app, narrow, window, cx).with_animation(
-                "coverage-in",
-                Animation::new(Duration::from_millis(160)),
-                |rows, delta| rows.opacity(delta),
+            card.child(self.coverage(app, narrow, window, cx).on_children_prepainted(
+                move |bounds: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if !view.reveal_advanced {
+                            return;
+                        }
+                        view.reveal_advanced = false;
+                        if let Some(first) = bounds.first() {
+                            let visible_bottom = window.viewport_size().height - px(16.0);
+                            if first.bottom() > visible_bottom {
+                                let mut offset = view.scroll.offset();
+                                offset.y -= first.bottom() - visible_bottom;
+                                view.scroll.set_offset(offset);
+                                cx.notify();
+                            }
+                        }
+                    });
+                },
             ))
         }))
     }
