@@ -22,8 +22,8 @@ const INSTALLED_AGE: Duration = Duration::from_secs(30);
 const INSTALLED_RETRY: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const LOADING_DELAY: Duration = Duration::from_millis(120);
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const WAIT_MAX_ATTEMPTS: usize = 20;
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const WAIT_MAX_ATTEMPTS: usize = 120;
 const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(560);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub type OpenSettingsCallback =
 type InstalledRead = futures_util::future::Shared<Task<()>>;
 
 struct Snapshot {
+    has_folders: Result<bool, String>,
     counts: Result<HashMap<String, u32>, String>,
     protected: Option<Vec<shisa_core::dbus::AppRow>>,
     refusals: Option<Option<LockRefusalSummary>>,
@@ -47,24 +48,40 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    async fn read(backend: &dyn SettingsBackend, installed: Option<InstalledRead>) -> Self {
-        let (counts, (), protected, refusals) = futures_util::join!(
+    async fn read(backend: &dyn SettingsBackend) -> Self {
+        let (counts, protected, refusals, folders) = futures_util::join!(
             backend.hidden_apps(),
-            async {
-                if let Some(read) = installed {
-                    read.await
-                }
-            },
             backend.list_apps(),
             backend.refusals_since_lock(),
+            backend.has_folders(),
         );
         let agent_missing = counts.is_err() && !backend.agent_status().await.unwrap_or(false);
         Self {
+            has_folders: folders,
             counts,
             protected: protected.ok(),
             refusals: refusals.ok(),
             agent_missing,
         }
+    }
+}
+
+fn protection_status(
+    previous: Option<bool>,
+    protected: Option<&[shisa_core::dbus::AppRow]>,
+    has_folders: &Result<bool, String>,
+    background: bool,
+) -> Option<bool> {
+    let known = match (protected, has_folders) {
+        (Some(rows), Ok(folders)) => Some(!rows.is_empty() || *folders),
+        (Some(rows), Err(_)) if !rows.is_empty() => Some(true),
+        (None, Ok(true)) => Some(true),
+        _ => None,
+    };
+    match known {
+        Some(value) => Some(value),
+        None if background => previous,
+        None => None,
     }
 }
 
@@ -84,6 +101,7 @@ pub struct RestoreView {
     pub busy_lock: bool,
     pub agent_missing: bool,
     pub has_protected: Option<bool>,
+    pub folders_failed: bool,
     pub refusals: Option<LockRefusalSummary>,
     installed_index: Option<HashMap<String, InstalledApp>>,
     installed_next_try: Option<Instant>,
@@ -151,6 +169,7 @@ impl RestoreView {
             busy_lock: false,
             agent_missing: false,
             has_protected: None,
+            folders_failed: false,
             refusals: None,
             installed_index: None,
             installed_next_try: None,
@@ -192,19 +211,19 @@ impl RestoreView {
         self.load(true, window, cx);
     }
 
-    fn fetch_installed(&mut self, cx: &mut Context<Self>) -> Option<InstalledRead> {
+    fn fetch_installed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use futures_util::FutureExt;
         if self
             .installed_next_try
             .is_some_and(|next| cx.background_executor().now() < next)
         {
-            return None;
+            return;
         }
         if self.installed_in_flight.is_none() {
             let backend = self.backend.clone();
-            let read = cx.spawn(async move |this, cx| {
+            let read = cx.spawn_in(window, async move |this, cx| {
                 let result = backend.list_installed().await;
-                let _ = this.update(cx, |view, cx| {
+                let _ = this.update_in(cx, |view, window, cx| {
                     let age = if let Ok(rows) = result {
                         view.installed_index = Some(
                             rows.into_iter()
@@ -214,6 +233,9 @@ impl RestoreView {
                                 })
                                 .collect(),
                         );
+                        view.apply_installed_names();
+                        view.load_row_icons(window.scale_factor(), window, cx);
+                        cx.notify();
                         INSTALLED_AGE
                     } else {
                         INSTALLED_RETRY
@@ -224,7 +246,27 @@ impl RestoreView {
             });
             self.installed_in_flight = Some(read.shared());
         }
-        self.installed_in_flight.clone()
+    }
+
+    fn apply_installed_names(&mut self) {
+        let Some(installed) = self.installed_index.as_ref() else {
+            return;
+        };
+        let selected = self.rows.get(self.selected_index).map(|row| row.id.clone());
+        for row in &mut self.rows {
+            let Some(app) = installed.get(&row.id) else {
+                continue;
+            };
+            row.name = app.name.clone();
+            row.icon = app.icon.clone();
+        }
+        self.rows
+            .sort_by_cached_key(|row| (row.name.to_lowercase(), row.id.clone()));
+        self.selected_index = self
+            .rows
+            .iter()
+            .position(|row| Some(&row.id) == selected.as_ref())
+            .unwrap_or(0);
     }
 
     fn load(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -243,9 +285,9 @@ impl RestoreView {
             }));
         }
         let backend = self.backend.clone();
-        let installed = self.fetch_installed(cx);
+        self.fetch_installed(window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let snapshot = Snapshot::read(backend.as_ref(), installed).await;
+            let snapshot = Snapshot::read(backend.as_ref()).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if background {
                     view.refreshing = false
@@ -289,9 +331,13 @@ impl RestoreView {
         if self.error == t(self.lang, "restore.error.read") {
             self.error.clear()
         }
-        if snapshot.protected.is_some() || !background {
-            self.has_protected = snapshot.protected.as_ref().map(|rows| !rows.is_empty());
-        }
+        self.has_protected = protection_status(
+            self.has_protected,
+            snapshot.protected.as_deref(),
+            &snapshot.has_folders,
+            background,
+        );
+        self.folders_failed = snapshot.has_folders.is_err();
         if snapshot.refusals.is_some() || !background {
             self.refusals = snapshot.refusals.flatten();
         }
@@ -351,27 +397,29 @@ impl RestoreView {
             self.icons.clear();
             self.icon_size = px;
         }
-        let to_load: HashSet<String> = self
-            .rows
-            .iter()
-            .filter(|row| !row.icon.is_empty() && !self.icons.contains_key(&row.icon))
-            .map(|row| row.icon.clone())
-            .collect();
-        for icon_name in to_load {
-            self.icons.insert(icon_name.clone(), None);
-            let backend = self.backend.clone();
-            cx.spawn_in(window, async move |this, cx| {
-                let resolved = backend.icon(icon_name.clone(), px).await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.icon_size != px {
-                        return;
-                    }
-                    view.icons.insert(icon_name, resolved);
-                    cx.notify();
-                });
-            })
-            .detach();
+        let mut names = Vec::new();
+        for row in &self.rows {
+            if row.icon.is_empty() || self.icons.contains_key(&row.icon) {
+                continue;
+            }
+            self.icons.insert(row.icon.clone(), None);
+            names.push(row.icon.clone());
         }
+        if names.is_empty() {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = crate::ui::load_icon_batch(backend, names, px).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.icon_size != px {
+                    return;
+                }
+                view.icons.extend(loaded);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn restore(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,7 +432,7 @@ impl RestoreView {
         self.error.clear();
         cx.notify();
         let backend = self.backend.clone();
-        let installed = self.fetch_installed(cx);
+        self.fetch_installed(window, cx);
         let wait_interval = self.wait_interval;
         cx.spawn_in(window, async move |this, cx| {
             let outcome = backend.restore_hidden(id.clone()).await;
@@ -400,7 +448,7 @@ impl RestoreView {
                     cx.background_executor().timer(wait_interval).await;
                 }
             }
-            let snapshot = Snapshot::read(backend.as_ref(), installed).await;
+            let snapshot = Snapshot::read(backend.as_ref()).await;
             let failed = !confirmed
                 || snapshot
                     .counts
@@ -455,7 +503,7 @@ impl RestoreView {
         self.error.clear();
         cx.notify();
         let backend = self.backend.clone();
-        let installed = self.fetch_installed(cx);
+        self.fetch_installed(window, cx);
         let lang = self.lang;
         let wait_interval = self.wait_interval;
         cx.spawn_in(window, async move |this, cx| {
@@ -471,7 +519,7 @@ impl RestoreView {
                     cx.background_executor().timer(wait_interval).await;
                 }
             }
-            let snapshot = Snapshot::read(backend.as_ref(), installed).await;
+            let snapshot = Snapshot::read(backend.as_ref()).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.apply_snapshot(snapshot, false, window, cx);
                 view.busy_lock = false;
@@ -747,6 +795,35 @@ impl RestoreView {
             );
         }
 
+        if self.folders_failed && !self.rows.is_empty() {
+            container = container.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .mb(px(10.0))
+                    .px(px(11.0))
+                    .py(px(8.0))
+                    .bg(p.amber_soft)
+                    .border_1()
+                    .border_color(p.amber_border)
+                    .text_color(p.fg_2)
+                    .text_size(TEXT_SM)
+                    .child(div().flex_1().min_w_0().child(t(lang, "folder.readError")))
+                    .child(
+                        text_button(
+                            "restore-folder-retry",
+                            t(lang, "folder.retryRead"),
+                            self.busy_lock || self.opening.is_some(),
+                            p,
+                            cx.listener(|view, _, window, cx| view.reload(window, cx)),
+                        )
+                        .test_support(),
+                    ),
+            );
+        }
+
         if self.rows.is_empty() {
             let restored_label = t(lang, "restore.restored");
             let mut blank = div()
@@ -786,6 +863,8 @@ impl RestoreView {
                                 .text_center()
                                 .child(if self.has_protected == Some(false) {
                                     t(lang, "restore.empty.none")
+                                } else if self.folders_failed {
+                                    t(lang, "folder.readError")
                                 } else {
                                     t(lang, "restore.empty.sub")
                                 }),
@@ -803,23 +882,33 @@ impl RestoreView {
                 }
             }
 
-            let mut actions = div()
-                .mt(px(20.0))
-                .flex()
-                .gap(px(8.0))
-                .justify_center()
-                .child(
-                    action_button(
-                        "restore-empty-settings",
-                        t(lang, "restore.openSettings"),
-                        false,
+            let mut actions = div().mt(px(20.0)).flex().gap(px(8.0)).justify_center();
+            if self.folders_failed {
+                actions = actions.child(
+                    text_button(
+                        "restore-folder-retry",
+                        t(lang, "folder.retryRead"),
+                        self.busy_lock || self.opening.is_some(),
                         p,
-                        cx.listener(|view, _, window, cx| view.open_settings(window, cx)),
+                        cx.listener(|view, _, window, cx| view.reload(window, cx)),
                     )
                     .h(px(30.0))
-                    .px(px(12.0))
-                    .text_color(p.fg),
+                    .px(px(10.0))
+                    .test_support(),
                 );
+            }
+            actions = actions.child(
+                action_button(
+                    "restore-empty-settings",
+                    t(lang, "restore.openSettings"),
+                    false,
+                    p,
+                    cx.listener(|view, _, window, cx| view.open_settings(window, cx)),
+                )
+                .h(px(30.0))
+                .px(px(12.0))
+                .text_color(p.fg),
+            );
             if self.has_protected != Some(false) {
                 let lock_disabled = self.busy_lock || self.has_protected != Some(true);
                 actions = actions.child(
@@ -1008,6 +1097,7 @@ impl Render for RestoreView {
                         error_text,
                         true,
                         t(lang, "common.close"),
+                        None,
                         px(16.0),
                         p,
                         cx.listener(|view, _, _, cx| {

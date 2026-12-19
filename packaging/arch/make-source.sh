@@ -16,7 +16,7 @@ git -C "$repo" rev-parse --verify --quiet "refs/tags/v$version" >/dev/null || {
     exit 1
 }
 
-# All four binaries inherit the version from the tagged workspace.
+# All binaries inherit the version from the tagged workspace.
 check_version() {
     found=$(git -C "$repo" show "v$version:$1" 2>/dev/null | sed -n "$2")
     if [ "$found" != "$version" ]; then

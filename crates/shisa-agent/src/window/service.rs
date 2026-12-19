@@ -54,6 +54,14 @@ impl WindowService {
         self.events.hidden_apps()
     }
 
+    async fn notifications_status(&self) -> zbus::fdo::Result<String> {
+        status_off_executor(crate::notifications::status_toml).await
+    }
+
+    async fn recent_files_status(&self) -> zbus::fdo::Result<String> {
+        status_off_executor(crate::recent_files::status_toml).await
+    }
+
     fn restore_window(&self, app: String) -> zbus::fdo::Result<()> {
         self.actions.queue_restore(app).map_err(action_error)
     }
@@ -66,6 +74,16 @@ impl WindowService {
             .map_err(action_error)?;
         wait.await
             .map_err(|_| zbus::fdo::Error::Failed("window check dropped".into()))
+    }
+
+    async fn lock_all(&self) -> zbus::fdo::Result<LockReport> {
+        let (reply, wait) = oneshot::channel();
+        self.actions
+            .send(Action::LockAllWithReply(reply))
+            .map_err(action_error)?;
+        wait.await
+            .map_err(|_| zbus::fdo::Error::Failed("lock result dropped".into()))?
+            .map_err(zbus::fdo::Error::Failed)
     }
 
     fn window_state(&self) -> String {
@@ -224,6 +242,18 @@ fn action_error(error: &str) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(error.to_owned())
 }
 
+/// Status reads open and lock user state files, so keep them off the executor
+/// that serves KWin's window reports.
+async fn status_off_executor(read: fn() -> std::io::Result<String>) -> zbus::fdo::Result<String> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    rx.await
+        .map_err(|_| zbus::fdo::Error::Failed("status read dropped".into()))?
+        .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +319,52 @@ mod tests {
                 .unwrap(),
             counts
         );
+    }
+
+    #[test]
+    fn lock_all_waits_for_the_action_loop_result() {
+        let mut bus = PrivateBus(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address", "--address"])
+                .arg(format!("unix:tmpdir={}", std::env::temp_dir().display()))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_string();
+        let connect = || {
+            Builder::address(address.as_str())
+                .unwrap()
+                .method_timeout(Duration::from_secs(3))
+        };
+        let (events, actions, requests) = super::super::tests::events_with_actions(Arc::default());
+        let service = WindowService {
+            events: Arc::new(events),
+            actions,
+            ready: Arc::default(),
+        };
+        let _service = serve(connect(), service).unwrap().build().unwrap();
+        let caller = std::thread::spawn(move || {
+            let connection = Builder::address(address.as_str())
+                .unwrap()
+                .method_timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let proxy =
+                Proxy::new(&connection, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).unwrap();
+            proxy.call::<_, _, LockReport>("LockAll", &())
+        });
+        let Action::LockAllWithReply(reply) =
+            requests.recv_timeout(Duration::from_secs(3)).unwrap()
+        else {
+            panic!("LockAll must ask the action loop to perform the lock");
+        };
+        let report = (0, 3, 1, 1, Vec::new());
+        reply.send(Ok(report.clone())).unwrap();
+        assert_eq!(caller.join().unwrap().unwrap(), report);
     }
 }

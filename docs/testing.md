@@ -15,6 +15,7 @@
 
 These are the checks the matrix does not cover. A green cell is not a full verification of the mechanism.
 
+- **Installed folder protection.** Verify the packaged helper under systemd, the Dolphin menu, real KDE polkit prompts, screen locking and recovery after a host reboot. The isolated mount test uses Btrfs locally. Other supported filesystems still need live coverage.
 - **No real machine without KWin.** The CLI, agent, and settings tests cover the result for a desktop without KWin's scripting interface. The live result that says there is no window layer has not been seen.
 - **Canceled Portable launch.** After a canceled WeChat authentication, Portable kept its controller and bwrap children alive with no `/opt/wechat/wechat` process. A retry would connect to that empty sandbox and not exec the target again, so Shisa would see no new event. The daemon now sends `LaunchRefused` to the agent, which calls `top.kimiblock.Portable.Controller.Stop`. The daemon signal path has a private-bus test, the agent's body decoding has a unit test, and a private session-bus test serves a fake controller and verifies the `Stop` call. The live run confirmed the end-to-end cleanup on 0.1.13-1.1 on 2026-12-04. The full path still has no automated test, and a missing agent leaves the sandbox for the user to stop.
 - **Portable inside the sandbox.** The resolver tests and a run against the installed Portable configs cover target selection. The absolute target was exercised live through WeChat. An isolated read-only overlay placed the app-private `bin` layer above the host `/usr/bin` and matched the fanotify event to the registered file identity. A temporary app on the real Portable user service also reached the protected private-layer executable and was denied or run according to the authentication result. The latest installed chat apps were left for live verification. No live window has reported a short app_id that the window alias must translate.
@@ -31,8 +32,9 @@ These are the checks the matrix does not cover. A green cell is not a full verif
 - **Tray menu changes.** The new Restore windows item and the disabled lock labels are covered by `shisa-agent` tests. The live right-click menu was opened on 2026-12-04 and held the three expected items with the lock action enabled. A disabled lock label was not exercised live.
 - **Tray ticket poll.** `a_ticket_poll_counts_hidden_and_total_tickets` covers the decision table, but no automated test runs the two-second loop against a live agent. The live tooltip's unconfirmed branch was not exercised.
 - **Package postinstall D-Bus reload.** The warning branch was exercised with a fake `systemctl`. A real upgrade where an active bus refuses a reload was not run.
-- **Notification hiding.** Removing the package leaves user files alone. Use **Undo changes** in General before uninstalling. Fedora's `kf6-kconfig` and Debian 13's `libkf6config-bin` provide the editor. The package hooks and live desktop behavior still need verification on Fedora and Debian. The Arch Plasma session confirmed live `ShowInHistory` filtering, all three notification modes, and Undo changes on 2026-12-04.
+- **Notification hiding.** Removing the package leaves user files alone. Use **Undo changes** in Extensions before uninstalling. Fedora's `kf6-kconfig` and Debian 13's `libkf6config-bin` provide the editor. The package hooks and live desktop behavior still need verification on Fedora and Debian. The Arch Plasma session confirmed live `ShowInHistory` filtering, all three notification modes, and Undo changes on 2026-12-04.
 - **Restore close timing.** `restore_closes_only_after_confirming_the_last_window` checks the confirmation and the 560 ms close using a simulated clock. Live timing still needs verification.
+- **Recent files and locations.** Config patching, journal, restore, conflict handling, and the settings controls are covered by unit tests. A live Plasma 6.8.4 session on 2026-12-19 verified the effective fields, KRecentDocument, ActivityManager recording, KIO recent files and locations, and GTK 3 and GTK 4 settings under Wayland and X11. KRunner's recent-documents UI and Fedora and Debian checks have not been exercised live.
 
 ## Simulating an app's notification
 
@@ -53,6 +55,28 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 ## Verification log
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
+
+### 2026-12-19 — File changes card includes recent files
+
+- `shisa-agent recent-files status --format=toml` reports saved configuration files and GSettings presence without creating the journal directory. The settings card lists both notification hiding and recent files and locations, searches their paths, and Undo disables both features and restores their saved fields.
+- `cargo test -p shisa-agent` passed 123 tests with one ignored. `cargo test -p shisa-settings` passed 67 tests with the renderer test ignored. `cargo clippy -p shisa-agent -p shisa-settings --all-targets --locked -- -D warnings` and `bash tests/meta.sh` passed.
+- Not run: a live settings window, a real polkit prompt, and a package removal on Fedora or Debian.
+
+### 2026-12-19 — Recent files and locations
+
+- Verified in a live KDE Plasma 6.8.4 Wayland session on Arch with a private system bus serving the daemon reply and the built agent's `recent-files sync` changing the real user configuration. All backed-up configuration files and the activity database were restored after the run.
+- Enabled: the agent wrote `kdeglobals` `UseRecent=false`, `kactivitymanagerd-pluginsrc` `what-to-remember=2`, `krunnerrc` `krunner_recentdocumentsEnabled=false`, both GTK `settings.ini` keys, and `gsettings` `org.gnome.desktop.privacy remember-recent-files false`, recording originals under `$XDG_STATE_HOME/shisa/recent-files`. New ActivityManager `ResourceEvent` calls for a test file and directory changed no database rows, KRecentDocument made no xbel access, and GTK 3 and GTK 4 probes reported `gtk-recent-files-enabled=0` under Wayland and X11. KIO `recentlyused:/files` and `recentlyused:/locations`, and KFileWidget dialogs, kept existing records and omitted the new ones.
+- Disabled: all fields were restored and `remember-recent-files` returned to true. New file and directory resource events appeared in `ResourceEvent` and KIO `recentlyused:/files` and `recentlyused:/locations`. The user's pre-existing immutable mode `000` `recently-used.xbel` was left untouched, so KRecentDocument's restored write attempt still failed with `EACCES`.
+- Corrections found during verification: `kactivitymanagerdrc` `org.kde.ActivityManager.ResourceScoringEnabled=false` does not stop recording in kactivitymanagerd 6.8.4; the effective switch is `kactivitymanagerd-pluginsrc` `Plugin-org.kde.ActivityManager.Resources.Scoring` `what-to-remember=2`. GTK Wayland apps take `gtk-recent-files-enabled` from GSettings `org.gnome.desktop.privacy remember-recent-files` (GTK 3 directly and GTK 4 through the settings portal), which overrides `settings.ini`. KConfig notifications need the D-Bus-sanitized path `/kactivitymanagerd_pluginsrc`.
+- Not run: KRunner's recent-documents UI, Fedora and Debian sessions, and the settings window with a real polkit prompt.
+
+### 2026-12-18 — Folder protection
+
+- The worktree helper ran on Btrfs with a synthetic home, separate service and user IDs, private runtime and state directories, and an isolated mount namespace. A second run applied a libseccomp filter based on the service's syscall allowlist. Neither run used the host service manager.
+- New opens and directory listings failed with `EACCES` while locked. A pre-existing descriptor remained readable. Shared and slave mount namespaces received lock and unlock changes. An existing private namespace retained access. File SHA-256 and metadata matched after release.
+- Concurrent locks, crash recovery, a clean restart, partial failure, path replacement and a foreign mount were exercised. Renaming a parent initially left a cover mounted at shutdown. The corrected helper released the moved cover and preserved a foreign mount at the old path.
+- In 100 warm iterations through the helper socket, median lock and unlock times were 0.026 and 0.027 ms for one 4 MiB file, and 0.025 and 0.026 ms for 10,000 sparse 1 GiB files. These local measurements exclude polkit, desktop latency and bulk video I/O.
+- The Rust workspace reported 436 passes. The three opt-in tests passed separately with private MPRIS and virtual KWin sessions and headless GPUI rendering. The settings backend was mocked. Both window sizes showed the folder controls and access limits. The 48 KWin script tests, 97 metadata checks and 114 coverage entries passed.
 
 ### 2026-12-12 — 0.1.15 release
 
@@ -786,6 +810,17 @@ The owner-check tests in `crates/shisad/tests/config_owner.rs` cannot create roo
 
 `shisa-agent`'s test `the_manager_supplies_wayland_display_when_the_agent_lacks_it` needs a live systemd user manager that exports `WAYLAND_DISPLAY`. It skips itself in containers and CI, which have no user manager, so verify that path in a desktop session with `env -u WAYLAND_DISPLAY -u DISPLAY cargo test -p shisa-agent manager`.
 
+### Isolated folder mounts
+
+Run [the folder test](../tests/folders.sh) as a regular user with user namespaces, subordinate UID and GID ranges, `newuidmap`, `newgidmap`, `unshare`, `setpriv`, Bubblewrap and `socat`. Use a scratch directory on a [supported local filesystem](subsystems/folder-protection.md#registration-and-access).
+
+```sh
+cargo build --locked -p shisad --bin shisa-folders
+tests/folders.sh
+```
+
+The script accepts an optional helper binary path. It maps a disposable directory to `/home/test` and supplies private account, runtime and state files. It sends requests directly to the helper, checks access as UID 1000 and verifies cleanup after a parent rename, restart and unrelated mount. The test does not require sudo or an installed service.
+
 ### Privileged daemon scripts
 
 After changing `shisad`, also run `tests/gate.sh`, `tests/auth.sh`, and `tests/settings.sh`. Build the release binaries with `cargo build --release` first. All three scripts require sudo, so obtain approval before running them. Use a time limit for the test daemon, use `tests/fake-polkit`, and mark only temporary files. `gate.sh` and `settings.sh` also mark `/usr/bin/kwrite`, and only `gate.sh` launches it. `auth.sh` uses temporary files only. Keep the user's open browser, terminal, and shell outside the test and keep real passwords out of scripts. Report which fanotify and polkit paths the tests exercised.
@@ -797,7 +832,7 @@ After changing `shisad`, also run `tests/gate.sh`, `tests/auth.sh`, and `tests/s
 3. To exercise a failed journal write, create a directory at `$XDG_RUNTIME_DIR/shisa/window-snapshots.tmp`, lock a protected app, and verify that its window still hides while `window-snapshots.json` keeps its previous content. Remove the directory, unlock, and verify that the window returns with the state it had before the lock.
 4. Open a file dialog through the portal, for example with `GTK_USE_PORTAL=1 chromium` and Ctrl+O. Lock the app and verify that the app window hides while the `xdg-desktop-portal-kde` dialog stays visible and is not counted by the window check. This is the documented cross-process behavior, not a failure.
 5. For live desktop checks, follow the [Arch packaging guide](packaging.md). Verify tray interaction, authentication cancellation, restoration of the original window and unsaved content, foreground activation, taskbar, and Overview as relevant. Real Wayland window clicks require manual input because xdotool cannot inject them.
-6. Close both the settings window and the restore panel before opening a different build. Otherwise the existing instance handles the activation request.
+6. Close both the settings window and the restore panel, and stop any resident `shisa-settings` process, before opening a different build. Otherwise the existing instance handles the activation request.
 7. After replacing a tray icon under the same name, restart `plasma-plasmashell.service` so Plasma drops its cached pixmaps. The agent does not need a restart unless its binary changed.
 8. Lock two protected apps with open windows, then restore one with a nonzero grace period. Check that the ring turns amber while the other app stays hidden and asks for the password. When the restored app's ticket expires, check that the ring returns to blue.
 
@@ -821,6 +856,7 @@ CI runs all three weekly and on demand (`.github/workflows/fuzz.yml`). See [fuzz
 
 ## Subsystem references
 
+- [Folder protection and mount recovery](subsystems/folder-protection.md#verification)
 - Launch gating, tickets, and protected path resolution: [launch-gate.md](subsystems/launch-gate.md#verification)
 - Authentication, polkit actions, and PAM: [authentication.md](subsystems/authentication.md#verification)
 - KWin script, lock result, tray, and restore panel: [window-management.md](subsystems/window-management.md#implementation-and-verification)

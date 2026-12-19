@@ -25,6 +25,7 @@ fn tray(ticketed: Option<TicketCounts>) -> Mutex<TrayState> {
     let (tx, _requests) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
     Mutex::new(TrayState {
         protected_count: 1,
+        has_folders: false,
         hidden_windows: Default::default(),
         ticketed,
         last_lock: None,
@@ -101,6 +102,10 @@ impl FakeDaemon {
 }
 
 impl DaemonReads for FakeDaemon {
+    fn has_folders(&self) -> zbus::Result<bool> {
+        Ok(false)
+    }
+
     fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
         let answer = self.apps.lock().unwrap().clone();
         let pause = self.pause.lock().unwrap().take();

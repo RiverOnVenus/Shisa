@@ -46,6 +46,7 @@ pub enum Event {
         id: u64,
         uid: u32,
         app: String,
+        action: &'static str,
         sender: String,
         /// The lock generations this request started under.
         revocation: (u64, u64),

@@ -430,6 +430,12 @@ fn print_toml(value: &impl Serialize) -> io::Result<()> {
     io::stdout().write_all(text.as_bytes())
 }
 
+pub(crate) fn status_toml() -> io::Result<String> {
+    let recovery = Recovery::for_user()?;
+    let status = recovery.status()?;
+    toml::to_string(&status).map_err(io::Error::other)
+}
+
 pub fn command(args: &[String]) -> io::Result<()> {
     let Some((action, options)) = args.split_first() else {
         return Err(usage());

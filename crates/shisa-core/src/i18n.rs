@@ -9,7 +9,7 @@
 use crate::dbus::{
     FaillockRow, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LockReport, lock_status,
 };
-use crate::desktop::{Env, display_name};
+use crate::desktop::{Env, display_names};
 use crate::files::{WriteDurability, write_atomic};
 use serde::Deserialize;
 use std::fs;
@@ -223,6 +223,42 @@ pub fn error_text(text: &str, language: Language) -> String {
 /// be absolute" are separate conditions but both name an absolute path).
 const ERROR_TEXT: &[(&str, &str)] = &[
     (
+        "folder registered but lock failed",
+        "文件夹已登记，锁定失败。请检查文件夹状态。",
+    ),
+    (
+        "lock-all failed for",
+        "有文件夹未能锁定，请检查文件夹状态。",
+    ),
+    (
+        "folder cover still mounted",
+        "文件夹仍被挂载。请恢复原父目录路径或重启后再取消保护。",
+    ),
+    (
+        "folder service:",
+        "文件夹服务无响应。请检查 shisa-folders 服务。",
+    ),
+    (
+        "folder already protected or overlapping",
+        "文件夹已受保护，或与已有的保护路径重叠。",
+    ),
+    ("folder is not protected", "此文件夹未受保护。"),
+    (
+        "choose a folder inside",
+        "请选择主目录或自有挂载点内的文件夹。",
+    ),
+    (
+        "unsupported folder filesystem",
+        "文件夹所在的文件系统暂不受支持。",
+    ),
+    ("folder identity changed", "原文件夹已更换，请重新登记。"),
+    ("folder belongs to another account", "目录属于其他用户。"),
+    ("folder is a mount point", "此文件夹是挂载点。"),
+    ("nested mount in folder path", "路径中包含其他挂载点。"),
+    ("unrelated mount at folder path", "此路径已被其他挂载占用。"),
+    ("invalid folder path", "文件夹路径无效。"),
+    ("too many protected folders", "受保护的文件夹数量已达上限。"),
+    (
         "too many pending authentication requests",
         "还有一个认证没有结束，完成或取消后再试。",
     ),
@@ -314,46 +350,48 @@ const ERROR_TEXT: &[(&str, &str)] = &[
 ];
 
 /// Format the window result for the CLI, tray and settings windows.
+/// Risky outcomes lead with what remained visible or unconfirmed rather than
+/// starting with a reassurance.
 pub fn lock_report_text(report: &LockReport, language: Language) -> String {
     let (_, _, matched, hidden, missed) = report;
     match (lock_status(report), language) {
-        (LOCK_NO_LAYER, Language::ZhCn) => "已锁定，本桌面没有窗口层，未能隐藏窗口".into(),
+        (LOCK_NO_LAYER, Language::ZhCn) => "此桌面无法隐藏窗口。已收回免密权限。".into(),
         (LOCK_NO_LAYER, Language::En) => {
-            "Lock applied. This desktop has no window layer, so windows were not hidden".into()
+            "This desktop cannot hide windows. Revoked saved authorization.".into()
         }
         (LOCK_CONFIRMED, Language::ZhCn) if *matched == 0 => {
-            "已锁定，当前桌面没有匹配的受保护窗口".into()
+            "已锁定。当前桌面未找到受保护的窗口。".into()
         }
         (LOCK_CONFIRMED, Language::En) if *matched == 0 => {
-            "Lock applied. No protected window matched on this desktop".into()
+            "Locked. No protected windows found on this desktop.".into()
         }
-        (status @ (LOCK_CONFIRMED | LOCK_PARTIAL), Language::ZhCn) => {
-            let mut summary = format!("已锁定，已隐藏 {hidden}/{matched} 个受保护窗口");
-            if status == LOCK_PARTIAL {
-                summary.push_str("，未确认：");
-                summary.push_str(&missed_names(missed, language, &Env::current()));
-            }
-            summary
+        (LOCK_CONFIRMED, Language::ZhCn) => format!("已锁定。已隐藏 {hidden} 个窗口。"),
+        (LOCK_CONFIRMED, Language::En) => {
+            let noun = if *hidden == 1 { "window" } else { "windows" };
+            format!("Locked. Hid {hidden} {noun}.")
         }
-        (status @ (LOCK_CONFIRMED | LOCK_PARTIAL), Language::En) => {
+        (LOCK_PARTIAL, Language::ZhCn) => {
+            let names = missed_names(missed, language, &Env::current());
+            format!("{names} 的窗口仍可见。已隐藏 {hidden}/{matched} 个窗口。已收回免密权限。")
+        }
+        (LOCK_PARTIAL, Language::En) => {
+            let names = missed_names(missed, language, &Env::current());
             let noun = if *matched == 1 { "window" } else { "windows" };
-            let mut summary = format!("Lock applied. Hid {hidden} of {matched} protected {noun}");
-            if status == LOCK_PARTIAL {
-                summary.push_str(". Not confirmed: ");
-                summary.push_str(&missed_names(missed, language, &Env::current()));
-            }
-            summary
+            format!(
+                "Windows still visible: {names}. Hid {hidden} of {matched} {noun}. Revoked saved authorization."
+            )
         }
-        (_, Language::ZhCn) => "已锁定，窗口状态未确认".into(),
-        (_, Language::En) => "Lock applied, but the window state was not confirmed".into(),
+        (_, Language::ZhCn) => "无法确认窗口是否已隐藏。交出电脑前请检查桌面。".into(),
+        (_, Language::En) => {
+            "Could not confirm whether windows were hidden. Check your desktop before lending this computer."
+                .into()
+        }
     }
 }
 
 fn missed_names(missed: &[(String, u32)], language: Language, env: &Env) -> String {
-    let mut names: Vec<String> = missed
-        .iter()
-        .map(|(app, _)| display_name(app, env))
-        .collect();
+    let ids: Vec<String> = missed.iter().map(|(app, _)| app.clone()).collect();
+    let mut names = display_names(&ids, env);
     names.sort();
     names.dedup();
     let (shown, remaining) = names.split_at(names.len().min(3));
@@ -721,6 +759,65 @@ mod tests {
         assert_eq!(
             faillock_remaining_text(1, Language::En),
             "about 1 second remaining"
+        );
+    }
+
+    #[test]
+    fn lock_report_text_leads_with_risk_on_incomplete_outcomes() {
+        use crate::dbus::{LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED};
+
+        let partial = (
+            LOCK_PARTIAL,
+            1,
+            3,
+            2,
+            vec![("shisa.test.missing".to_string(), 1)],
+        );
+        let zh_partial = lock_report_text(&partial, Language::ZhCn);
+        assert!(zh_partial.starts_with("shisa.test.missing 的窗口仍可见。"));
+        assert!(zh_partial.contains("已隐藏 2/3 个窗口"));
+        assert!(zh_partial.contains("已收回免密权限"));
+
+        let en_partial = lock_report_text(&partial, Language::En);
+        assert!(en_partial.starts_with("Windows still visible: shisa.test.missing."));
+        assert!(en_partial.contains("Hid 2 of 3 windows."));
+        assert!(en_partial.contains("Revoked saved authorization."));
+
+        let unconfirmed = (LOCK_UNCONFIRMED, 1, 0, 0, Vec::new());
+        assert_eq!(
+            lock_report_text(&unconfirmed, Language::ZhCn),
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
+        );
+        assert_eq!(
+            lock_report_text(&unconfirmed, Language::En),
+            "Could not confirm whether windows were hidden. Check your desktop before lending this computer."
+        );
+
+        let no_layer = (LOCK_NO_LAYER, 0, 0, 0, Vec::new());
+        assert_eq!(
+            lock_report_text(&no_layer, Language::ZhCn),
+            "此桌面无法隐藏窗口。已收回免密权限。"
+        );
+        assert_eq!(
+            lock_report_text(&no_layer, Language::En),
+            "This desktop cannot hide windows. Revoked saved authorization."
+        );
+
+        assert_eq!(
+            lock_report_text(&(LOCK_CONFIRMED, 1, 2, 2, Vec::new()), Language::ZhCn),
+            "已锁定。已隐藏 2 个窗口。"
+        );
+        assert_eq!(
+            lock_report_text(&(LOCK_CONFIRMED, 1, 1, 1, Vec::new()), Language::En),
+            "Locked. Hid 1 window."
+        );
+        assert_eq!(
+            lock_report_text(&(LOCK_CONFIRMED, 1, 0, 0, Vec::new()), Language::ZhCn),
+            "已锁定。当前桌面未找到受保护的窗口。"
+        );
+        assert_eq!(
+            lock_report_text(&(LOCK_CONFIRMED, 1, 0, 0, Vec::new()), Language::En),
+            "Locked. No protected windows found on this desktop."
         );
     }
 }

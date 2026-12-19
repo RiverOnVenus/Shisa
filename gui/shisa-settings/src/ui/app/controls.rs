@@ -118,6 +118,16 @@ impl SettingsView {
         cx.notify();
     }
 
+    pub(super) fn close_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.hint.take() {
+            self.pinned = false;
+            if let Some(focus) = self.help_focus.get(id) {
+                focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn help(
         &self,
         id: &'static str,
@@ -126,12 +136,21 @@ impl SettingsView {
     ) -> Stateful<Div> {
         let active = self.hint == Some(id);
         let lines = keys.iter().map(|key| t(self.lang, key)).collect();
+        let focus = self
+            .help_focus
+            .get(id)
+            .expect("help id registered in SettingsView::help_focus");
+        let bounds_map = self.help_bounds.clone();
         help_popover(
             id,
             active,
             lines,
+            focus,
             palette(cx),
-            cx.listener(move |view, _, _, cx| {
+            cx.listener(move |view, _, window, cx| {
+                if let Some(focus) = view.help_focus.get(id) {
+                    focus.focus(window, cx);
+                }
                 if view.pinned && view.hint == Some(id) {
                     view.hide_hint(cx)
                 } else {
@@ -146,6 +165,9 @@ impl SettingsView {
                     cx.notify();
                 }
             }),
+            move |bounds, _, _| {
+                bounds_map.borrow_mut().insert(id, bounds);
+            },
         )
         .when(active, |element| {
             element.on_mouse_down_out(cx.listener(|view, _, _, cx| view.hide_hint(cx)))
@@ -177,6 +199,7 @@ impl SettingsView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let colors = palette(cx);
         let (seconds, custom, field) = if global {
             (
                 self.global.as_ref().unwrap().grace,
@@ -186,6 +209,20 @@ impl SettingsView {
         } else {
             (self.config.grace, self.custom_grace, &self.grace)
         };
+        let pending = if global {
+            self.pending_global()
+                .and_then(|pending| match pending.control {
+                    PendingControl::DefaultGrace(value) => Some((value, pending)),
+                    _ => None,
+                })
+        } else {
+            self.pending_for_app()
+                .and_then(|pending| match pending.control {
+                    PendingControl::Grace(value) => Some((value, pending)),
+                    _ => None,
+                })
+        };
+        let pending_option = pending.map(|(value, _)| is_preset(value).then_some(value));
         let mut options: Vec<_> = grace_presets(self.lang)
             .into_iter()
             .map(|(value, label)| (Some(value), label))
@@ -196,9 +233,11 @@ impl SettingsView {
                 "grace",
                 options,
                 Some((!custom).then_some(seconds)),
+                pending_option,
+                self.busy,
                 false,
                 false,
-                palette(cx),
+                colors,
                 cx.listener(move |view, value: &Option<u64>, window, cx| {
                     if view.busy {
                         return;
@@ -226,6 +265,13 @@ impl SettingsView {
             ))
             .when(custom, |row| {
                 row.child(self.number(field, "common.seconds", window, cx))
+            })
+            .when_some(pending, |row, (_, pending)| {
+                row.child(inline_progress(
+                    "saving-indicator",
+                    self.pending_status(pending),
+                    colors,
+                ))
             })
     }
 

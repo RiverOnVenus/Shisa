@@ -17,6 +17,8 @@ optdepends=(
     'kconfig: hide the notifications of locked apps (kwriteconfig6)'
 )
 install=shisa.install
+# wayland-backend's C log shim fails to link from GCC LTO objects under rust-lld.
+options=('!lto')
 # The release tarball is built by make-source.sh from tag v$pkgver.
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 # prepare-build.sh or release.sh fills this from the source archive.
@@ -49,11 +51,14 @@ package() {
     cd "$pkgname-$pkgver" || return 1
 
     install -Dm755 target/release/shisad "${pkgdir:?}/usr/bin/shisad"
+    install -Dm755 target/release/shisa-folders "$pkgdir/usr/bin/shisa-folders"
     install -Dm755 target/release/shisa "$pkgdir/usr/bin/shisa"
     install -Dm755 target/release/shisa-agent "$pkgdir/usr/bin/shisa-agent"
     install -Dm755 target/release/shisa-settings "$pkgdir/usr/bin/shisa-settings"
 
     install -Dm644 data/shisad.service "$pkgdir/usr/lib/systemd/system/shisad.service"
+    install -Dm644 data/shisa-folders.service "$pkgdir/usr/lib/systemd/system/shisa-folders.service"
+    install -Dm644 data/shisa-folder.servicemenu "$pkgdir/usr/share/kio/servicemenus/shisa-folder.desktop"
     install -Dm644 data/shisa-agent.service "$pkgdir/usr/lib/systemd/user/shisa-agent.service"
 
     install -Dm644 data/io.github.RiverOnVenus.Shisa.policy \

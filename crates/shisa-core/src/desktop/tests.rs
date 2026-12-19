@@ -285,6 +285,14 @@ fn the_manager_environment_comes_from_the_account_manager() {
 }
 
 #[test]
+fn the_cgroup_manager_lookup_matches_the_process_scan() {
+    let uid = unsafe { libc::getuid() };
+    if let Some(vars) = session_env_cgroup(uid) {
+        assert_eq!(Some(vars), session_env_proc(uid));
+    }
+}
+
+#[test]
 fn shells_and_own_programs_are_unsuitable() {
     assert!(unsuitable(Path::new("/usr/bin/bash")).is_some());
     assert!(unsuitable(Path::new("/usr/bin/python3.13")).is_some());
@@ -856,6 +864,88 @@ fn portable_entries_do_not_share_the_runtime_binary() {
             resolved.notes
         );
     }
+}
+
+#[test]
+fn desktop_stamps_notice_directory_changes() {
+    let fx = fixture("stamp");
+    let stamp = DesktopStamp::capture(&fx.env);
+    assert!(stamp.matches());
+    app(
+        &fx,
+        "one",
+        "[Desktop Entry]\nType=Application\nName=One\nExec=one\n",
+    );
+    assert!(!stamp.matches());
+    let stamp = DesktopStamp::capture(&fx.env);
+    let nested = fx.env.data_dirs[0].join("applications/sub");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(!stamp.matches());
+    let stamp = DesktopStamp::capture(&fx.env);
+    assert!(stamp.matches());
+    fs::write(nested.join("two.desktop"), "[Desktop Entry]\n").unwrap();
+    assert!(!stamp.matches());
+}
+
+#[test]
+fn cached_file_facts_follow_metadata_changes() {
+    let fx = fixture("facts-cache");
+    let wanted = vec!["one".to_string()];
+    let mut cache = FileFactsCache::default();
+    app(
+        &fx,
+        "one",
+        "[Desktop Entry]\nName=One\nExec=one\nStartupWMClass=first\n",
+    );
+    assert_eq!(
+        cache.window_aliases(&wanted, &fx.env),
+        vec![("first".into(), "one".into())]
+    );
+    app(
+        &fx,
+        "one",
+        "[Desktop Entry]\nName=One\nExec=one\nStartupWMClass=second\n",
+    );
+    assert_eq!(
+        cache.window_aliases(&wanted, &fx.env),
+        vec![("second".into(), "one".into())]
+    );
+    app(
+        &fx,
+        "two",
+        "[Desktop Entry]\nName=Two\nExec=two\nStartupWMClass=second\n",
+    );
+    assert!(cache.window_aliases(&wanted, &fx.env).is_empty());
+}
+
+#[test]
+fn display_names_resolve_several_ids() {
+    let fx = fixture("display-names");
+    app(
+        &fx,
+        "one",
+        "[Desktop Entry]\nType=Application\nName=One\nExec=one\n",
+    );
+    app(
+        &fx,
+        "two",
+        "[Desktop Entry]\nType=Application\nName=Two\\sApp\nExec=two\n",
+    );
+    app(
+        &fx,
+        "hidden",
+        "[Desktop Entry]\nType=Application\nHidden=true\nName=Hidden\nExec=hidden\n",
+    );
+    let ids = vec![
+        "one".to_string(),
+        "missing".to_string(),
+        "hidden".to_string(),
+        "two".to_string(),
+    ];
+    assert_eq!(
+        display_names(&ids, &fx.env),
+        vec!["One", "missing", "hidden", "Two App"]
+    );
 }
 
 #[test]

@@ -53,6 +53,8 @@ pub struct UserPolicy {
     pub clear_on_lock: bool,
     /// Clear the current clipboard and Klipper history after a global lock.
     pub clear_clipboard_on_lock: bool,
+    /// Stop KDE and GTK from recording recent files and locations.
+    pub disable_recent_files: bool,
     pub apps: Vec<AppPolicy>,
 }
 
@@ -76,6 +78,7 @@ pub enum Change {
     Paths(Vec<PathBuf>),
     ClearOnLock(bool),
     ClearClipboardOnLock(bool),
+    DisableRecentFiles(bool),
     PromptTimeout(u64),
     /// Unfocus relock delay of one app, zero turns it off.
     Relock(u64),
@@ -264,11 +267,30 @@ impl State {
 
     /// Replace the policy and forget state of apps that are no longer in it.
     pub fn set_policy(&mut self, policy: Policy) {
-        self.policy = policy;
+        let _ = self.install_policy(policy);
+    }
+
+    /// Replace the policy and return tickets removed because the app's
+    /// effective grace period changed.
+    pub fn install_policy(&mut self, policy: Policy) -> Vec<(u32, String)> {
+        let previous = std::mem::replace(&mut self.policy, policy);
         self.rebuild_indexes();
         let policy = &self.policy;
+        let mut revoked = Vec::new();
         self.tickets.retain(|uid, apps| {
-            apps.retain(|id, _| policy.app(*uid, id).is_some());
+            apps.retain(|id, _| {
+                let Some(app) = policy.app(*uid, id) else {
+                    return false;
+                };
+                if previous
+                    .app(*uid, id)
+                    .is_some_and(|old| old.grace == app.grace)
+                {
+                    return true;
+                }
+                revoked.push((*uid, id.clone()));
+                false
+            });
             !apps.is_empty()
         });
         self.instances.retain(|uid, apps| {
@@ -281,6 +303,7 @@ impl State {
             apps.retain(|app| policy.app(*uid, app).is_some());
             !apps.is_empty()
         });
+        revoked
     }
 
     /// Build the file and app-id indexes from the installed policy.
@@ -473,6 +496,15 @@ impl State {
             .users
             .get(&uid)
             .is_some_and(|user| user.clear_clipboard_on_lock)
+    }
+
+    /// Whether recent files and locations recording is disabled. A user
+    /// without a config file gets the off default.
+    pub fn disable_recent_files(&self, uid: u32) -> bool {
+        self.policy
+            .users
+            .get(&uid)
+            .is_some_and(|user| user.disable_recent_files)
     }
 
     pub fn set_session_start(&mut self, uid: u32, start: Instant) {
@@ -1080,6 +1112,7 @@ mod tests {
             global_grace: Duration::from_secs(120),
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             apps: vec![
                 app("app", 300, &[APP_BIN, APP_ALT]),
                 app("once", 0, &[FileId { dev: 1, ino: 30 }]),
@@ -1474,6 +1507,7 @@ mod tests {
                 global_grace: Duration::from_secs(120),
                 clear_on_lock: true,
                 clear_clipboard_on_lock: false,
+                disable_recent_files: false,
                 apps: vec![app("other", 300, &[FileId { dev: 2, ino: 1 }])],
             },
         );
@@ -1615,6 +1649,47 @@ mod tests {
     }
 
     #[test]
+    fn reloading_a_changed_grace_drops_the_ticket_and_keeps_the_window() {
+        let mut state = state();
+        let now = Instant::now();
+        state.grant(UID, "app", now).unwrap();
+        let mut policy = state.policy().clone();
+        policy.users.get_mut(&UID).unwrap().apps[0].grace = Duration::from_secs(30);
+        assert_eq!(state.install_policy(policy), vec![(UID, "app".into())]);
+        assert!(!state.has_ticket(UID, "app", now));
+        assert!(state.is_window_allowed(UID, "app"));
+    }
+
+    #[test]
+    fn changing_default_grace_revokes_only_inherited_tickets() {
+        let mut state = state();
+        let now = Instant::now();
+        let mut policy = state.policy().clone();
+        let user = policy.users.get_mut(&UID).unwrap();
+        user.apps[0].grace = user.global_grace;
+        let other = user.clone();
+        policy.users.insert(UID + 1, other);
+        state.install_policy(policy.clone());
+        state.grant(UID, "app", now).unwrap();
+        state.grant(UID, "twin-a", now).unwrap();
+        state.grant(UID + 1, "app", now).unwrap();
+        assert!(state.install_policy(policy.clone()).is_empty());
+        let user = policy.users.get_mut(&UID).unwrap();
+        user.global_grace = Duration::ZERO;
+        user.apps[0].grace = user.global_grace;
+        assert_eq!(state.install_policy(policy), vec![(UID, "app".into())]);
+        assert!(state.has_ticket(UID, "twin-a", now));
+        assert!(state.has_ticket(UID + 1, "app", now));
+        assert!(state.is_window_allowed(UID, "app"));
+        assert_eq!(
+            state
+                .decide(&procs(), APP_BIN, 200, now + Duration::from_secs(1))
+                .why,
+            Why::NeedAuth
+        );
+    }
+
+    #[test]
     fn relock_seconds_lists_only_apps_with_the_feature_on() {
         let mut s = state();
         let mut policy = s.policy().clone();
@@ -1671,6 +1746,10 @@ mod tests {
             .clear_clipboard_on_lock = true;
         assert!(s.clear_clipboard_on_lock(UID));
         assert!(!s.clear_clipboard_on_lock(1001));
+        assert!(!s.disable_recent_files(UID));
+        s.policy.users.get_mut(&UID).unwrap().disable_recent_files = true;
+        assert!(s.disable_recent_files(UID));
+        assert!(!s.disable_recent_files(1001));
     }
 
     #[test]
@@ -1799,6 +1878,7 @@ mod tests {
             global_grace: Duration::ZERO,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
+            disable_recent_files: false,
             apps: vec![b, a],
         };
         let mut s = State::default();

@@ -1,0 +1,29 @@
+[Desktop Entry]
+Type=Service
+Name=Shisa
+MimeType=inode/directory;
+X-KDE-Submenu=Shisa
+X-KDE-RequiredNumberOfUrls=1
+X-KDE-Protocol=file
+Icon=shisa
+Actions=protect;lock;unlock;unprotect;
+
+[Desktop Action protect]
+Name=Protect and lock folder
+Name[zh_CN]=保护并锁定文件夹
+Exec=shisa folder --notify protect %f
+
+[Desktop Action lock]
+Name=Lock folder
+Name[zh_CN]=锁定文件夹
+Exec=shisa folder --notify lock %f
+
+[Desktop Action unlock]
+Name=Unlock folder
+Name[zh_CN]=解锁文件夹
+Exec=shisa folder --notify unlock %f
+
+[Desktop Action unprotect]
+Name=Remove folder protection
+Name[zh_CN]=取消文件夹保护
+Exec=shisa folder --notify unprotect %f

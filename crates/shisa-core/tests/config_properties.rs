@@ -24,16 +24,30 @@ fn valid_path() -> impl Strategy<Value = PathBuf> {
 }
 
 fn global() -> impl Strategy<Value = Global> {
-    (any::<u64>(), any::<bool>(), any::<bool>(), any::<u64>()).prop_map(
-        |(grace_seconds, clear_on_screen_lock, clear_clipboard_on_lock, prompt_timeout_seconds)| {
-            Global {
+    (
+        any::<u64>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<u64>(),
+    )
+        .prop_map(
+            |(
                 grace_seconds,
                 clear_on_screen_lock,
                 clear_clipboard_on_lock,
+                disable_recent_files,
                 prompt_timeout_seconds,
-            }
-        },
-    )
+            )| {
+                Global {
+                    grace_seconds,
+                    clear_on_screen_lock,
+                    clear_clipboard_on_lock,
+                    disable_recent_files,
+                    prompt_timeout_seconds,
+                }
+            },
+        )
 }
 
 fn app() -> impl Strategy<Value = App> {

@@ -33,6 +33,8 @@ fn help_lines(language: Language) -> Vec<String> {
             "  shisa protect <app-id>   保护一个应用（需要应用锁密码）".into(),
             "  shisa unprotect <app-id> 取消保护".into(),
             "  shisa resolve <app-id>   查看 desktop 文件解析出的启动入口".into(),
+            "  shisa folder list        查看文件夹保护状态".into(),
+            "  shisa folder protect|lock|unlock|unprotect <路径>  保护、锁定、解锁或取消保护".into(),
             "".into(),
             "app-id 是 desktop 文件名去掉 .desktop，例如 org.kde.dolphin。".into(),
             "用 shisa status 或设置窗口查看受保护的应用。".into(),
@@ -47,6 +49,8 @@ fn help_lines(language: Language) -> Vec<String> {
             "  shisa protect <app-id>   protect an app (asks for the app-lock password)".into(),
             "  shisa unprotect <app-id> stop protecting an app".into(),
             "  shisa resolve <app-id>   show the launch entries a desktop file resolves to".into(),
+            "  shisa folder list        show protected folders and their current state".into(),
+            "  shisa folder protect|lock|unlock|unprotect <path>  manage a folder in your home directory or on an owned mount".into(),
             "".into(),
             "app-id is the desktop file name without .desktop, for example org.kde.dolphin.".into(),
             "Use shisa status or Shisa Settings to see protected apps.".into(),
@@ -74,6 +78,11 @@ enum Command {
     /// An empty app id locks every app of the caller.
     Lock(String),
     Resolve(String),
+    Folder {
+        action: String,
+        path: String,
+        notify: bool,
+    },
     Protect {
         app: String,
         on: bool,
@@ -110,6 +119,29 @@ fn parse_command(args: &[std::ffi::OsString]) -> Option<Command> {
             _ => return None,
         },
         "resolve" => Command::Resolve(one_arg(rest)?),
+        "folder" => {
+            let (action, path, notify) = match rest {
+                [action] if action == "list" => {
+                    return Some(Command::Folder {
+                        action: "list".into(),
+                        path: String::new(),
+                        notify: false,
+                    });
+                }
+                [flag, action, path] if flag == "--notify" => (action, path, true),
+                [action, path] => (action, path, false),
+                _ => return None,
+            };
+            let action = action.to_str()?;
+            if path.is_empty() || !matches!(action, "protect" | "unprotect" | "unlock" | "lock") {
+                return None;
+            }
+            Command::Folder {
+                action: action.into(),
+                path: path.to_str()?.into(),
+                notify,
+            }
+        }
         "protect" => Command::Protect {
             app: one_arg(rest)?,
             on: true,
@@ -136,6 +168,11 @@ fn main() {
         Some(Command::Report(path)) => report::run(path, language),
         Some(Command::Lock(app)) => lock(app, language),
         Some(Command::Resolve(app)) => resolve(app, language),
+        Some(Command::Folder {
+            action,
+            path,
+            notify,
+        }) => folder(&action, &path, notify, language),
         Some(Command::Protect { app, on }) => protect(app, on, language),
         None => {
             print_help(language, false);
@@ -565,6 +602,70 @@ fn resolve(app: String, language: Language) -> i32 {
     }
 }
 
+fn folder(action: &str, path: &str, notify: bool, language: Language) -> i32 {
+    let result = (|| -> Result<(), String> {
+        let manager = manager(language)?;
+        if action == "list" {
+            let rows = manager
+                .list_folders()
+                .map_err(|error| shown(error, language))?;
+            if rows.is_empty() {
+                println!(
+                    "{}",
+                    text(language, "没有受保护的文件夹", "No protected folders")
+                );
+            }
+            for (path, status) in rows {
+                let label = match status.as_str() {
+                    "locked" => text(language, "已锁定", "locked"),
+                    "unlocked" => text(language, "已解锁", "unlocked"),
+                    _ => text(language, "不可用", "unavailable"),
+                };
+                println!("{label}\t{path}");
+            }
+            return Ok(());
+        }
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        let path = path
+            .to_str()
+            .ok_or("invalid folder path")?
+            .trim_end_matches('/');
+        let _agent = (!notify && action != "lock").then(PtyAgent::start);
+        manager
+            .folder(action, path)
+            .map_err(|error| shown(error, language))?;
+        let message = match action {
+            "protect" | "lock" => text(
+                language,
+                "文件夹已锁定。已打开的文件仍可读取，部分已运行的沙盒应用仍可访问文件。",
+                "Folder locked. Open files remain readable. Some running sandboxed apps may retain access.",
+            ),
+            "unlock" => text(language, "文件夹已解锁", "Folder unlocked"),
+            _ => text(language, "已取消文件夹保护", "Folder protection removed"),
+        };
+        println!("{message}");
+        if notify {
+            let _ = shisa_core::dbus::notify(message, 3000, "shisa");
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("shisa: {error}");
+            if notify {
+                let message = text(
+                    language,
+                    "文件夹操作未完成。请在 Shisa 设置的通用页面检查状态。",
+                    "Folder action incomplete. Check General in Shisa Settings.",
+                );
+                let _ = shisa_core::dbus::notify(message, 6000, "shisa");
+            }
+            1
+        }
+    }
+}
+
 fn lock(app: String, language: Language) -> i32 {
     let manager = match manager(language) {
         Ok(m) => m,
@@ -719,10 +820,36 @@ mod tests {
                     | Command::Protect { app, .. } => {
                         prop_assert!(!app.is_empty());
                     }
-                    Command::Help | Command::Status | Command::Doctor | Command::Report(_) => {}
+                    Command::Help | Command::Status | Command::Doctor | Command::Report(_) | Command::Folder { .. } => {}
                 }
             }
         }
+    }
+
+    #[test]
+    fn folder_commands_keep_the_path_as_one_argument() {
+        for action in ["protect", "lock", "unlock", "unprotect"] {
+            assert_eq!(
+                parse_command(&args(&["folder", action, "/one two"])),
+                Some(Command::Folder {
+                    action: action.into(),
+                    path: "/one two".into(),
+                    notify: false
+                })
+            );
+            assert_eq!(parse_command(&args(&["folder", action, ""])), None);
+            assert_eq!(parse_command(&args(&["folder", action])), None);
+        }
+        assert_eq!(parse_command(&args(&["folder", "list", "/one"])), None);
+        assert_eq!(parse_command(&args(&["folder", "lock-all"])), None);
+        assert_eq!(
+            parse_command(&args(&["folder", "list"])),
+            Some(Command::Folder {
+                action: "list".into(),
+                path: String::new(),
+                notify: false
+            })
+        );
     }
 
     #[test]
@@ -929,37 +1056,40 @@ mod tests {
             };
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 2, vec![]), Language::ZhCn),
-            "已锁定，已隐藏 2/2 个受保护窗口"
+            "已锁定。已隐藏 2 个窗口。"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 1, 1, vec![]), Language::En),
-            "Lock applied. Hid 1 of 1 protected window"
+            "Locked. Hid 1 window."
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 0, 0, vec![]), Language::En),
-            "Lock applied. No protected window matched on this desktop"
+            "Locked. No protected windows found on this desktop."
         );
         let partial = report(LOCK_PARTIAL, 3, 2, vec![("shisa.test.missing", 1)]);
-        assert!(lock_report_text(&partial, Language::ZhCn).contains("未确认：shisa.test.missing"));
+        assert_eq!(
+            lock_report_text(&partial, Language::ZhCn),
+            "shisa.test.missing 的窗口仍可见。已隐藏 2/3 个窗口。已收回免密权限。"
+        );
         assert_eq!(
             lock_report_text(&report(LOCK_UNCONFIRMED, 0, 0, vec![]), Language::En),
-            "Lock applied, but the window state was not confirmed"
+            "Could not confirm whether windows were hidden. Check your desktop before lending this computer."
         );
         assert_eq!(
             lock_report_text(&report(LOCK_NO_LAYER, 0, 0, vec![]), Language::ZhCn),
-            "已锁定，本桌面没有窗口层，未能隐藏窗口"
+            "此桌面无法隐藏窗口。已收回免密权限。"
         );
         assert_eq!(
             lock_report_text(&report(99, 0, 0, vec![]), Language::ZhCn),
-            "已锁定，窗口状态未确认"
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_PARTIAL, 2, 1, vec![]), Language::ZhCn),
-            "已锁定，窗口状态未确认"
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
         );
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 1, vec![]), Language::ZhCn),
-            "已锁定，窗口状态未确认"
+            "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
         );
     }
 }

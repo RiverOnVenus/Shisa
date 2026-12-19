@@ -4,9 +4,9 @@
 
 # Shisa
 
-### An app lock for KDE Plasma 6 on Wayland.
+### App lock for KDE Plasma 6 on Wayland
 
-Hide private windows before lending your unlocked desktop, then require a separate app-lock password to bring them back or launch their apps again.
+Hide protected windows and require a separate app-lock password to restore them or launch protected apps before lending your unlocked desktop. Optional extensions add folder protection, recent-file controls, and clipboard cleanup.
 
 [![Test](https://github.com/RiverOnVenus/Shisa/actions/workflows/test.yml/badge.svg)](https://github.com/RiverOnVenus/Shisa/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/RiverOnVenus/Shisa?label=release&color=111111)](https://github.com/RiverOnVenus/Shisa/releases)
@@ -42,7 +42,7 @@ sudo dnf install ./shisa-<version>-1.x86_64.rpm
 sudo apt install ./shisa_<version>-1_amd64.deb
 ```
 
-**Set the app-lock password and start both services.**
+**Set the app-lock password and start the services.** `shisad.service` starts `shisa-folders.service` automatically.
 
 ```sh
 sudo passwd shisa-lock
@@ -51,11 +51,13 @@ systemctl --user daemon-reload
 systemctl --user enable --now shisa-agent.service
 ```
 
-<sub>The app-lock password belongs to the `shisa-lock` account and is separate from your login password. After an upgrade, restart both services and reopen Shisa Settings. Run `shisa doctor` to check the services, the password, and the configuration from a terminal. The Fedora and Debian packages are built in CI and have no live KDE verification yet.</sub>
+<sub>The app-lock password belongs to the `shisa-lock` account and is separate from your login password. After an upgrade, restart `shisad.service` and the user unit `shisa-agent.service`, then reopen Shisa Settings. Run `shisa doctor` to check the daemon, session agent, password and configuration. The Fedora and Debian packages are built in CI and have no live KDE verification yet.</sub>
 
 **Protect your apps.** Open **Shisa Settings** and turn on **Require authentication before launch** for each app you want to protect.
 
-**Before lending the desktop**, right-click the tray icon and choose **Lock protected apps**. Protected windows are hidden and their launch tickets are revoked. If no protected app has notification hiding enabled, the confirmation can suggest Do Not Disturb to silence popups. With mixed settings, it warns that notifications arriving during Do Not Disturb remain visible in history.
+**Optional extensions.** Under **Shisa Settings → Extensions**, you can also protect folders, stop recent files and locations from being recorded, and clear the clipboard on lock.
+
+**Before lending the desktop**, right-click the tray icon and choose **Lock protected apps**, or **Lock apps and folders** when you use folder protection. Shisa hides protected windows, revokes launch tickets, and locks registered folders. If no protected app has notification hiding enabled, the confirmation can suggest Do Not Disturb to silence popups. With mixed settings, it warns that notifications arriving during Do Not Disturb remain visible in history.
 
 **When you get the desktop back**, click a protected app's own tray icon if it opens the app's window. Enter the app-lock password when prompted and the window comes to the front. You can also open **Restore windows** from the Shisa tray icon and pick an app. Windows return with their state and unsaved content.
 
@@ -70,8 +72,6 @@ Starting a protected app from the menu, a terminal, a file association, or D-Bus
 **Lock protected apps** hides every protected window, keeps the processes running, and revokes their launch tickets. Run `shisa lock` for the same lock from a terminal, or assign a key in **KDE System Settings → Shortcuts** by searching for **Shisa** and binding **Lock protected apps** (the package installs the desktop action under `/usr/share/kglobalaccel/` with no default shortcut; re-login once after a fresh install if it does not appear immediately). Restoration keeps unsaved content. The restore panel brings a window to the front, opening one minimized main window if needed.
 
 Closing a protected app's last window drops its window permission. Reopening it within the grace period uses the existing ticket. After the grace period or a manual lock, opening it from the app's own tray icon or the restore panel asks for the app-lock password.
-
-General also has **Clear clipboard on lock**, off by default. When enabled, a global lock clears the current clipboard and Klipper history through `org.kde.klipper`, so a copied code or link does not wait in the paste menu. It applies while Plasma's Klipper is running. Locking one app does not clear the clipboard.
 
 ### Focus-loss hiding
 
@@ -93,6 +93,38 @@ The tray icon is a keyhole inside a ring, and the ring carries the state:
 |   <img src="docs/images/tray-mixed.svg" width="24" height="24" alt="">    | Blue and amber | Both exist, and each arc's length follows its app count               |
 |  <img src="docs/images/tray-offline.svg" width="24" height="24" alt="">   | Red            | shisad is offline                                                     |
 
+## Extensions
+
+Optional features under **Shisa Settings → Extensions**.
+
+### Folder protection
+
+Folder protection requires a build that includes `shisa-folders`. Choose up to 64 non-overlapping folders in your own `/home/<user>` or under a local mount you own, on ext4, Btrfs, XFS or F2FS. The path must stay on that mount, use directories you own and contain no symbolic links. Leave the home directory itself, mount roots and mount points out of the selection.
+
+```sh
+shisa folder protect "$HOME/Videos/Private"
+shisa folder list
+shisa folder unlock "$HOME/Videos/Private"
+shisa folder lock "$HOME/Videos/Private"
+shisa folder unprotect "$HOME/Videos/Private"
+```
+
+Protecting a folder locks it immediately. Protect, unlock and unprotect each require the app-lock password. Unlock keeps the registration. Unprotect removes it and leaves the files in place. `shisa lock` locks all registered folders. A screen lock also locks them when **Revoke authorization on screen lock** is enabled. An app's grace period has no effect on folders.
+
+Shisa covers the path with a bind mount without reading or encrypting the files. Open files, cached previews and apps in an existing private mount namespace may retain access. Check **Folder protection** or `shisa folder list` before handing over the desktop. The tray ring reports app and window state only. If a path is unavailable, restore the original folder and retry the lock, or remove its registration before protecting a replacement.
+
+### Recent files and locations
+
+**Recent files and locations** stops KDE and GTK apps from recording recently opened files and locations. Existing records and app-private lists stay. Turning the switch off restores the configuration fields while keeping later edits and unrelated settings. Shisa keeps the first snapshots of changed config files under `$XDG_STATE_HOME/shisa/recent-files` for manual recovery. A change to the KDE setting restarts `plasma-kactivitymanagerd.service`.
+
+### Clear clipboard on lock
+
+Off by default. When enabled, a global lock clears the current clipboard and Klipper history through `org.kde.klipper`, so a copied code or link does not wait in the paste menu. It applies while Plasma's Klipper is running. Locking one app does not clear the clipboard.
+
+### File changes
+
+Features that edit user configuration files, including notification hiding and recent files and locations, are listed under **File changes**. **Undo changes** turns the affected features off and restores the fields Shisa still controls while keeping later unrelated edits.
+
 ## Command-line usage
 
 Run `shisa -h` to list the commands:
@@ -107,6 +139,8 @@ usage:
   shisa protect <app-id>   protect an app (asks for the app-lock password)
   shisa unprotect <app-id> stop protecting an app
   shisa resolve <app-id>   show the launch entries a desktop file resolves to
+  shisa folder list        show protected folders and their current state
+  shisa folder protect|lock|unlock|unprotect <path>  manage a folder in your home directory
 
 app-id is the desktop file name without .desktop, for example org.kde.dolphin.
 Use shisa status or Shisa Settings to see protected apps.
@@ -119,13 +153,14 @@ Shisa leaves desktop entries, app binaries, processes, and app data untouched. I
 - A copied binary, a direct call to the sandbox runtime, or a configuration the resolver cannot read can escape launch protection.
 - App data is not encrypted. Programs under the same account can read it and can interfere with window hiding.
 - Clipboard cleanup covers Klipper only. Other clipboard managers are left alone.
+- **Recent files and locations** stops new KDE and GTK records only. Existing records, application-private lists, and same-account config edits are outside it.
 - Notifications stay visible unless an app's **Notification hiding** is set to **With windows** or **Always**. Notifications that arrive during Do Not Disturb still enter the history.
 
 See the [threat model](docs/architecture.md#threat-model) for the full list.
 
 ## Uninstall
 
-Before removing the package, open **Shisa Settings → General → File changes** and choose **Undo changes**. It restores the notification settings Shisa changed.
+Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → Extensions → Folder protection**, then choose **Undo changes** under **Extensions → File changes** to restore Shisa's notification and recent-file settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
 
 Stop the services and remove the package:
 

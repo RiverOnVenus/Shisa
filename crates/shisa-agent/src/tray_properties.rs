@@ -21,6 +21,7 @@ fn tray(hidden: u64, ticketed: Option<TicketCounts>, offline: bool) -> TrayState
     }
     TrayState {
         protected_count: 1,
+        has_folders: false,
         hidden_windows: ((1, 1), windows),
         ticketed,
         last_lock: None,

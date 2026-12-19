@@ -7,6 +7,7 @@ mod clock;
 pub mod diag;
 pub mod events;
 pub mod faillock;
+pub mod folders;
 pub mod gate;
 pub mod load;
 pub mod logind;

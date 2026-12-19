@@ -66,6 +66,13 @@ impl Tray for TrayState {
                 (count, Language::En) => format!("{count} apps protected"),
             }
         };
+        if self.has_folders && !self.offline {
+            description.push_str(text(
+                self.language,
+                "\n已启用文件夹保护",
+                "\nFolder protection enabled",
+            ));
+        }
         if let Some(last_lock) = &self.last_lock {
             description.push_str(&match self.language {
                 Language::ZhCn => format!("\n上次锁定：{last_lock}"),
@@ -190,6 +197,8 @@ impl Tray for TrayState {
                 "锁定受保护应用（离线）",
                 "Lock protected apps (offline)",
             )
+        } else if self.has_folders {
+            text(self.language, "锁定应用和文件夹", "Lock apps and folders")
         } else if self.protected_count == 0 {
             text(self.language, "没有受保护的应用", "No protected apps")
         } else {
@@ -204,7 +213,7 @@ impl Tray for TrayState {
             .into(),
             StandardItem {
                 label: lock_label.into(),
-                enabled: !self.offline && self.protected_count > 0,
+                enabled: !self.offline && (self.protected_count > 0 || self.has_folders),
                 activate: send(|| Action::LockAll),
                 ..Default::default()
             }

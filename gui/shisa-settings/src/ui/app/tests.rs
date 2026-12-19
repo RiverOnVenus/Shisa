@@ -4,7 +4,7 @@ use crate::backend::{BoxFuture, LaunchHistory, R, SettingsBackend};
 use crate::icons::{IconResolver, ResolvedIcon};
 use crate::state::*;
 use crate::theme::apply_theme;
-use crate::ui::restore::RestoreView;
+use crate::ui::restore::{RestoreView, WAIT_MAX_ATTEMPTS};
 use gpui_kit::Focusable;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
@@ -24,6 +24,14 @@ const TELEGRAM: &str = "io.github.tdesktop_x64.TDesktop";
 #[derive(Default)]
 struct Mock {
     writes: Mutex<Vec<String>>,
+    folders: Mutex<Vec<shisa_core::dbus::FolderRow>>,
+    folder_lists: Mutex<usize>,
+    folder_gate: Mutex<Option<async_channel::Receiver<()>>>,
+    has_folders_gate: Mutex<Option<async_channel::Receiver<()>>>,
+    folder_error: Mutex<bool>,
+    has_folders_error: Mutex<bool>,
+    no_protected_apps: bool,
+    applied_grace: Mutex<Option<u64>>,
     scans: Mutex<usize>,
     scan_gate: Mutex<Option<async_channel::Receiver<()>>>,
     inventory_gate: Mutex<Option<(usize, async_channel::Receiver<()>)>>,
@@ -36,7 +44,10 @@ struct Mock {
     offline: bool,
     old: bool,
     delayed: Mutex<Option<async_channel::Receiver<u64>>>,
+    write_gate: Mutex<Option<async_channel::Receiver<R<()>>>>,
+    missing_password: bool,
     locked: bool,
+    recent_files: Mutex<bool>,
     icons: bool,
 }
 
@@ -69,7 +80,11 @@ impl SettingsBackend for Mock {
         if self.offline {
             return ready(Err("offline".into()));
         }
+        if self.no_protected_apps {
+            return ready(Ok(Vec::new()));
+        }
         let path = "/usr/bin/wechat".to_string();
+        let ayugram_unlocked = self.applied_grace.lock().unwrap().is_none();
         ready(Ok(vec![
             (CHAT.into(), false, vec![path.clone()], vec![path]),
             (
@@ -78,8 +93,46 @@ impl SettingsBackend for Mock {
                 vec!["/usr/bin/64gram".into()],
                 vec!["/usr/bin/64gram".into()],
             ),
-            ("ayugram".into(), true, vec![], vec![]),
+            ("ayugram".into(), ayugram_unlocked, vec![], vec![]),
         ]))
+    }
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<shisa_core::dbus::FolderRow>>> {
+        *self.folder_lists.lock().unwrap() += 1;
+        let gate = self.folder_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(receiver) = gate {
+                receiver.recv().await.unwrap();
+            }
+            if *self.folder_error.lock().unwrap() {
+                return Err("folder read failed".into());
+            }
+            Ok(self.folders.lock().unwrap().clone())
+        })
+    }
+    fn has_folders(&self) -> BoxFuture<'_, R<bool>> {
+        let gate = self.has_folders_gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(receiver) = gate {
+                receiver.recv().await.unwrap();
+            }
+            if *self.has_folders_error.lock().unwrap() {
+                return Err("folder registry read failed".into());
+            }
+            Ok(!self.folders.lock().unwrap().is_empty())
+        })
+    }
+    fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
+        let mut folders = self.folders.lock().unwrap();
+        folders.retain(|row| row.0 != path);
+        if action != "unprotect" {
+            let status = if action == "unlock" {
+                "unlocked"
+            } else {
+                "locked"
+            };
+            folders.push((path.clone(), status.into()));
+        }
+        self.record(format!("{action} {path}"))
     }
     fn list_installed(&self) -> BoxFuture<'_, R<Vec<(String, String, String)>>> {
         *self.scans.lock().unwrap() += 1;
@@ -121,6 +174,12 @@ impl SettingsBackend for Mock {
     }
     fn app_config(&self, id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>> {
         let pending = self.delayed.lock().unwrap().take();
+        if pending.is_none()
+            && let Some(grace) = *self.applied_grace.lock().unwrap()
+            && (id == "ayugram" || id == CHAT)
+        {
+            return ready(Ok((grace, false, true, 1800)));
+        }
         Box::pin(async move {
             let grace = if let Some(receiver) = pending {
                 receiver.recv().await.unwrap()
@@ -166,14 +225,32 @@ impl SettingsBackend for Mock {
                 undo_pending: pending,
                 apps: if pending { vec![CHAT.into()] } else { vec![] },
                 config_error: None,
-                restore_phase: None,
             })
         })
+    }
+    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>> {
+        if self.old {
+            return ready(Ok(None));
+        }
+        let pending = *self.recent_files.lock().unwrap();
+        ready(Ok(Some(RecentFilesStatus {
+            pending,
+            files: if pending {
+                vec![
+                    "/home/user/.config/kdeglobals".into(),
+                    "/home/user/.config/krunnerrc".into(),
+                ]
+            } else {
+                vec![]
+            },
+            gsettings: pending,
+        })))
     }
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         if let Some(error) = self.undo_error.lock().unwrap().take() {
             return ready(Err(error));
         }
+        *self.recent_files.lock().unwrap() = false;
         self.record("undo".into())
     }
     fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>> {
@@ -181,6 +258,9 @@ impl SettingsBackend for Mock {
     }
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>> {
         ready(Ok((!self.old).then_some(false)))
+    }
+    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>> {
+        ready(Ok((!self.old).then(|| *self.recent_files.lock().unwrap())))
     }
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>> {
         ready(Ok((
@@ -219,7 +299,7 @@ impl SettingsBackend for Mock {
             apps: 2,
             marked: 1,
             config: "apps.toml".into(),
-            admin_ready: true,
+            admin_ready: !self.missing_password,
             config_failed: 0,
         }))
     }
@@ -233,7 +313,22 @@ impl SettingsBackend for Mock {
         self.record(format!("protect {id} {on}"))
     }
     fn set_grace(&self, id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
-        self.record(format!("grace {id} {seconds}"))
+        self.writes
+            .lock()
+            .unwrap()
+            .push(format!("grace {id} {seconds}"));
+        let gate = self.write_gate.lock().unwrap().take();
+        Box::pin(async move {
+            let outcome = if let Some(receiver) = gate {
+                receiver.recv().await.unwrap()
+            } else {
+                Ok(())
+            };
+            if outcome.is_ok() {
+                *self.applied_grace.lock().unwrap() = Some(seconds);
+            }
+            outcome
+        })
     }
     fn set_autostart(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
         self.record(format!("autostart {id} {on}"))
@@ -252,6 +347,10 @@ impl SettingsBackend for Mock {
     }
     fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
         self.record(format!("clipboard {on}"))
+    }
+    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>> {
+        *self.recent_files.lock().unwrap() = on;
+        self.record(format!("recent-files {on}"))
     }
     fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>> {
         self.record(format!("timeout {seconds}"))
@@ -318,19 +417,28 @@ fn init(cx: &mut App) {
     apply_theme(false, None, cx);
 }
 
-fn mount<View: Render>(
+fn mount_sized<View: Render>(
     cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
     build: impl FnOnce(&mut Window, &mut App) -> Entity<View>,
 ) -> (AnyWindowHandle, Entity<View>) {
     cx.update(init);
     let mut view = None;
-    let handle = cx.open_window(size(px(940.), px(620.)), |window, cx| {
+    let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
         let content = build(window, cx);
         view = Some(content.clone());
         Root::new(content, window, cx)
     });
     cx.run_until_parked();
     (handle.into(), view.unwrap())
+}
+
+fn mount<View: Render>(
+    cx: &mut TestAppContext,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<View>,
+) -> (AnyWindowHandle, Entity<View>) {
+    mount_sized(cx, 940., 620., build)
 }
 
 fn update<View: Render>(
@@ -365,6 +473,255 @@ fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<gpui_ki
 }
 
 #[gpui_kit::test]
+fn narrow_help_popover_avoids_options(cx: &mut TestAppContext) {
+    let (handle, _) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    click(cx, handle, "help-btn-notifications");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let popup = window.find("help-popup").bounds();
+        let control = window.find("notifications").bounds();
+        assert!(popup.top() >= px(0.) && popup.bottom() <= px(520.));
+        assert!(
+            popup.bottom() <= control.top(),
+            "floating popover should open above options: popup={popup:?}, control={control:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn folder_help_floats_below_without_shifting_layout(cx: &mut TestAppContext) {
+    let (handle, _) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
+    });
+    click(cx, handle, "extensions");
+    let add_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("folder-add").bounds()
+        })
+        .unwrap();
+    click(cx, handle, "help-btn-folder");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let popup = window.find("help-popup").bounds();
+        let button = window.find("help-btn-folder").bounds();
+        let add = window.find("folder-add").bounds();
+        assert_eq!(add, add_before);
+        assert!(
+            popup.top() >= button.bottom(),
+            "folder help should open below top-row button: popup={popup:?}, button={button:?}"
+        );
+        assert!(popup.left() >= px(0.) && popup.right() <= px(760.));
+        assert!(popup.top() >= px(0.) && popup.bottom() <= px(520.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn help_escape_restores_focus_then_keyboard_changes_option(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "help-btn-notifications");
+    update(cx, handle, &view, |view, window, _| {
+        assert_eq!(view.hint, Some("notifications"));
+        assert!(view.help_focus["notifications"].is_focused(window));
+    });
+    cx.simulate_keystrokes(handle, "escape");
+    update(cx, handle, &view, |view, window, _| {
+        assert!(view.hint.is_none());
+        assert!(view.help_focus["notifications"].is_focused(window));
+    });
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| window.press("enter", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        [format!("notifications {CHAT} Off")]
+    );
+}
+
+#[gpui_kit::test]
+fn delayed_write_shows_inline_progress_blocks_double_click_and_recovers_on_cancel_or_retry(
+    cx: &mut TestAppContext,
+) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+
+    // 1. Delayed write shows immediate pending feedback and ignores a rapid second click.
+    let (tx, rx) = async_channel::bounded(1);
+    *mock.write_gate.lock().unwrap() = Some(rx);
+    click(cx, handle, ("grace", 1usize));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx);
+        assert!(state.busy);
+        assert_eq!(state.config.grace, 3600);
+        assert!(window.try_find("saving-indicator").is_some());
+    })
+    .unwrap();
+    click(cx, handle, ("grace", 2usize));
+    assert_eq!(*mock.writes.lock().unwrap(), [format!("grace {CHAT} 300")]);
+
+    // 2. Cancelling authentication reverts pending UI cleanly without an error banner.
+    tx.try_send(Err("authentication cancelled".into())).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let state = view.read(cx);
+        assert!(!state.busy);
+        assert!(state.pending.is_none());
+        assert!(state.error.is_empty());
+        assert_eq!(state.config.grace, 3600);
+    });
+
+    // 3. A real save error surfaces Retry and replays the write cleanly without a success toast.
+    let (tx, rx) = async_channel::bounded(1);
+    *mock.write_gate.lock().unwrap() = Some(rx);
+    click(cx, handle, ("grace", 1usize));
+    tx.try_send(Err("polkit error".into())).unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).error, "polkit error");
+        assert!(window.try_find("banner-retry").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "banner-retry");
+    cx.update(|cx| {
+        let state = view.read(cx);
+        assert!(!state.busy);
+        assert!(state.error.is_empty());
+        assert!(state.toast.is_empty());
+        assert_eq!(state.config.grace, 300);
+    });
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        [
+            format!("grace {CHAT} 300"),
+            format!("grace {CHAT} 300"),
+            format!("grace {CHAT} 300"),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn switching_apps_during_delayed_write_does_not_clobber_new_app(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    let (tx, rx) = async_channel::bounded(1);
+    *mock.write_gate.lock().unwrap() = Some(rx);
+    click(cx, handle, ("grace", 1usize));
+    click(cx, handle, format!("app-{TELEGRAM}"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx);
+        assert_eq!(state.selected.as_deref(), Some(TELEGRAM));
+        assert!(window.try_find("saving-indicator").is_none());
+    })
+    .unwrap();
+    tx.try_send(Ok(())).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let state = view.read(cx);
+        assert!(!state.busy);
+        assert_eq!(state.selected.as_deref(), Some(TELEGRAM));
+        assert_eq!(state.config.relock, 1);
+        assert_eq!(
+            state.config.notifications.as_ref().map(|n| n.mode),
+            Some(NotificationMode::Off)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn header_deduplicates_title_sizes_narrow_segments_and_reveals_advanced(cx: &mut TestAppContext) {
+    let (handle, _) = mount_sized(cx, 760., 400., |window, cx| {
+        cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("app-header-title").is_some());
+        assert!(window.try_find("header-app-id").is_none());
+        let notif_w = window.find("notifications").bounds().size.width;
+        let relock_w = window.find("relock").bounds().size.width;
+        assert!(
+            notif_w < relock_w,
+            "narrow notifications track should fit its content rather than stretching: notif={notif_w:?}, relock={relock_w:?}"
+        );
+    })
+    .unwrap();
+    click(cx, handle, "advanced");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let app_id = window.find("coverage-app-id").bounds();
+        assert!(
+            app_id.bottom() <= px(400.),
+            "expanding advanced in a short narrow window should reveal the first row: {app_id:?}"
+        );
+    })
+    .unwrap();
+
+    // Duplicate display names still disambiguate in the header.
+    let dup = Arc::new(Mock {
+        duplicate_name: true,
+        ..Default::default()
+    });
+    let (dup_handle, _) = mount_sized(cx, 760., 520., |window, cx| {
+        cx.new(|cx| SettingsView::new(dup, window, cx))
+    });
+    cx.update_window(dup_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("header-app-id").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn first_screen_surfaces_setup_lockout_disclosure_and_choose_apps(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        missing_password: true,
+        locked: true,
+        no_protected_apps: true,
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock, window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("password-notice").is_some());
+        assert!(window.try_find("password-recheck").is_some());
+        assert!(window.try_find("faillock-notice").is_some());
+        assert!(window.try_find("faillock-details").is_none());
+        assert!(window.try_find("choose-apps").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "faillock-details-toggle");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("faillock-details").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "choose-apps");
+    update(cx, handle, &view, |view, window, cx| {
+        assert_eq!(view.filter, SidebarFilter::All);
+        assert!(view.search.read(cx).focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
 fn help_closes_on_escape_and_outside_click(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
@@ -385,7 +742,7 @@ fn undo_retries_and_discards_pending_status_reads(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
     *mock.undo_error.lock().unwrap() = Some("retry".into());
     update(cx, handle, &card, |card, window, cx| {
@@ -415,6 +772,117 @@ fn undo_retries_and_discards_pending_status_reads(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn file_changes_lists_recent_files_and_undo_clears_it(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
+    cx.update(|cx| {
+        let card = card.read(cx);
+        assert!(!card.can_undo() || card.recent.as_ref().is_some_and(|s| !s.pending));
+        assert_eq!(card.recent.as_ref().map(|s| s.pending), Some(false));
+    });
+    click(cx, handle, "recent-files");
+    cx.update(|cx| {
+        let card = card.read(cx);
+        let recent = card.recent.as_ref().unwrap();
+        assert!(card.can_undo());
+        assert!(recent.pending);
+        assert_eq!(recent.files.len(), 2);
+        assert!(recent.gsettings);
+    });
+    update(cx, handle, &card, |card, window, cx| {
+        card.start_confirm(window, cx);
+        card.apply_undo(window, cx);
+    });
+    cx.update(|cx| {
+        let card = card.read(cx);
+        assert!(card.restored);
+        assert!(!card.can_undo());
+        assert_eq!(card.recent.as_ref().map(|s| s.pending), Some(false));
+    });
+    assert_eq!(*mock.writes.lock().unwrap(), ["recent-files true", "undo"]);
+}
+
+#[gpui_kit::test]
+fn file_changes_collapses_paths_by_default_and_reveals_on_toggle_or_search(
+    cx: &mut TestAppContext,
+) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!card.read(cx).open);
+        assert!(window.try_find("file-changes-notifications-row").is_none());
+        assert!(window.try_find("file-changes-recent-row").is_none());
+    })
+    .unwrap();
+    click(cx, handle, "file-changes-undo");
+    cx.update(|cx| {
+        let card = card.read(cx);
+        assert!(card.confirming);
+        assert!(!card.open);
+    });
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update(|cx| assert!(!card.read(cx).confirming));
+    click(cx, handle, "file-changes-toggle");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(card.read(cx).open);
+        assert!(window.try_find("file-changes-notifications-row").is_some());
+        assert!(window.try_find("file-changes-recent-row").is_some());
+    })
+    .unwrap();
+    click(cx, handle, "file-changes-toggle");
+    cx.update(|cx| assert!(!card.read(cx).open));
+    click(cx, handle, "recent-files");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("kdeglobals", window, cx));
+    });
+    cx.update(|cx| assert!(card.read(cx).open));
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("", window, cx));
+    });
+    cx.update(|cx| assert!(!card.read(cx).open));
+}
+
+#[gpui_kit::test]
+fn moved_notes_open_via_help_buttons(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    update(cx, handle, &view, |view, _, cx| {
+        view.advanced = true;
+        cx.notify();
+    });
+    click(cx, handle, "help-btn-autostart");
+    cx.update(|cx| assert_eq!(view.read(cx).hint, Some("autostart")));
+    click(cx, handle, "general");
+    click(cx, handle, "help-btn-clear");
+    cx.update(|cx| assert_eq!(view.read(cx).hint, Some("clear")));
+    click(cx, handle, "extensions");
+    for id in ["folder", "recent", "clipboard"] {
+        click(
+            cx,
+            handle,
+            gpui_kit::SharedString::from(format!("help-btn-{id}")),
+        );
+        cx.update(|cx| assert_eq!(view.read(cx).hint, Some(id)));
+        cx.simulate_keystrokes(handle, "escape");
+        cx.update(|cx| assert!(view.read(cx).hint.is_none()));
+    }
+}
+
+#[gpui_kit::test]
 fn sidebar_filters_and_disabled_protection(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| {
@@ -432,6 +900,325 @@ fn sidebar_filters_and_disabled_protection(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn recent_files_control_toggles_from_extensions(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    cx.update(|cx| assert_eq!(view.read(cx).recent_files, Some(false)));
+    click(cx, handle, "recent-files");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.recent_files, Some(true));
+        assert!(!view.busy);
+    });
+    click(cx, handle, "recent-files");
+    cx.update(|cx| assert_eq!(view.read(cx).recent_files, Some(false)));
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        ["recent-files true", "recent-files false"]
+    );
+}
+
+#[gpui_kit::test]
+fn folder_controls_refresh_after_each_change(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    mock.folders
+        .lock()
+        .unwrap()
+        .push(("/home/user/Video library".into(), "locked".into()));
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search.update(cx, |state, cx| {
+            state.replace_all("Video library", window, cx)
+        });
+    });
+    click(cx, handle, ("folder-toggle", 0usize));
+    click(cx, handle, ("folder-toggle", 0usize));
+    click(cx, handle, ("folder-remove", 0usize));
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        [
+            "unlock /home/user/Video library",
+            "lock /home/user/Video library",
+            "unprotect /home/user/Video library"
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn changing_grace_refreshes_authorization_without_rescanning(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    update(cx, handle, &view, |view, window, cx| {
+        view.select("ayugram".into(), window, cx)
+    });
+    cx.update(|cx| assert!(view.read(cx).current().unwrap().unlocked));
+    let scans = *mock.scans.lock().unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.change(Change::Grace(0), window, cx);
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.config.grace, 0);
+        assert!(!view.current().unwrap().unlocked);
+        assert!(!view.busy);
+    });
+    assert_eq!(*mock.scans.lock().unwrap(), scans);
+}
+
+#[gpui_kit::test]
+fn changing_default_grace_refreshes_authorization_without_rescanning(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    let scans = *mock.scans.lock().unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.change(Change::DefaultGrace(0), window, cx);
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        let ayugram = view.apps.iter().find(|app| app.id == "ayugram").unwrap();
+        assert!(!ayugram.unlocked);
+        assert!(!view.busy);
+    });
+    assert_eq!(*mock.scans.lock().unwrap(), scans);
+}
+
+#[gpui_kit::test]
+fn app_rows_do_not_wait_for_folder_reads(cx: &mut TestAppContext) {
+    let (sender, receiver) = async_channel::bounded(1);
+    let mock = Arc::new(Mock {
+        has_folders_gate: Mutex::new(Some(receiver)),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.apps_ready);
+        assert!(view.selected.is_some());
+        assert!(view.has_folders.is_none());
+    });
+    assert_eq!(*mock.folder_lists.lock().unwrap(), 0);
+    sender.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).has_folders, Some(false)));
+    click(cx, handle, "extensions");
+    assert_eq!(*mock.folder_lists.lock().unwrap(), 1);
+    cx.update(|cx| {
+        assert!(matches!(&view.read(cx).folders, Some(Ok(rows)) if rows.is_empty()));
+    });
+}
+
+#[gpui_kit::test]
+fn folder_search_matches_visible_rows_and_actions(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![
+            (
+                "/home/user/Videos/Archive/Family/Original/Final/Camera-A".into(),
+                "locked".into(),
+            ),
+            (
+                "/home/user/Videos/Archive/Family/Original/Final/Camera-B".into(),
+                "locked".into(),
+            ),
+            ("/home/user/Videos/Other".into(), "unavailable".into()),
+        ]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Camera-B", window, cx));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("folder-path", 0usize)).is_none());
+        assert!(window.try_find(("folder-path", 1usize)).is_some());
+        assert!(window.try_find(("folder-path", 2usize)).is_none());
+    })
+    .unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Retry lock", window, cx));
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("folder-path", 0usize)).is_none());
+        assert!(window.try_find(("folder-path", 1usize)).is_none());
+        assert!(window.try_find(("folder-path", 2usize)).is_some());
+    })
+    .unwrap();
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Camera-B", window, cx));
+    });
+    click(cx, handle, ("folder-toggle", 1usize));
+    assert_eq!(
+        *mock.writes.lock().unwrap(),
+        ["unlock /home/user/Videos/Archive/Family/Original/Final/Camera-B"]
+    );
+}
+
+#[gpui_kit::test]
+fn folder_search_finds_unlock_action(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    update(cx, handle, &view, |view, window, cx| {
+        view.settings_search
+            .update(cx, |state, cx| state.replace_all("Unlock", window, cx));
+    });
+    click(cx, handle, ("folder-toggle", 0usize));
+    assert_eq!(*mock.writes.lock().unwrap(), ["unlock /home/user/Photos"]);
+}
+
+#[gpui_kit::test]
+fn folder_path_expands_to_the_full_path(cx: &mut TestAppContext) {
+    let path = "/home/user/Videos/Archive/Family/Original/Final/Camera-A";
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![(path.into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    click(cx, handle, ("folder-path", 0usize));
+    cx.update(|cx| assert_eq!(view.read(cx).expanded_folder.as_deref(), Some(path)));
+    click(cx, handle, ("folder-path", 0usize));
+    cx.update(|cx| assert!(view.read(cx).expanded_folder.is_none()));
+}
+
+#[gpui_kit::test]
+fn folder_change_keeps_controls_disabled_until_details_refresh(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    let (sender, receiver) = async_channel::bounded(1);
+    *mock.folder_gate.lock().unwrap() = Some(receiver);
+    click(cx, handle, ("folder-toggle", 0usize));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(view.busy);
+        assert!(view.folder_refresh_pending);
+        assert!(view.folders.is_none());
+        assert!(view.reads.folders.is_some());
+    });
+    sender.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(!view.busy);
+        assert!(!view.folder_refresh_pending);
+        assert!(matches!(
+            &view.folders,
+            Some(Ok(rows)) if rows.len() == 1 && rows[0].1 == "unlocked"
+        ));
+    });
+}
+
+#[gpui_kit::test]
+fn folder_read_failure_keeps_lock_all_and_warns(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    *mock.folder_error.lock().unwrap() = true;
+    *mock.has_folders_error.lock().unwrap() = true;
+    click(cx, handle, "extensions");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_folders, Some(true));
+        assert_eq!(view.health(), ("health.folders", HealthLevel::Warn));
+        assert!(matches!(&view.folders, Some(Err(_))));
+    });
+    click(cx, handle, "lock-all");
+    cx.update(|cx| assert_eq!(view.read(cx).toast, "Locked"));
+}
+
+#[gpui_kit::test]
+fn unknown_folder_status_warns_and_retries(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folder_error: Mutex::new(true),
+        has_folders_error: Mutex::new(true),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_folders, None);
+        assert_eq!(view.health(), ("health.folders", HealthLevel::Warn));
+        assert!(matches!(&view.folders, Some(Err(_))));
+    });
+    click(cx, handle, "lock-all");
+    cx.update(|cx| assert!(view.read(cx).toast.is_empty()));
+    *mock.folder_error.lock().unwrap() = false;
+    *mock.has_folders_error.lock().unwrap() = false;
+    click(cx, handle, "folder-retry");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_folders, Some(true));
+        assert_eq!(view.health(), ("health.ok", HealthLevel::Ok));
+        assert!(matches!(&view.folders, Some(Ok(rows)) if rows.len() == 1));
+    });
+}
+
+#[gpui_kit::test]
+fn unavailable_folder_warns_and_keeps_lock_all(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "unavailable".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(
+            view.health(),
+            ("health.folderUnavailable", HealthLevel::Warn)
+        );
+        assert_eq!(view.has_folders, Some(true));
+    });
+    click(cx, handle, "lock-all");
+    cx.update(|cx| assert_eq!(view.read(cx).toast, "Locked"));
+}
+
+#[gpui_kit::test]
 fn notifications_clipboard_and_language_controls(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| {
@@ -441,8 +1228,9 @@ fn notifications_clipboard_and_language_controls(cx: &mut TestAppContext) {
     assert!(mock.writes.lock().unwrap().is_empty());
     click(cx, handle, ("notifications", 1usize));
     click(cx, handle, ("notifications", 0usize));
-    click(cx, handle, "general");
+    click(cx, handle, "extensions");
     click(cx, handle, "clipboard");
+    click(cx, handle, "general");
     click(cx, handle, ("language", 0usize));
     cx.update(|cx| assert_eq!(view.read(cx).lang, Language::ZhCn));
     assert_eq!(
@@ -633,6 +1421,12 @@ fn general_search_and_undo_confirmation(cx: &mut TestAppContext) {
         assert!(view.diag_open);
         view.settings_search
             .update(cx, |state, cx| state.replace_all("", window, cx));
+    });
+    update(cx, handle, &view, |view, window, cx| {
+        assert!(!view.diag_open);
+        view.navigate(SettingsPage::Extensions, window, cx);
+    });
+    update(cx, handle, &view, |view, window, cx| {
         view.files
             .as_ref()
             .unwrap()
@@ -640,7 +1434,6 @@ fn general_search_and_undo_confirmation(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(handle, "escape");
     update(cx, handle, &view, |view, window, cx| {
-        assert!(!view.diag_open);
         view.files.as_ref().unwrap().update(cx, |files, cx| {
             assert!(!files.confirming);
             files.apply_undo(window, cx);
@@ -736,6 +1529,27 @@ fn duplicate_restore_names_show_ids_in_stable_order(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn restore_rows_show_before_installed_names_arrive(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (sender, receiver) = async_channel::bounded(1);
+    *mock.scan_gate.lock().unwrap() = Some(receiver);
+    let (handle, view) = mount(cx, |window, cx| restore(mock.clone(), window, cx));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(!view.loading);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].id, CHAT);
+        assert_eq!(view.rows[0].name, CHAT);
+    });
+    sender.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).rows[0].name, "WeChat"));
+    update(cx, handle, &view, |view, _, _| {
+        assert_eq!(view.rows[0].name, "WeChat");
+    });
+}
+
+#[gpui_kit::test]
 fn unconfirmed_restore_keeps_the_panel_open(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         keep_hidden: true,
@@ -787,17 +1601,17 @@ fn refresh_and_restore_share_an_expired_scan(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(handle, "enter");
     assert_eq!(*mock.scans.lock().unwrap(), 2);
-    cx.update(|cx| assert!(view.read(cx).opening.is_some()));
+    cx.update(|cx| assert_eq!(view.read(cx).notice, "Restored."));
     sender.try_send(()).unwrap();
     cx.run_until_parked();
-    cx.update(|cx| assert_eq!(view.read(cx).notice, "Restored."));
+    assert_eq!(*mock.scans.lock().unwrap(), 2);
 }
 
 #[gpui_kit::test]
 fn failed_inventory_reads_cannot_confirm_a_restore(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| restore(mock.clone(), window, cx));
-    *mock.failed_reads.lock().unwrap() = 20;
+    *mock.failed_reads.lock().unwrap() = WAIT_MAX_ATTEMPTS;
     update(cx, handle, &view, |view, window, cx| {
         view.wait_interval = Duration::ZERO;
         view.restore(CHAT.into(), window, cx);
@@ -811,6 +1625,80 @@ fn failed_inventory_reads_cannot_confirm_a_restore(cx: &mut TestAppContext) {
             view.read(cx).error,
             "Could not restore the window. Try again."
         );
+    });
+}
+
+#[gpui_kit::test]
+fn restore_keeps_known_folder_protection_when_refresh_fails(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| {
+            RestoreView::new(
+                mock.clone(),
+                Arc::new(|| ready(Err("settings failed".into()))),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, Some(true));
+        assert!(!view.folders_failed);
+    });
+    *mock.has_folders_error.lock().unwrap() = true;
+    update(cx, handle, &view, |view, window, cx| {
+        view.reload(window, cx)
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, Some(true));
+        assert!(view.folders_failed);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("restore-folder-retry").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn restore_folder_read_failure_is_unknown_not_empty(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock {
+        no_protected_apps: true,
+        has_folders_error: Mutex::new(true),
+        ..Default::default()
+    });
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| {
+            RestoreView::new(
+                mock.clone(),
+                Arc::new(|| ready(Err("settings failed".into()))),
+                window,
+                cx,
+            )
+        })
+    });
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, None);
+        assert!(view.folders_failed);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("restore-folder-retry").is_some());
+    })
+    .unwrap();
+    *mock.has_folders_error.lock().unwrap() = false;
+    click(cx, handle, "restore-folder-retry");
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.has_protected, Some(false));
+        assert!(!view.folders_failed);
     });
 }
 
@@ -861,6 +1749,20 @@ fn render_settings_windows() {
     cx.update(init);
     let mock = Arc::new(Mock {
         icons: true,
+        folders: Mutex::new(vec![
+            (
+                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-A".into(),
+                "locked".into(),
+            ),
+            (
+                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-B".into(),
+                "locked".into(),
+            ),
+            (
+                "/home/user/Videos/Other".into(),
+                "unavailable".into(),
+            ),
+        ]),
         ..Default::default()
     });
     let capture = |cx: &mut HeadlessAppContext, handle, name: &str| {
@@ -919,13 +1821,37 @@ fn render_settings_windows() {
         })
         .unwrap();
         capture(&mut cx, handle, &format!("advanced-{width}"));
-        for page in [SettingsPage::General, SettingsPage::Activity] {
+        for page in [
+            SettingsPage::General,
+            SettingsPage::Extensions,
+            SettingsPage::Activity,
+        ] {
             cx.update_window(handle, |_, window, cx| {
                 view.update(cx, |view, cx| view.navigate(page, window, cx))
             })
             .unwrap();
             capture(&mut cx, handle, &format!("{page:?}-{width}"));
         }
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.navigate(SettingsPage::Extensions, window, cx);
+                view.language(Language::En, window, cx);
+            })
+        })
+        .unwrap();
+        capture(&mut cx, handle, &format!("folders-{width}"));
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.apps.iter_mut().for_each(|app| app.protected = false);
+                view.has_folders = Some(true);
+                view.folders = Some(Err("service unavailable".into()));
+                view.registration_failed = true;
+                view.language(Language::ZhCn, window, cx);
+                cx.notify();
+            })
+        })
+        .unwrap();
+        capture(&mut cx, handle, &format!("read-error-{width}"));
     }
     let handle = cx
         .open_window(size(px(384.), px(400.)), |window, cx| {

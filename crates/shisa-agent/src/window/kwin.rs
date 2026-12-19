@@ -260,6 +260,9 @@ pub(super) struct KWinBackend {
     /// The protected and restore ids the alias map was built from, and the
     /// map. A load that only changes the allowed list reuses it.
     alias_cache: AliasCache,
+    /// Parsed desktop file facts reused when a forced verification rebuilds
+    /// the alias map.
+    alias_facts: desktop::FileFactsCache,
     /// Scripts left by earlier generations or agents. They are unloaded only
     /// after a fresh script has reported started: unloading one script right
     /// before loading another makes KWin ignore the new one.
@@ -293,6 +296,7 @@ impl KWinBackend {
             plugin: String::new(),
             ready,
             alias_cache: None,
+            alias_facts: desktop::FileFactsCache::default(),
             stale: Vec::new(),
             instance: 0,
             foreground: String::new(),
@@ -686,7 +690,7 @@ impl KWinBackend {
         if let Some(aliases) = cached_aliases(&self.alias_cache, &ids, refresh, now) {
             return aliases;
         }
-        let aliases = desktop::window_aliases(&ids, &Env::current());
+        let aliases = self.alias_facts.window_aliases(&ids, &Env::current());
         self.alias_cache = Some((ids, aliases.clone(), now));
         aliases
     }

@@ -106,6 +106,7 @@ fn state() -> Arc<Mutex<State>> {
         global_grace: Duration::from_secs(300),
         clear_on_lock: true,
         clear_clipboard_on_lock: true,
+        disable_recent_files: false,
         apps: vec![app],
     };
     // 424242 stands in for a user without an agent.
@@ -115,6 +116,7 @@ fn state() -> Arc<Mutex<State>> {
         global_grace: Duration::from_secs(300),
         clear_on_lock: true,
         clear_clipboard_on_lock: false,
+        disable_recent_files: false,
         apps: Vec::new(),
     };
     let state = Arc::new(Mutex::new(State::default()));
@@ -196,6 +198,7 @@ fn interface_and_settings_changes() {
     manager.lock("").unwrap();
     assert_eq!(manager.global_config().unwrap(), (300, true, 5));
     assert!(manager.clear_clipboard_on_lock().unwrap());
+    assert!(!manager.disable_recent_files().unwrap());
     // Unprivileged tests may not have permission on /run/faillock/shisa-lock,
     // so only require that the method answers and never claims locked when
     // unreadable.
@@ -298,6 +301,27 @@ fn interface_and_settings_changes() {
 
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();
+    std::thread::spawn(move || {
+        let manager = ManagerProxyBlocking::new(&caller).unwrap();
+        let _ = result_tx.send(manager.set_option(
+            "",
+            "disable_recent_files",
+            zbus::zvariant::Value::from(true),
+        ));
+    });
+    let (id, _, app, change) = wait_change(&events);
+    assert!(app.is_empty());
+    assert_eq!(change, Change::DisableRecentFiles(true));
+    tx.send(Msg::ChangeDone { id, result: Ok(()) }).unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_ok()
+    );
+
+    let (result_tx, result_rx) = mpsc::channel();
+    let caller = conn.clone();
     let reset_call = std::thread::spawn(move || {
         let manager = ManagerProxyBlocking::new(&caller).unwrap();
         result_tx
@@ -350,6 +374,12 @@ fn interface_and_settings_changes() {
     let bad = manager.set_option(
         "app",
         "clear_clipboard_on_lock",
+        zbus::zvariant::Value::from(true),
+    );
+    assert!(bad.is_err());
+    let bad = manager.set_option(
+        "app",
+        "disable_recent_files",
         zbus::zvariant::Value::from(true),
     );
     assert!(bad.is_err());
@@ -783,6 +813,39 @@ fn a_refused_launch_reaches_the_agent() {
     };
     assert_eq!(seen, "app");
     watcher.join().unwrap();
+}
+
+#[test]
+fn folder_authentication_cannot_commit_after_a_lock() {
+    if uid() == 0 {
+        return;
+    }
+    let _serial = ONE_BUS.lock().unwrap_or_else(|error| error.into_inner());
+    let _bus = PrivateBus::start("folder-authorization");
+    let state = state();
+    let (events, replies) = start_daemon(state.clone());
+    let conn = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&conn).unwrap();
+    assert!(manager.folder("unlock", "/home/user/../other").is_err());
+    assert!(manager.folder("release-all", "/home/user/Private").is_err());
+    assert!(events.drain().is_empty());
+    let caller = conn.clone();
+    let pending = std::thread::spawn(move || {
+        ManagerProxyBlocking::new(&caller)
+            .unwrap()
+            .folder("unlock", "/home/user/Private")
+    });
+    let (id, owner, path) = wait_unlock(&events);
+    assert_eq!((owner, path.as_str()), (uid(), "/home/user/Private"));
+    state.lock().unwrap().invalidate_settings(uid());
+    replies
+        .send(Msg::ChangeDone { id, result: Ok(()) })
+        .unwrap();
+    let error = pending.join().unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("locked before the authorization completed"),
+        "{error}"
+    );
 }
 
 #[test]

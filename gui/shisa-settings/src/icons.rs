@@ -32,6 +32,11 @@ type IconCache = HashMap<(String, u32), Option<ResolvedIcon>>;
 pub struct IconResolver(Arc<Mutex<IconCache>>);
 
 impl IconResolver {
+    pub fn prewarm(&self) {
+        let _ = icon_roots();
+        let _ = icon_themes();
+    }
+
     pub fn resolve(&self, name: &str, px: u32) -> Option<ResolvedIcon> {
         if name.is_empty() {
             return None;

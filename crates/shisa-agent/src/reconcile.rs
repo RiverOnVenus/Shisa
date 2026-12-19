@@ -86,6 +86,7 @@ impl RefreshQueue {
 /// The daemon reads a refresh and a restore make. Tests answer them from a
 /// fake daemon that can pause between calls.
 pub(super) trait DaemonReads {
+    fn has_folders(&self) -> zbus::Result<bool>;
     fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
     fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
     fn snapshot(&self) -> zbus::Result<WindowSnapshot>;
@@ -93,6 +94,10 @@ pub(super) trait DaemonReads {
 }
 
 impl DaemonReads for ManagerProxyBlocking<'_> {
+    fn has_folders(&self) -> zbus::Result<bool> {
+        ManagerProxyBlocking::has_folders(self)
+    }
+
     fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
         ManagerProxyBlocking::list_apps(self)
     }
@@ -127,9 +132,13 @@ pub(super) fn refresh_with(
         let Ok(apps) = manager.list_apps() else {
             return;
         };
+        let folders = manager.has_folders().ok();
         let _ = tray.update(|tray| {
             let ticketed = ticketed_counts(&apps, &tray.hidden_windows.1);
             tray.protected_count = apps.len();
+            if let Some(has_folders) = folders {
+                tray.has_folders = has_folders;
+            }
             publish_ticket_state(tray, Some(ticketed));
         });
     }

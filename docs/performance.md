@@ -10,6 +10,7 @@ D-Bus, KWin, or the settings UI.
 ```sh
 cargo bench -p shisad -p shisa-core
 cargo run --release -p shisad --example perf_latency
+cargo run --release -p shisad --example perf_ui
 ```
 
 `cargo bench` uses Criterion and keeps 500 samples per benchmark. Criterion's
@@ -72,23 +73,78 @@ ticket decision in the 2026-12-01 run, while the p99 stayed at 4.4 µs. The
 report uses 10,000 calls for the policy paths and 1,000 for config. Run-to-run
 variation of a few tenths of a microsecond is expected.
 
+## Desktop and settings paths
+
+`perf_ui` serves the daemon interface on a private bus and measures the reads
+the settings window and restore panel make. The daemon reuses desktop scan
+results across calls: directory and file metadata invalidates them, and after
+30 seconds a request gets the cached reply while a background worker refreshes
+it. The same cache covers the resolved app paths and the shared desktop index.
+The daemon also remembers each bus connection's uid by its unique name and
+reads the session environment from the user manager's cgroup instead of
+scanning every `/proc` entry.
+
+Measured on 2026-12-19 in the release profile on the local worktree, before
+and after:
+
+| Call                       | before p50 | after p50  | after p99 |
+| -------------------------- | ---------- | ---------- | --------- |
+| `ListInstalled`            | 4.4 ms     | 86.7 µs    | 173.6 µs  |
+| `ResolveApp`               | 0.67 ms    | 30.8 µs    | 95.9 µs   |
+| `ResolveApp` other app     | 0.67 ms    | 28.4 µs    | 91.1 µs   |
+| `ListApps`                 | 40 µs      | 29.0 µs    | 103.3 µs  |
+
+The before column is a probe against the installed daemon using the same
+client serialization. `ListInstalled` returns 120 rows and its round trip and
+serialization set a floor near 50 µs after the daemon's own work drops from a
+desktop scan (~4.4 ms) to a cached value clone. Cold rebuilds remain:
+`ListInstalled` takes about 5–6 ms when desktop metadata changed or the cache
+is empty, and the first `ResolveApp` after the daemon starts or the desktop
+changes builds the shared desktop index in about 6–7 ms. Later apps reuse that
+index. The session environment lookup took about 0.9 ms in the probe's
+unprivileged `/proc` scan; the daemon reads the five small cgroup and `/proc`
+files for the user manager instead.
+
+`perf_ui` checks the warm cache path with p50/p99 budgets of 300/1500 µs for
+`ListInstalled`, 200/800 µs for both `ResolveApp` cases, and 150/600 µs for
+`ListApps`. They leave five to ten times the measured p99 as headroom.
+
+Other UI-facing paths measured on the same day:
+
+- The KWin alias map rebuild on forced verification reuses parsed desktop
+  file fields keyed by file metadata: 3.4 ms → 0.21 ms per rebuild.
+- Restore confirmation polls `HiddenApps` every 25 ms instead of 150 ms while
+  keeping the same 3-second limit.
+- The settings window resolves missing icons with eight bounded workers and
+  one notification per batch instead of one task and one notification per
+  row. Cold lookup cost is unchanged (~306 µs per unique icon over 112 icons);
+  the thread burst and repeated repaints are gone.
+- The extensions status card reads from the resident agent over the session
+  bus and falls back to the CLI when the agent is absent, avoiding two process
+  spawns (about 0.4 ms each) on focus and poll.
+- The ten-second poll, the activity view, and the extensions card skip
+  repaints when their data did not change.
+
 ## Budgets
 
 The [latency example](../crates/shisad/examples/perf_latency.rs) defines the
 limits and exits with status 1 if a measured p50 or p99 exceeds its limit.
+The [UI performance example](../crates/shisad/examples/perf_ui.rs) does the
+same for the warm desktop and bus paths.
 
-The budgets are unchanged. The decision paths now have about ten times their
-measured p99 of headroom. The prune, app-list, parser, and writer paths have
-five to seven times. They catch an order-of-magnitude regression without
+The policy budgets are unchanged. The decision paths now have about ten times
+their measured p99 of headroom. The prune, app-list, parser, and writer paths
+have five to seven times. They catch an order-of-magnitude regression without
 failing on a busy machine. A p50 that moves by more than a factor of two is
 worth investigating even while it stays under the budget.
 
 ## What is not covered
 
-The fanotify event loop, D-Bus calls, desktop and Portable resolution, KWin
-script calls, and the settings UI need a live session or a larger protocol
-seam. A budget for them would mostly measure the machine. Use the existing
-integration and live checks for those paths.
+`perf_ui` covers the warm desktop scans and the settings window's daemon
+reads over a private bus. The fanotify event loop, cold desktop scans after a
+package change, KWin script calls, and rendered settings frames still need a
+live session or a larger protocol seam. Use the existing integration and live
+checks for those paths.
 
 The benchmarks are not run in CI. Shared runners are too noisy for a p99
 budget, and Criterion adds a large dependency tree to the test build.

@@ -9,7 +9,9 @@ esac
 cat <<'EOF'
 Shisa's configuration in /etc/shisa and the shisa-lock account are kept.
 
-Before removing Shisa, open General → File changes and choose "Undo changes".
+Before removing Shisa, unprotect each folder under Extensions → Folder protection
+and choose "Undo changes" under Extensions → File changes to restore Shisa's
+notification and recent-files settings.
 
 To stop the services before removing them:
 

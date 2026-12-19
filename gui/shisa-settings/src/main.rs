@@ -3,7 +3,7 @@ use shisa_settings::assets::ShisaAssets;
 use shisa_settings::backend::{
     AppearanceUpdate, Bus, LiveBackend, SettingsBackend, spawn_appearance_watch, spawn_lock_watch,
 };
-use shisa_settings::single_instance::{self, Activation, SingleInstance};
+use shisa_settings::single_instance::{self, Activation, Launch, SingleInstance};
 use shisa_settings::state::SchemeTracker;
 use shisa_settings::theme::apply_theme;
 use shisa_settings::ui::app::SettingsView;
@@ -82,9 +82,9 @@ fn follow_theme(cx: &mut App) {
 }
 
 fn main() {
-    let restore = std::env::args_os().any(|arg| arg == "--restore-windows");
-    let (requests, activations, guard) = match single_instance::acquire(restore) {
-        SingleInstance::ActivatedExisting => return,
+    let launch = Launch::from_args(std::env::args_os().skip(1));
+    let (requests, activations, guard) = match single_instance::acquire(launch) {
+        SingleInstance::ActivatedExisting | SingleInstance::AlreadyRunning => return,
         SingleInstance::Failed(error) => {
             eprintln!("Shisa: {error}");
             std::process::exit(1);
@@ -96,15 +96,22 @@ fn main() {
         } => (requests, activations, _guard),
     };
     let bus = Bus::default();
-    spawn_lock_watch(bus.clone(), Arc::new(|| std::process::exit(0)));
-    let backend = Arc::new(LiveBackend::new(bus));
+    let backend = Arc::new(LiveBackend::new(bus.clone()));
+    let lock_backend = backend.clone();
+    spawn_lock_watch(
+        bus,
+        Arc::new(move || lock_backend.retains_authorization()),
+        Arc::new(|| std::process::exit(0)),
+    );
+    backend.prewarm();
     gpui_kit::application()
         .with_assets(ShisaAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             follow_theme(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            let close_backend = backend.clone();
+            cx.on_window_closed(move |cx, _| {
+                if cx.windows().is_empty() && close_backend.retains_authorization() {
                     cx.quit();
                 }
             })
@@ -126,11 +133,25 @@ fn main() {
             cx.spawn(async move |cx| {
                 let _guard = guard;
                 let mut handles: [Option<AnyWindowHandle>; 2] = [None, None];
-                let mut request = Activation {
-                    restore,
-                    reply: None,
+                let mut pending = match launch {
+                    Launch::Background => None,
+                    Launch::Settings => Some(Activation {
+                        restore: false,
+                        reply: None,
+                    }),
+                    Launch::Restore => Some(Activation {
+                        restore: true,
+                        reply: None,
+                    }),
                 };
                 loop {
+                    let request = match pending.take() {
+                        Some(request) => request,
+                        None => match activations.recv().await {
+                            Ok(next) => next,
+                            Err(_) => break,
+                        },
+                    };
                     let slot = &mut handles[usize::from(request.restore)];
                     let activated = slot.is_some_and(|handle| {
                         cx.update_window(handle, |_, window, _| window.activate_window())
@@ -154,10 +175,6 @@ fn main() {
                     if let Some(reply) = request.reply {
                         let _ = reply.send(result);
                     }
-                    let Ok(next) = activations.recv().await else {
-                        break;
-                    };
-                    request = next;
                 }
             })
             .detach();

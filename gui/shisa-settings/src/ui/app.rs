@@ -12,7 +12,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shisa_core::i18n::Language;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +36,7 @@ enum Field {
     Path,
 }
 
+#[derive(Clone)]
 enum Change {
     Protect(bool),
     Grace(u64),
@@ -41,23 +44,65 @@ enum Change {
     Autostart(bool),
     Notifications(NotificationMode),
     Paths(Vec<String>),
+    Folder(&'static str, String),
     DefaultGrace(u64),
     Clear(bool),
     Clipboard(bool),
+    RecentFiles(bool),
     Timeout(u64),
     LockAll,
     Revoke,
     Unlock,
 }
 
+#[derive(Clone, PartialEq)]
+enum PendingControl {
+    Protect(bool),
+    Grace(u64),
+    Relock(u64),
+    Autostart(bool),
+    Notifications(NotificationMode),
+    Paths,
+    Folder(String),
+    DefaultGrace(u64),
+    Clear(bool),
+    Clipboard(bool),
+    RecentFiles(bool),
+    Timeout(u64),
+    LockAll,
+    Revoke,
+    Unlock,
+}
+
+struct PendingChange {
+    app_id: String,
+    control: PendingControl,
+    status_key: &'static str,
+}
+
+#[derive(Clone)]
+struct FailedChange {
+    app_id: String,
+    change: Change,
+}
+
+fn is_auth_cancelled(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication cancelled")
+        || lower.contains("authentication canceled")
+        || err.contains("认证取消")
+}
+
 #[derive(Default)]
 struct Reads {
     apps: Option<Task<()>>,
+    folders: Option<Task<()>>,
     agent: Option<Task<()>>,
     selection: Option<Task<()>>,
     global: Option<Task<()>>,
     diagnostics: Option<Task<()>>,
     faillock: Option<Task<()>>,
+    recent: Option<Task<()>>,
     activity: Option<Task<()>>,
 }
 
@@ -66,6 +111,12 @@ pub struct SettingsView {
     lang: Language,
     page: SettingsPage,
     apps: Vec<AppEntry>,
+    folders: Option<Result<Vec<shisa_core::dbus::FolderRow>, String>>,
+    folders_generation: u64,
+    folder_refresh_pending: bool,
+    has_folders: Option<bool>,
+    registration_failed: bool,
+    expanded_folder: Option<String>,
     apps_ready: bool,
     icons: HashMap<String, Option<ResolvedIcon>>,
     icon_size: u32,
@@ -79,11 +130,14 @@ pub struct SettingsView {
     resolved: Option<Vec<String>>,
     notes: Vec<String>,
     advanced: bool,
+    reveal_advanced: bool,
     custom_grace: bool,
     global: Option<GlobalConfigState>,
+    recent_files: Option<bool>,
     custom_default: bool,
     files: Option<Entity<FileChangesCard>>,
     diag_open: bool,
+    faillock_details: bool,
     diag: Option<DiagInfo>,
     faillock: Option<FaillockStatus>,
     daemon: bool,
@@ -95,6 +149,8 @@ pub struct SettingsView {
     fresh: HashSet<u64>,
     hint: Option<&'static str>,
     pinned: bool,
+    help_focus: HashMap<&'static str, FocusHandle>,
+    help_bounds: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
     search: Entity<InputState>,
     settings_search: Entity<InputState>,
     grace: Entity<InputState>,
@@ -106,9 +162,10 @@ pub struct SettingsView {
     toast: String,
     busy: bool,
     reloading_change: bool,
-    busy_label: Option<&'static str>,
+    pending: Option<PendingChange>,
+    failed_change: Option<FailedChange>,
+    restore_focus: Option<FocusHandle>,
     reads: Reads,
-    busy_timer: Option<Task<()>>,
     toast_timer: Option<Task<()>>,
     fresh_timer: Option<Task<()>>,
     _poll: Task<()>,
@@ -147,6 +204,12 @@ impl SettingsView {
             path: input(Field::Path, "app.path.placeholder"),
             page: SettingsPage::App,
             apps: Vec::new(),
+            folders: None,
+            folders_generation: 0,
+            folder_refresh_pending: false,
+            has_folders: None,
+            registration_failed: false,
+            expanded_folder: None,
             apps_ready: false,
             icons: HashMap::new(),
             icon_size: 0,
@@ -160,11 +223,14 @@ impl SettingsView {
             resolved: None,
             notes: Vec::new(),
             advanced: false,
+            reveal_advanced: false,
             custom_grace: false,
             global: None,
+            recent_files: None,
             custom_default: false,
             files: None,
             diag_open: false,
+            faillock_details: false,
             diag: None,
             faillock: None,
             daemon: false,
@@ -176,13 +242,25 @@ impl SettingsView {
             fresh: HashSet::new(),
             hint: None,
             pinned: false,
+            help_focus: HashMap::from([
+                ("relock", cx.focus_handle().tab_stop(true)),
+                ("notifications", cx.focus_handle().tab_stop(true)),
+                ("autostart", cx.focus_handle().tab_stop(true)),
+                ("clear", cx.focus_handle().tab_stop(true)),
+                ("timeout", cx.focus_handle().tab_stop(true)),
+                ("folder", cx.focus_handle().tab_stop(true)),
+                ("recent", cx.focus_handle().tab_stop(true)),
+                ("clipboard", cx.focus_handle().tab_stop(true)),
+            ]),
+            help_bounds: Rc::new(RefCell::new(HashMap::new())),
             error: String::new(),
             toast: String::new(),
             busy: false,
             reloading_change: false,
-            busy_label: None,
+            pending: None,
+            failed_change: None,
+            restore_focus: None,
             reads: Reads::default(),
-            busy_timer: None,
             toast_timer: None,
             fresh_timer: None,
             _poll: cx.spawn_in(window, async move |this, cx| {
@@ -242,6 +320,37 @@ impl SettingsView {
             .find(|app| Some(&app.id) == self.selected.as_ref())
     }
 
+    pub(super) fn is_duplicate_name(&self, name: &str) -> bool {
+        self.apps.iter().filter(|app| app.name == name).count() > 1
+    }
+
+    pub(super) fn has_protected_apps(&self) -> bool {
+        self.apps.iter().any(|app| app.protected)
+    }
+
+    fn pending_for_app(&self) -> Option<&PendingChange> {
+        self.pending
+            .as_ref()
+            .filter(|pending| self.selected.as_deref() == Some(pending.app_id.as_str()))
+    }
+
+    fn pending_global(&self) -> Option<&PendingChange> {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.app_id.is_empty())
+    }
+
+    fn pending_status(&self, pending: &PendingChange) -> String {
+        t(self.lang, pending.status_key)
+    }
+
+    pub(super) fn focus_app_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = SidebarFilter::All;
+        self.sidebar_scroll.set_offset(Point::default());
+        self.search.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -250,11 +359,90 @@ impl SettingsView {
         self.reads.agent = Some(cx.spawn(async move |this, cx| {
             let online = backend.agent_status().await.unwrap_or(false);
             let _ = this.update(cx, |view, cx| {
-                view.agent = online;
-                cx.notify();
+                if view.agent != online {
+                    view.agent = online;
+                    cx.notify();
+                }
             });
         }));
         self.refresh(self.apps.is_empty(), window, cx);
+        if self.reads.folders.is_none() {
+            self.load_folders(cx);
+        }
+        if self.page == SettingsPage::Extensions && self.reads.recent.is_none() {
+            self.load_recent_files(cx);
+        }
+    }
+
+    fn load_recent_files(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        self.reads.recent = Some(cx.spawn(async move |this, cx| {
+            let result = backend.recent_files_disabled().await;
+            let _ = this.update(cx, |view, cx| {
+                view.reads.recent = None;
+                view.recent_files = result.ok().flatten();
+                view.finish_reload();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn load_folders(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        let details = self.page == SettingsPage::Extensions;
+        self.folders_generation += 1;
+        let generation = self.folders_generation;
+        self.reads.folders = Some(cx.spawn(async move |this, cx| {
+            let folders = if details {
+                Some(backend.list_folders().await)
+            } else {
+                None
+            };
+            let registered = match &folders {
+                Some(Ok(rows)) => Ok(!rows.is_empty()),
+                _ => backend.has_folders().await,
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.folders_generation != generation {
+                    return;
+                }
+                let was_busy = view.busy;
+                view.reads.folders = None;
+                let failed = registered.is_err();
+                let mut changed = view.registration_failed != failed;
+                view.registration_failed = failed;
+                if let Ok(known) = registered
+                    && view.has_folders != Some(known)
+                {
+                    view.has_folders = Some(known);
+                    changed = true;
+                }
+                if (details || view.has_folders == Some(false)) && view.folders != folders {
+                    view.folders = folders;
+                    changed = true;
+                }
+                view.folder_refresh_pending = false;
+                view.finish_reload();
+                if changed || was_busy != view.busy {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn folder_warning(&self) -> Option<&'static str> {
+        match &self.folders {
+            Some(Err(_)) => Some("health.folders"),
+            _ if self.registration_failed => Some("health.folders"),
+            Some(Ok(rows))
+                if rows
+                    .iter()
+                    .any(|(_, status)| !matches!(status.as_str(), "locked" | "unlocked")) =>
+            {
+                Some("health.folderUnavailable")
+            }
+            _ => None,
+        }
     }
 
     fn refresh(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -279,23 +467,32 @@ impl SettingsView {
                 }
             };
             let _ = this.update_in(cx, |view, window, cx| {
+                let was_busy = view.busy;
                 view.reads.apps = None;
                 view.finish_reload();
-                view.daemon = result.is_ok();
+                let daemon = result.is_ok();
+                let ready_changed = !view.apps_ready || view.daemon != daemon;
+                view.daemon = daemon;
                 view.apps_ready = true;
-                cx.notify();
                 let rows = match result {
                     Ok(rows) => rows,
                     Err(err) => {
                         if full && view.error.is_empty() {
-                            view.error = err
+                            view.error = err;
+                            cx.notify();
+                        } else if ready_changed || was_busy != view.busy {
+                            cx.notify();
                         }
                         return;
                     }
                 };
+                let changed = ready_changed || view.apps != rows;
                 view.apps = rows;
                 view.load_icons(window.scale_factor(), cx);
                 if view.page != SettingsPage::App {
+                    if changed || was_busy != view.busy {
+                        cx.notify();
+                    }
                     return;
                 }
                 if let Some(current) = view.current() {
@@ -303,6 +500,9 @@ impl SettingsView {
                         && (current.protected != view.config.protected || !view.config.ready)
                     {
                         view.load_selection(current.id.clone(), window, cx);
+                    }
+                    if changed || was_busy != view.busy {
+                        cx.notify();
                     }
                     return;
                 }
@@ -314,8 +514,9 @@ impl SettingsView {
                     .or(view.apps.first());
                 if let Some(app) = target {
                     view.select(app.id.clone(), window, cx);
-                } else {
+                } else if changed || was_busy != view.busy {
                     view.selected = None;
+                    cx.notify();
                 }
             });
         }));
@@ -327,24 +528,29 @@ impl SettingsView {
             self.icons.clear();
             self.icon_size = pixels;
         }
+        let mut names = Vec::new();
         for app in &self.apps {
-            let name = app.icon.clone();
-            if name.is_empty() || self.icons.contains_key(&name) {
+            if app.icon.is_empty() || self.icons.contains_key(&app.icon) {
                 continue;
             }
-            self.icons.insert(name.clone(), None);
-            let backend = self.backend.clone();
-            cx.spawn(async move |this, cx| {
-                let icon = backend.icon(name.clone(), pixels).await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.icon_size == pixels {
-                        view.icons.insert(name, icon);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            self.icons.insert(app.icon.clone(), None);
+            names.push(app.icon.clone());
         }
+        if names.is_empty() {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = super::load_icon_batch(backend, names, pixels).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.icon_size != pixels {
+                    return;
+                }
+                view.icons.extend(loaded);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn navigate(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,20 +562,33 @@ impl SettingsView {
         self.page = page;
         self.selected = None;
         self.advanced = false;
+        self.reveal_advanced = false;
         self.scroll.set_offset(Point::default());
+        self.help_bounds.borrow_mut().clear();
         self.hide_hint(cx);
         if page == SettingsPage::General {
             self.global = None;
             self.diag_open = false;
             self.settings_search
                 .update(cx, |state, cx| state.set_value("", window, cx));
+            self.load_global(window, cx);
+            self.diagnostics(false, cx);
+            self.check_faillock(false, cx);
+        } else if page == SettingsPage::Extensions {
+            self.settings_search
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.folders = None;
+            self.reads.folders = None;
+            self.recent_files = None;
+            self.reads.recent = None;
+            self.global = None;
             let files =
                 cx.new(|cx| FileChangesCard::new(self.backend.clone(), self.lang, window, cx));
             cx.observe(&files, |_, _, cx| cx.notify()).detach();
             self.files = Some(files);
+            self.load_folders(cx);
+            self.load_recent_files(cx);
             self.load_global(window, cx);
-            self.diagnostics(false, cx);
-            self.check_faillock(false, cx);
         } else {
             self.load_activity(cx);
         }
@@ -383,6 +602,7 @@ impl SettingsView {
         self.selected = Some(id.clone());
         self.path
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.custom_grace = false;
         self.config = AppConfigState::default();
         self.load_selection(id, window, cx);
     }
@@ -534,11 +754,23 @@ impl SettingsView {
             let result = backend.recent_launches().await;
             let _ = this.update(cx, |view, cx| {
                 view.reads.activity = None;
-                view.activity_error = result.is_err();
-                cx.notify();
+                let failed = result.is_err();
+                let error_changed = view.activity_error != failed;
+                view.activity_error = failed;
                 let Ok((rows, requests, allowed, denied)) = result else {
+                    if error_changed {
+                        cx.notify();
+                    }
                     return;
                 };
+                let counts = ActivityCounts {
+                    requests,
+                    allowed,
+                    denied,
+                };
+                if !error_changed && view.counts == counts && view.activity == rows {
+                    return;
+                }
                 if view.page == SettingsPage::Activity && !view.activity.is_empty() {
                     let previous: HashMap<_, _> = view
                         .activity
@@ -563,12 +795,9 @@ impl SettingsView {
                         }));
                     }
                 }
-                view.counts = ActivityCounts {
-                    requests,
-                    allowed,
-                    denied,
-                };
+                view.counts = counts;
                 view.activity = rows;
+                cx.notify();
             });
         }));
     }
@@ -591,15 +820,58 @@ impl SettingsView {
             && self.reads.apps.is_none()
             && self.reads.global.is_none()
             && self.reads.selection.is_none()
+            && self.reads.recent.is_none()
+            && !self.folder_refresh_pending
         {
             self.reloading_change = false;
             self.busy = false;
-            self.busy_timer = None;
-            self.busy_label = None;
+            self.pending = None;
+            self.restore_focus = None;
         }
     }
 
+    fn revert_draft_inputs(&mut self, app_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == SettingsPage::App
+            && self.selected.as_deref() == Some(app_id)
+            && self.config.ready
+        {
+            self.custom_grace = !is_preset(self.config.grace);
+            self.grace.update(cx, |state, cx| {
+                state.set_value(self.config.grace.to_string(), window, cx)
+            });
+            self.relock.update(cx, |state, cx| {
+                state.set_value(self.config.relock.to_string(), window, cx)
+            });
+        }
+        if let Some(global) = &self.global {
+            self.custom_default = !is_preset(global.grace);
+            self.default_grace.update(cx, |state, cx| {
+                state.set_value(global.grace.to_string(), window, cx)
+            });
+            self.timeout.update(cx, |state, cx| {
+                state.set_value(global.prompt_timeout.to_string(), window, cx)
+            });
+        }
+    }
+
+    fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(failed) = self.failed_change.take() else {
+            return;
+        };
+        self.apply_change(Some(failed.app_id), failed.change, window, cx);
+    }
+
     fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_change(None, change, window, cx);
+    }
+
+    fn apply_change(
+        &mut self,
+        explicit_id: Option<String>,
+        change: Change,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy
             || self
                 .files
@@ -613,17 +885,21 @@ impl SettingsView {
             Change::DefaultGrace(_) | Change::Clear(_) | Change::Clipboard(_) | Change::Timeout(_)
         );
         let all = matches!(change, Change::LockAll);
-        let id = if global || all {
+        let folder = matches!(change, Change::Folder(..));
+        let recent = matches!(change, Change::RecentFiles(_));
+        let id = if global || all || folder || recent {
             String::new()
-        } else if let Some(id) = &self.selected {
-            id.clone()
+        } else if let Some(id) = explicit_id.or_else(|| self.selected.clone()) {
+            id
         } else {
             return;
         };
-        let refresh = matches!(
-            change,
-            Change::Protect(_) | Change::Paths(_) | Change::Unlock | Change::Revoke
-        ) || all;
+        let full = matches!(change, Change::Protect(_) | Change::Paths(_)) || all;
+        let refresh = full
+            || matches!(
+                change,
+                Change::Grace(_) | Change::DefaultGrace(_) | Change::Unlock | Change::Revoke
+            );
         let reload = matches!(
             change,
             Change::Protect(_)
@@ -634,33 +910,59 @@ impl SettingsView {
                 | Change::Autostart(_)
         );
         let name = self
-            .current()
+            .apps
+            .iter()
+            .find(|app| app.id == id)
             .map(|app| app.name.clone())
             .unwrap_or_default();
         let lang = self.lang;
-        let label = if matches!(change, Change::LockAll | Change::Revoke) {
-            "busy.lock"
-        } else {
-            "busy.auth"
+        let status_key = match &change {
+            Change::LockAll | Change::Revoke | Change::Folder("lock", _) => "busy.lock",
+            Change::Unlock => "busy.auth",
+            _ => "busy.saving",
         };
-        self.reads.apps = None;
+        let control = match &change {
+            Change::Protect(on) => PendingControl::Protect(*on),
+            Change::Grace(seconds) => PendingControl::Grace(*seconds),
+            Change::Relock(seconds) => PendingControl::Relock(*seconds),
+            Change::Autostart(on) => PendingControl::Autostart(*on),
+            Change::Notifications(mode) => PendingControl::Notifications(*mode),
+            Change::Paths(_) => PendingControl::Paths,
+            Change::Folder(_, path) => PendingControl::Folder(path.clone()),
+            Change::DefaultGrace(seconds) => PendingControl::DefaultGrace(*seconds),
+            Change::Clear(on) => PendingControl::Clear(*on),
+            Change::Clipboard(on) => PendingControl::Clipboard(*on),
+            Change::RecentFiles(on) => PendingControl::RecentFiles(*on),
+            Change::Timeout(seconds) => PendingControl::Timeout(*seconds),
+            Change::LockAll => PendingControl::LockAll,
+            Change::Revoke => PendingControl::Revoke,
+            Change::Unlock => PendingControl::Unlock,
+        };
+        let retry_change = change.clone();
+        if refresh {
+            self.reads.apps = None;
+        }
+        if folder || all {
+            self.reads.folders = None;
+            self.folders_generation += 1;
+            self.folder_refresh_pending = true;
+        }
         self.reads.faillock = None;
+        self.restore_focus = window.focused(cx);
         self.busy = true;
+        self.pending = Some(PendingChange {
+            app_id: id.clone(),
+            control,
+            status_key,
+        });
+        self.failed_change = None;
         self.error.clear();
         self.toast.clear();
-        self.busy_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.busy_label = Some(label);
-                cx.notify();
-            });
-        }));
         let backend = self.backend.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut message = None;
             let result = match change {
+                Change::Folder(action, path) => backend.folder(action, path).await,
                 Change::Protect(on) => backend.set_protected(id.clone(), on).await,
                 Change::Grace(seconds) | Change::DefaultGrace(seconds) => {
                     backend.set_grace(id.clone(), seconds).await
@@ -673,6 +975,7 @@ impl SettingsView {
                 Change::Paths(paths) => backend.set_paths(id.clone(), paths).await,
                 Change::Clear(on) => backend.set_clear_on_lock(on).await,
                 Change::Clipboard(on) => backend.set_clipboard_on_lock(on).await,
+                Change::RecentFiles(on) => backend.set_recent_files_disabled(on).await,
                 Change::Timeout(seconds) => backend.set_prompt_timeout(seconds).await,
                 Change::LockAll => backend
                     .lock(String::new(), Some(lang))
@@ -699,25 +1002,53 @@ impl SettingsView {
                         view.faillock = failure
                     }
                     let banner = format_faillock_banner(view.faillock.as_ref(), ADMIN_USER, lang);
-                    view.error = if banner.is_empty() { err } else { banner };
-                } else {
-                    if view.faillock.as_ref().is_some_and(|status| status.locked) {
-                        view.check_faillock(false, cx)
+                    view.folder_refresh_pending = false;
+                    view.revert_draft_inputs(&id, window, cx);
+                    if is_auth_cancelled(&err) && banner.is_empty() {
+                        view.error.clear();
+                        view.failed_change = None;
+                        if let Some(focus) = view.restore_focus.take() {
+                            focus.focus(window, cx);
+                        }
+                    } else {
+                        view.error = if banner.is_empty() { err } else { banner };
+                        view.failed_change = Some(FailedChange {
+                            app_id: id.clone(),
+                            change: retry_change,
+                        });
+                        view.restore_focus = None;
                     }
-                    if let Some(text) = message
-                        && (all || view.selected.as_ref() == Some(&id))
-                    {
-                        view.say(text, cx)
-                    }
+                    view.finish_reload();
+                    cx.notify();
+                    return;
                 }
-                if global && view.page == SettingsPage::General {
+                if view.faillock.as_ref().is_some_and(|status| status.locked) {
+                    view.check_faillock(false, cx)
+                }
+                if let Some(text) = message
+                    && (all || view.selected.as_ref() == Some(&id))
+                {
+                    view.say(text, cx)
+                }
+                if global && matches!(view.page, SettingsPage::General | SettingsPage::Extensions) {
                     view.load_global(window, cx)
                 }
                 if reload && view.selected.as_ref() == Some(&id) {
                     view.load_selection(id, window, cx)
                 }
                 if refresh {
-                    view.refresh(reload || all, window, cx)
+                    view.refresh(full, window, cx)
+                }
+                if folder || all {
+                    view.folders = None;
+                    view.folder_refresh_pending = true;
+                    view.load_folders(cx);
+                }
+                if recent {
+                    view.load_recent_files(cx);
+                    if let Some(files) = &view.files {
+                        files.update(cx, |card, cx| card.load_status(window, cx));
+                    }
                 }
                 view.finish_reload();
                 cx.notify();

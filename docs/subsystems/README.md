@@ -11,6 +11,7 @@ that change with the implementation. Record observed version differences and
 unverified integration boundaries explicitly.
 
 - [Launch gating](launch-gate.md)
+- [Folder protection](folder-protection.md)
 - [Authentication](authentication.md)
 - [Window management](window-management.md)
 - [Configuration and interfaces](configuration.md)

@@ -226,26 +226,35 @@ pub fn danger_text_button(
 }
 
 /// Segmented control matching `.segs` + `.opt` + `.opt.on`.
+/// Keeps the confirmed selection visible while highlighting a pending target
+/// until read-back confirms the write.
+#[allow(clippy::too_many_arguments)]
 pub fn segmented_control<T: Copy + PartialEq + 'static>(
     id_prefix: &'static str,
     options: Vec<(T, String)>,
     selected: Option<T>,
+    pending: Option<T>,
+    disabled: bool,
     wide: bool,
     wrap: bool,
     p: ShisaPalette,
     on_select: impl Fn(&T, &mut Window, &mut App) + 'static,
-) -> Div {
+) -> impl Styled + IntoElement {
     let on_select = std::rc::Rc::new(on_select);
     let pad_x = if wide { px(10.0) } else { px(6.0) };
     let mut track = div()
+        .id(id_prefix)
+        .test_support()
         .flex()
         .flex_none()
         .p(px(2.0))
         .bg(p.pill)
+        .when(disabled && pending.is_none(), |this| this.opacity(0.6))
         .when(wrap, |this| this.flex_wrap().gap_y(px(2.0)));
 
     for (idx, (value, label)) in options.into_iter().enumerate() {
         let is_on = selected == Some(value);
+        let is_pending = pending == Some(value) && !is_on;
         let cb = on_select.clone();
         track = track.child(
             div()
@@ -259,18 +268,27 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
                 .justify_center()
                 .whitespace_nowrap()
                 .text_size(TEXT_XS)
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |style| style.bg(p.accent_ring))
-                .cursor_pointer()
+                .when(!disabled, |this| {
+                    this.focusable()
+                        .tab_stop(true)
+                        .focus_visible(move |style| style.bg(p.accent_ring))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| cb(&value, window, cx))
+                })
                 .when(is_on, |this| {
                     this.bg(p.card).text_color(p.fg).shadow(p.seg_shadow())
                 })
-                .when(!is_on, |this| {
-                    this.text_color(p.muted)
-                        .hover(move |style| style.text_color(p.fg_2))
+                .when(is_pending, |this| {
+                    this.bg(p.accent_ring)
+                        .border_1()
+                        .border_color(p.accent)
+                        .text_color(p.fg)
                 })
-                .on_click(move |_, window, cx| cb(&value, window, cx))
+                .when(!is_on && !is_pending, |this| {
+                    this.text_color(p.muted).when(!disabled, |el| {
+                        el.hover(move |style| style.text_color(p.fg_2))
+                    })
+                })
                 .child(label),
         );
     }
@@ -281,6 +299,7 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
 pub fn shisa_switch(
     id: impl Into<ElementId>,
     checked: bool,
+    pending: bool,
     disabled: bool,
     tooltip_text: Option<SharedString>,
     p: ShisaPalette,
@@ -302,7 +321,8 @@ pub fn shisa_switch(
         .h(px(19.0))
         .rounded(px(10.0))
         .bg(track_bg)
-        .when(disabled, |this| this.opacity(0.42))
+        .when(pending, |this| this.border_1().border_color(p.accent))
+        .when(disabled && !pending, |this| this.opacity(0.42))
         .when(!disabled, |this| {
             this.focusable()
                 .tab_stop(true)
@@ -329,6 +349,26 @@ pub fn shisa_switch(
                     inset: false,
                 }]),
         )
+}
+
+/// Inline spinner + status label shown next to a row while a write is in flight.
+pub fn inline_progress(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    p: ShisaPalette,
+) -> impl Styled + IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(TEXT_XS)
+        .text_color(p.muted)
+        .whitespace_nowrap()
+        .child(Spinner::new().color(p.fg_2))
+        .child(label.into())
 }
 
 /// Status dot (6px or 7px) with optional 3px soft halo.
@@ -372,7 +412,8 @@ pub fn prefrow(border_top: bool, narrow: bool, p: ShisaPalette) -> Div {
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(12.0))
+        .gap_x(px(12.0))
+        .gap_y(px(8.0))
         .min_h(px(if border_top { 49.0 } else { 48.0 }))
         .py(px(7.0))
         .pl(px(14.0))
@@ -400,18 +441,28 @@ pub fn skeleton_card(p: ShisaPalette) -> Div {
     card_list(p).child(row(false)).child(row(true))
 }
 
-/// Help icon button with floating popover matching `.field-help` / `.hint-pop`.
+/// Help icon button with floating popover preferred above the button so it
+/// does not cover controls wrapped below the label. The anchor flips it below
+/// when there is not enough room above.
+#[allow(clippy::too_many_arguments)]
 pub fn help_popover(
     id: &'static str,
     active: bool,
     lines: Vec<String>,
+    focus_handle: &FocusHandle,
     p: ShisaPalette,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_bounds: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let wrap_id: SharedString = format!("help-wrap-{id}").into();
     let btn_id: SharedString = format!("help-btn-{id}").into();
     div()
+        .on_children_prepainted(move |bounds, window, cx| {
+            if let Some(first) = bounds.first().copied() {
+                on_bounds(first, window, cx);
+            }
+        })
         .id(wrap_id)
         .relative()
         .flex()
@@ -423,7 +474,7 @@ pub fn help_popover(
             div()
                 .id(btn_id)
                 .test_support()
-                .focusable()
+                .track_focus(focus_handle)
                 .tab_stop(true)
                 .focus_visible(move |style| style.bg(p.accent_ring))
                 .size(px(18.0))
@@ -458,17 +509,19 @@ pub fn help_popover(
                 .text_size(TEXT_SM)
                 .flex()
                 .flex_col()
-                .gap(px(4.0));
+                .gap(px(4.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for line in lines {
                 pop = pop.child(div().child(line));
             }
             let popup = anchored()
                 .position_mode(AnchoredPositionMode::Local)
+                .anchor(Anchor::BottomLeft)
                 .attach(
                     Bounds::new(Point::default(), size(px(18.0), px(18.0))),
-                    Anchor::BottomLeft,
+                    Anchor::TopLeft,
                 )
-                .offset(point(px(0.0), px(6.0)))
+                .offset(point(px(0.0), px(-6.0)))
                 .snap_to_window_with_margin(px(8.0))
                 .child(pop);
             this.child(
@@ -481,11 +534,17 @@ pub fn help_popover(
         })
 }
 
+pub type BannerAction = (
+    String,
+    Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+);
+
 /// Bottom floating banner for error or toast confirmation.
 pub fn floating_banner(
     message: String,
     is_error: bool,
     close_label: String,
+    retry: Option<BannerAction>,
     left_offset: Pixels,
     p: ShisaPalette,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -497,13 +556,15 @@ pub fn floating_banner(
     };
     deferred(
         div()
+            .id("floating-banner")
+            .test_support()
             .absolute()
             .left(left_offset)
             .right(px(16.0))
             .bottom(px(16.0))
             .flex()
             .items_center()
-            .gap(px(12.0))
+            .gap(px(8.0))
             .pl(px(14.0))
             .pr(px(10.0))
             .py(px(9.0))
@@ -515,9 +576,30 @@ pub fn floating_banner(
             .shadow(p.banner_shadow())
             .child(div().flex_1().min_w_0().child(message))
             .when(is_error, |this| {
-                this.child(
+                this.when_some(retry, |this, (retry_label, on_retry)| {
+                    this.child(
+                        div()
+                            .id("banner-retry")
+                            .test_support()
+                            .focusable()
+                            .tab_stop(true)
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .border_1()
+                            .border_color(fg.opacity(0.35))
+                            .text_size(TEXT_SM)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(fg.opacity(0.14)))
+                            .on_click(move |event, window, cx| on_retry(event, window, cx))
+                            .child(retry_label),
+                    )
+                })
+                .child(
                     div()
                         .id("banner-close")
+                        .test_support()
                         .focusable()
                         .tab_stop(true)
                         .px(px(8.0))
@@ -532,38 +614,4 @@ pub fn floating_banner(
             }),
     )
     .with_priority(45)
-}
-
-/// Full-window waiting sheet displayed during slow authenticated operations.
-pub fn busy_overlay(label: String, p: ShisaPalette) -> impl IntoElement {
-    deferred(
-        div()
-            .id("busy-overlay")
-            .absolute()
-            .inset_0()
-            .bg(p.overlay_bg)
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(18.0))
-                    .py(px(14.0))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.line)
-                    .shadow(p.busy_shadow())
-                    .text_size(TEXT_MD)
-                    .text_color(p.fg_2)
-                    .child(Spinner::new().color(p.fg_2))
-                    .child(label),
-            ),
-    )
-    .with_priority(40)
 }

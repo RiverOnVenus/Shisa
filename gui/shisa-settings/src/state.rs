@@ -104,8 +104,13 @@ pub struct NotificationStatus {
     pub undo_pending: bool,
     pub apps: Vec<String>,
     pub config_error: Option<String>,
-    #[serde(default)]
-    pub restore_phase: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub struct RecentFilesStatus {
+    pub pending: bool,
+    pub files: Vec<String>,
+    pub gsettings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +170,7 @@ pub enum ActivityFilter {
 pub enum SettingsPage {
     App,
     General,
+    Extensions,
     Activity,
 }
 

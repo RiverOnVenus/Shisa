@@ -1,7 +1,7 @@
 # Shared nfpm recipe for the Fedora RPM and Debian DEB packages.
 #
 # The Arch recipe stays in packaging/arch/PKGBUILD. The packages workflow
-# builds the four binaries inside the target distribution's container and
+# builds the binaries inside the target distribution's container and
 # points BINDIR at them. VERSION and ARCH come from the release tag and the
 # x86_64 build. Run nfpm from the repository root so the data paths, scripts,
 # and LICENSE resolve.
@@ -20,6 +20,19 @@ homepage: https://github.com/RiverOnVenus/Shisa
 license: GPL-3.0-or-later
 
 contents:
+  - src: ${BINDIR}/shisa-folders
+    dst: /usr/bin/shisa-folders
+    expand: true
+    file_info:
+      mode: 0755
+  - src: data/shisa-folders.service
+    dst: /usr/lib/systemd/system/shisa-folders.service
+    file_info:
+      mode: 0644
+  - src: data/shisa-folder.servicemenu
+    dst: /usr/share/kio/servicemenus/shisa-folder.desktop
+    file_info:
+      mode: 0644
   - src: ${BINDIR}/shisad
     dst: /usr/bin/shisad
     expand: true

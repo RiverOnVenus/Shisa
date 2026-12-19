@@ -151,6 +151,7 @@ struct PendingChange {
 struct PendingUnlock {
     id: u64,
     uid: u32,
+    issue_ticket: bool,
     deadline: Instant,
     /// The lock generations this request started under.
     revocation: (u64, u64),
@@ -165,6 +166,7 @@ fn apply_change(
     gate: &Gate,
     dir: &Path,
     state: &Mutex<State>,
+    bus: &mpsc::Sender<Msg>,
     commit: &Mutex<()>,
     marks: &mut Marks,
     diag: &diag::Diag,
@@ -214,7 +216,7 @@ fn apply_change(
                 .map_err(|error| error.to_string())?;
         }
     }
-    reload(gate, dir, state, marks, diag);
+    reload(gate, dir, state, marks, diag, bus);
     Ok(())
 }
 
@@ -238,7 +240,14 @@ fn note_marks(diag: &diag::Diag, policy: &Policy) {
     diag.note_reload();
 }
 
-fn reload(gate: &Gate, dir: &Path, state: &Mutex<State>, marks: &mut Marks, diag: &diag::Diag) {
+fn reload(
+    gate: &Gate,
+    dir: &Path,
+    state: &Mutex<State>,
+    marks: &mut Marks,
+    diag: &diag::Diag,
+    bus: &mpsc::Sender<Msg>,
+) {
     let old = state.lock().unwrap().policy().clone();
     // New marks are placed before the policy that refers to them is
     // installed. Events from them in between are allowed.
@@ -246,7 +255,16 @@ fn reload(gate: &Gate, dir: &Path, state: &Mutex<State>, marks: &mut Marks, diag
     diag.note_load(&failures);
     note_marks(diag, &new);
     let keep = new.files();
-    state.lock().unwrap().set_policy(new);
+    {
+        let mut state = state.lock().unwrap();
+        for (uid, app) in state.install_policy(new) {
+            let _ = bus.send(Msg::StateChanged {
+                uid,
+                app,
+                unlocked: false,
+            });
+        }
+    }
     load::drop_stale_marks(gate, marks, &keep);
     info!(marks = marks.len(), "reload done");
 }
@@ -692,7 +710,7 @@ fn main() {
                 match jobs_rx.recv_timeout(REVALIDATE) {
                     Ok(Job::Reload) => {
                         info!("reloading configuration");
-                        reload(&gate, &dir, &state, &mut marks, &diag);
+                        reload(&gate, &dir, &state, &mut marks, &diag, &bus);
                     }
                     Ok(Job::Change {
                         id,
@@ -707,6 +725,7 @@ fn main() {
                             &gate,
                             &dir,
                             &state,
+                            &bus,
                             &commit,
                             &mut marks,
                             &diag,
@@ -721,12 +740,8 @@ fn main() {
                         // The window layer reads the per-app relock delay on
                         // refresh. Wake the agent so a setting change takes
                         // effect now instead of at the next 60 s refresh.
-                        // A new grace period only applies to the next
-                        // authentication, so an old ticket must not cover it.
-                        if applied && !app.is_empty() {
-                            if matches!(&change, Change::Grace(_)) {
-                                state.lock().unwrap().drop_ticket(uid, &app);
-                            }
+                        // Grace changes announce revoked tickets during reload.
+                        if applied && !app.is_empty() && !matches!(change, Change::Grace(_)) {
                             let unlocked =
                                 state.lock().unwrap().has_ticket(uid, &app, Instant::now());
                             let _ = bus.send(Msg::StateChanged { uid, app, unlocked });
@@ -764,7 +779,7 @@ fn main() {
                                 "a protected file changed or is not marked, placing the marks again"
                             );
                         }
-                        reload(&gate, &dir, &state, &mut marks, &diag);
+                        reload(&gate, &dir, &state, &mut marks, &diag, &bus);
                         if diag.config_failed() != 0 {
                             config_retry_delay =
                                 config_retry_delay.saturating_mul(2).min(CONFIG_RETRY_MAX);
@@ -941,6 +956,7 @@ fn main() {
                     id,
                     uid,
                     app,
+                    action,
                     sender,
                     revocation,
                 } => {
@@ -962,7 +978,7 @@ fn main() {
                             events: events.clone(),
                             uid,
                             app,
-                            action: POLKIT_LAUNCH,
+                            action,
                             subject: polkit::Subject::BusName(sender),
                             deadline,
                         },
@@ -970,6 +986,7 @@ fn main() {
                     unlocks.push(PendingUnlock {
                         id,
                         uid,
+                        issue_ticket: action == POLKIT_LAUNCH,
                         deadline: deadline + Duration::from_secs(2),
                         revocation,
                     });
@@ -996,6 +1013,10 @@ fn main() {
                         }
                         // An unlock request leaves a ticket and nothing else.
                         let wanted = take(&mut unlocks, |u| u.id == id && u.uid == uid);
+                        if wanted.first().is_some_and(|pending| !pending.issue_ticket) {
+                            let _ = bus_tx.send(Msg::ChangeDone { id, result: Ok(()) });
+                            continue;
+                        }
                         if !wanted.is_empty() {
                             // The ticket commits only when no lock started
                             // after the request. The state lock also holds
@@ -1205,6 +1226,7 @@ mod tests {
                 global_grace: Duration::from_secs(300),
                 clear_on_lock: true,
                 clear_clipboard_on_lock: false,
+                disable_recent_files: false,
                 apps: vec![AppPolicy {
                     id: "a".into(),
                     grace: Duration::from_secs(300),
@@ -1241,6 +1263,7 @@ mod tests {
             .map(|i| PendingUnlock {
                 id: i as u64,
                 uid,
+                issue_ticket: true,
                 deadline: Instant::now(),
                 revocation: (0, 0),
             })

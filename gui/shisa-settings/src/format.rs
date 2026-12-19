@@ -237,6 +237,20 @@ pub fn format_faillock_remaining(remaining_seconds: i64, lang: Language) -> Stri
     t_args(lang, "faillock.remaining.seconds", &[("count", &count)])
 }
 
+pub fn format_faillock_retry(remaining_seconds: i64, lang: Language) -> String {
+    if remaining_seconds < 0 {
+        return t(lang, "faillock.retry.manual");
+    }
+    if remaining_seconds >= 60 {
+        let minutes = ((remaining_seconds as f64) / 60.0).ceil() as i64;
+        let count = minutes.to_string();
+        return t_args(lang, "faillock.retry.minutes", &[("count", &count)]);
+    }
+    let secs = remaining_seconds.max(1);
+    let count = secs.to_string();
+    t_args(lang, "faillock.retry.seconds", &[("count", &count)])
+}
+
 pub fn format_faillock_banner(
     faillock: Option<&FaillockStatus>,
     admin_user: &str,

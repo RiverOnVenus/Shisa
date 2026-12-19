@@ -14,9 +14,10 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::{Tray, menu::MenuItem};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, FaillockRow, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL,
-    LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, method_absent,
+    LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, SETTINGS_BUS_NAME,
+    SETTINGS_INTERFACE, SETTINGS_PATH, method_absent, service_absent,
 };
-use shisa_core::desktop::{Env, display_name};
+use shisa_core::desktop::{Env, display_names};
 use shisa_core::i18n::{self, Language, faillock_lockout_text, lock_report_text};
 use std::collections::HashMap;
 use std::env;
@@ -36,6 +37,7 @@ mod clipboard;
 mod media;
 mod notifications;
 mod portable;
+mod recent_files;
 mod reconcile;
 mod tray;
 mod window;
@@ -90,6 +92,7 @@ const DAEMON_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// result that still needs attention stays longer.
 const NOTIFY_TIMEOUT_MS: i32 = 5_000;
 const NOTIFY_PROBLEM_TIMEOUT_MS: i32 = 8_000;
+const NOTIFY_HINT_TIMEOUT_MS: i32 = 4_000;
 /// A focus-loss hide is silent by design, so the first one explains where
 /// the window went. Later hides stay quiet: the user opted into the feature
 /// and the tray icon already shows the locked state.
@@ -157,6 +160,7 @@ struct LockRefusalSummary {
 
 struct TrayState {
     protected_count: usize,
+    has_folders: bool,
     hidden_windows: ((u64, u64), HashMap<String, u32>),
     /// Apps with a valid launch ticket. `None` means no daemon read has
     /// confirmed it, and the tray keeps a non-green state while nothing is
@@ -434,8 +438,7 @@ fn read_refusals(result: zbus::Result<LockRefusals>) -> Option<LockRefusals> {
 }
 
 fn resolve_app_names(ids: &[String]) -> Vec<String> {
-    let env = Env::current();
-    ids.iter().map(|id| display_name(id, &env)).collect()
+    display_names(ids, &Env::current())
 }
 
 /// Read the post-lock refusal summary under the ticket lock and publish it to
@@ -559,25 +562,33 @@ fn poll_tickets(
 enum Mode {
     Agent,
     Notifications(Vec<String>),
+    RecentFiles(Vec<String>),
     Usage,
 }
 
-const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply";
+const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply\n       shisa-agent recent-files sync\n       shisa-agent recent-files status --format=toml";
 
 /// Split the arguments before any connection is opened. `None` for the
 /// program name is already consumed by the caller. Everything that is not
-/// `notifications` becomes `Usage`, never the agent: `shisa-agent --help`
+/// `notifications` or `recent-files` becomes `Usage`, never the agent: `shisa-agent --help`
 /// once started a second tray that took over the window bus name.
 fn parse_mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> std::io::Result<Mode> {
     match args.next() {
         None => Ok(Mode::Agent),
-        Some(command) if command == "notifications" => args
-            .map(|arg| {
-                arg.into_string()
-                    .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
-            })
-            .collect::<std::io::Result<Vec<_>>>()
-            .map(Mode::Notifications),
+        Some(command) if command == "notifications" || command == "recent-files" => {
+            let recent = command == "recent-files";
+            let options = args
+                .map(|arg| {
+                    arg.into_string()
+                        .map_err(|_| std::io::Error::other("arguments must be UTF-8"))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if recent {
+                Ok(Mode::RecentFiles(options))
+            } else {
+                Ok(Mode::Notifications(options))
+            }
+        }
         Some(_) => Ok(Mode::Usage),
     }
 }
@@ -611,6 +622,15 @@ fn main() -> std::process::ExitCode {
                 }
             };
         }
+        Mode::RecentFiles(args) => {
+            return match recent_files::command(&args) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("recent-files: {error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
         Mode::Agent => {}
     }
 
@@ -638,6 +658,7 @@ fn main() -> std::process::ExitCode {
     let faillock_notifier: Arc<Mutex<FaillockNotifier>> = Arc::default();
     let tray = TrayState {
         protected_count: 0,
+        has_folders: false,
         hidden_windows: Default::default(),
         ticketed: None,
         last_lock: None,
@@ -703,10 +724,25 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    {
+        let conn = conn.clone();
+        thread::Builder::new()
+            .name("recent-files".into())
+            .spawn(move || {
+                if let Err(error) = recent_files::sync_from_daemon(&conn) {
+                    debug!("recent-files settings: {error}");
+                }
+            })
+            .expect("recent-files thread");
+    }
 
     let session = window::start(&backend, tracker.clone(), bus_actions, trusted_actions);
     if session.is_some() {
         media::start();
+        thread::Builder::new()
+            .name("settings-prewarm".into())
+            .spawn(prewarm_settings)
+            .expect("settings-prewarm thread");
     }
 
     // A window that lost focus longer than its app's delay is hidden
@@ -898,6 +934,9 @@ fn signal_loop(
         let Some(member) = message.header().member().map(|m| m.as_str().to_string()) else {
             continue;
         };
+        if member == "FoldersChanged" {
+            refresh.request(false);
+        }
         if member == "GlobalLocked" {
             queued.lock().unwrap().invalidate_restores();
             refresh.request(false);
@@ -979,25 +1018,31 @@ fn action_loop(
     faillock_notifier: &Mutex<FaillockNotifier>,
 ) {
     let mut tickets = TicketReader::default();
+    let mut settings = SettingsClient::default();
     dispatch_actions(
         rx,
         &queued,
         |request| unlock(request, backend, faillock_notifier),
         |action| {
             match action {
-                Action::LockAll => match lock("") {
-                    Ok(()) => {
-                        notify_lock_result(handle, dnd_hinted, &check_lock(backend));
-                    }
-                    Err(e) => {
-                        let language = i18n::current();
-                        let message = match language {
-                            Language::ZhCn => format!("锁定受保护应用失败：{e}"),
-                            Language::En => format!("Locking protected apps failed: {e}"),
-                        };
-                        notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
-                    }
-                },
+                Action::LockAll => {
+                    complete_lock_all(
+                        || lock("").map_err(|error| error.to_string()),
+                        || check_lock(backend),
+                        None,
+                        |report| notify_lock_result(handle, dnd_hinted, report),
+                        |error| notify_lock_failure(handle, error),
+                    );
+                }
+                Action::LockAllWithReply(reply) => {
+                    complete_lock_all(
+                        || lock("").map_err(|error| error.to_string()),
+                        || check_lock(backend),
+                        Some(reply),
+                        |report| notify_lock_result(handle, dnd_hinted, report),
+                        |error| notify_lock_failure(handle, error),
+                    );
+                }
                 Action::VerifyLockReport(reply) => {
                     let report = check_lock(backend);
                     // The caller gets its report before the notification, which
@@ -1013,8 +1058,8 @@ fn action_loop(
                         tickets.read(hidden)
                     });
                 }
-                Action::OpenSettings => open_settings(backend, false),
-                Action::OpenRestore => open_settings(backend, true),
+                Action::OpenSettings => open_settings(backend, &mut settings, false),
+                Action::OpenRestore => open_settings(backend, &mut settings, true),
             }
         },
     );
@@ -1029,6 +1074,32 @@ fn daemon_reads() -> zbus::Result<Connection> {
 fn lock(app: &str) -> zbus::Result<()> {
     let conn = Connection::system()?;
     ManagerProxyBlocking::new(&conn)?.lock(app)
+}
+
+fn complete_lock_all(
+    lock: impl FnOnce() -> Result<(), String>,
+    check: impl FnOnce() -> LockReport,
+    reply: Option<futures_channel::oneshot::Sender<Result<LockReport, String>>>,
+    notify_report: impl FnOnce(&LockReport),
+    notify_failure: impl FnOnce(&str),
+) {
+    let result = lock().map(|()| check());
+    if let Some(reply) = reply {
+        let _ = reply.send(result.clone());
+    }
+    match &result {
+        Ok(report) => notify_report(report),
+        Err(error) => notify_failure(error),
+    }
+}
+
+fn notify_lock_failure(handle: &Handle<TrayState>, error: &str) {
+    let language = i18n::current();
+    let message = match language {
+        Language::ZhCn => format!("全局锁定未完成：{}", i18n::error_text(error, language)),
+        Language::En => format!("Lock incomplete: {error}"),
+    };
+    notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
 }
 
 /// The compositor reported that the last window of a protected app closed.
@@ -1163,35 +1234,7 @@ fn notify_lock(
 /// after the previous result has expired. The focus-loss hint shares this
 /// path.
 fn notify(message: &str, timeout_ms: i32, icon: &str) -> bool {
-    let result = (|| -> zbus::Result<u32> {
-        // A hung notification service must not hold the action thread after
-        // the lock result is already known.
-        let conn = zbus::blocking::connection::Builder::session()?
-            .method_timeout(Duration::from_millis(750))
-            .build()?;
-        let proxy = Proxy::new(
-            &conn,
-            NOTIFY_SERVICE,
-            "/org/freedesktop/Notifications",
-            NOTIFY_SERVICE,
-        )?;
-        let hints = HashMap::<String, zbus::zvariant::Value>::new();
-        let id = proxy.call(
-            "Notify",
-            &(
-                "Shisa",
-                0u32,
-                icon,
-                "Shisa",
-                message,
-                Vec::<String>::new(),
-                hints,
-                timeout_ms,
-            ),
-        )?;
-        Ok(id)
-    })();
-    match result {
+    match shisa_core::dbus::notify(message, timeout_ms, icon) {
         Ok(_) => true,
         Err(e) => {
             warn!("notification: {e}");
@@ -1225,7 +1268,7 @@ fn hint_relock_once() {
             Language::ZhCn => "窗口失焦后已隐藏，左键托盘图标可恢复。",
             Language::En => "Window hidden on focus loss. Left-click the tray icon to restore.",
         };
-        if !notify(message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON) {
+        if !notify(message, NOTIFY_HINT_TIMEOUT_MS, LOCKED_ICON) {
             RELOCK_HINTED.store(false, Ordering::Relaxed);
         }
     });
@@ -1413,6 +1456,24 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
     }
 }
 
+const DISPLAY_ENV_KEYS: [&str; 3] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"];
+const SETTINGS_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Delay the background settings prewarm briefly so it does not compete with
+/// early graphical-session startup and lets the compositor export display vars.
+const SETTINGS_PREWARM_DELAY: Duration = Duration::from_millis(1500);
+
+/// Copy only display variables the agent lacks, skipping the systemd user
+/// manager query entirely when every display variable is already present.
+fn missing_display_env(
+    present: impl Fn(&str) -> bool,
+    read_manager: impl FnOnce() -> Vec<String>,
+) -> Vec<(String, String)> {
+    if DISPLAY_ENV_KEYS.iter().all(|key| present(key)) {
+        return Vec::new();
+    }
+    select_display_vars(read_manager(), present)
+}
+
 /// The display variables the systemd user manager knows about and this
 /// process lacks.
 ///
@@ -1420,17 +1481,33 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
 /// `DISPLAY` to the manager, so the agent's own environment may not have
 /// them. The GPUI settings window cannot open without one, so the missing
 /// values are copied from the manager onto the child.
-fn display_env() -> Vec<(String, String)> {
-    select_display_vars(manager_environment(), |key| env::var_os(key).is_some())
+fn display_env_with(session: Option<&Connection>) -> Vec<(String, String)> {
+    missing_display_env(
+        |key| env::var_os(key).is_some(),
+        || manager_environment_on(session),
+    )
 }
 
 /// The whole environment the session's systemd user manager exports.
+#[cfg(test)]
 fn manager_environment() -> Vec<String> {
-    let Ok(connection) = Connection::session() else {
-        return Vec::new();
+    manager_environment_on(None)
+}
+
+fn manager_environment_on(session: Option<&Connection>) -> Vec<String> {
+    let owned;
+    let connection = match session {
+        Some(conn) => conn,
+        None => {
+            let Ok(conn) = Connection::session() else {
+                return Vec::new();
+            };
+            owned = conn;
+            &owned
+        }
     };
     let Ok(manager) = Proxy::new(
-        &connection,
+        connection,
         "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1",
         "org.freedesktop.systemd1.Manager",
@@ -1448,7 +1525,6 @@ fn select_display_vars(
     variables: Vec<String>,
     present: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
-    const KEYS: [&str; 3] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"];
     variables
         .into_iter()
         .filter_map(|entry| {
@@ -1456,25 +1532,72 @@ fn select_display_vars(
                 .split_once('=')
                 .map(|(key, value)| (key.to_owned(), value.to_owned()))
         })
-        .filter(|(key, _)| KEYS.contains(&key.as_str()) && !present(key))
+        .filter(|(key, _)| DISPLAY_ENV_KEYS.contains(&key.as_str()) && !present(key))
         .collect()
 }
 
-fn open_settings(backend: &SharedBackend, restore: bool) {
-    // The absolute settings path keeps a user-writable directory earlier in
-    // PATH from supplying the launcher. SHISA_SETTINGS_BIN overrides it for
-    // development. Arch, Fedora, and Debian install the settings binary and
-    // systemd-run at these paths.
-    let bin = env::var_os("SHISA_SETTINGS_BIN")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/usr/bin/shisa-settings".into());
-    let missing = display_env();
-    if !missing.is_empty() {
-        debug!(
-            keys = missing.len(),
-            "settings: display env from the user manager"
-        );
+fn has_graphical_display(missing: &[(String, String)], present: impl Fn(&str) -> bool) -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|key| present(key) || missing.iter().any(|(name, _)| name == key))
+}
+
+fn settings_session_connection() -> zbus::Result<Connection> {
+    zbus::blocking::connection::Builder::session()?
+        .method_timeout(SETTINGS_ACTIVATE_TIMEOUT)
+        .build()
+}
+
+/// Reuses one session-bus connection on the action thread for activating an
+/// already resident settings process and querying missing display variables.
+#[derive(Default)]
+struct SettingsClient(Option<Connection>);
+
+impl SettingsClient {
+    fn connection(&mut self) -> Option<&Connection> {
+        if self.0.is_none() {
+            self.0 = settings_session_connection().ok();
+        }
+        self.0.as_ref()
     }
+
+    fn activate_existing(&mut self, restore: bool) -> bool {
+        let Some(connection) = self.connection() else {
+            return false;
+        };
+        match connection.call_method(
+            Some(SETTINGS_BUS_NAME),
+            SETTINGS_PATH,
+            Some(SETTINGS_INTERFACE),
+            "Activate",
+            &(restore,),
+        ) {
+            Ok(_) => true,
+            Err(error) => {
+                if !service_absent(&error) {
+                    self.0 = None;
+                }
+                false
+            }
+        }
+    }
+}
+
+/// The absolute settings path keeps a user-writable directory earlier in PATH
+/// from supplying the launcher. `SHISA_SETTINGS_BIN` overrides it for
+/// development. Arch, Fedora, and Debian install the settings binary and
+/// systemd-run at these paths.
+fn settings_binary() -> std::path::PathBuf {
+    env::var_os("SHISA_SETTINGS_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/bin/shisa-settings".into())
+}
+
+fn spawn_settings_process(
+    bin: &std::path::Path,
+    extra_args: &[&str],
+    missing: Vec<(String, String)>,
+) -> std::io::Result<std::process::Child> {
     // The agent's user unit is a cgroup. Stopping or restarting it would kill
     // every process in that group, including an open settings window. A
     // transient scope gives the window its own lifetime, so the user can
@@ -1482,31 +1605,86 @@ fn open_settings(backend: &SharedBackend, restore: bool) {
     let mut settings = Command::new("/usr/bin/systemd-run");
     settings
         .args(["--user", "--scope", "--collect", "--quiet", "--"])
-        .arg(bin);
-    if restore {
-        settings.arg("--restore-windows");
+        .arg(bin)
+        .args(extra_args)
+        .envs(missing);
+    settings.spawn()
+}
+
+/// Start a resident settings process with no window after graphical-session
+/// startup so the first tray click skips process launch, font scanning, and
+/// initial bus setup.
+fn prewarm_settings() {
+    thread::sleep(SETTINGS_PREWARM_DELAY);
+    if env::var_os("SHISA_NO_PREWARM").is_some() {
+        return;
     }
-    settings.envs(missing);
-    match settings.spawn() {
+    let bin = settings_binary();
+    if !bin.is_file() {
+        return;
+    }
+    let Ok(connection) = settings_session_connection() else {
+        return;
+    };
+    if !name_has_owner(&connection, "org.freedesktop.systemd1")
+        || name_has_owner(&connection, SETTINGS_BUS_NAME)
+    {
+        return;
+    }
+    let missing = display_env_with(Some(&connection));
+    if !has_graphical_display(&missing, |key| env::var_os(key).is_some()) {
+        return;
+    }
+    match spawn_settings_process(&bin, &["--background"], missing) {
+        Ok(mut child) => {
+            debug!("settings prewarmed");
+            let _ = child.wait();
+        }
+        Err(e) => debug!("settings prewarm: {e}"),
+    }
+}
+
+/// The tray brings an already open settings window forward. Wayland ignores
+/// the toolkit's focus request without an activation token, so ask the
+/// backend for it, the same way it restores an app. Two tries cover a window
+/// that is still being created.
+fn raise_settings(backend: &SharedBackend) {
+    let backend = backend.clone();
+    thread::spawn(move || {
+        for delay in [Duration::from_millis(300), Duration::from_millis(900)] {
+            thread::sleep(delay);
+            if let Some(backend) = backend.lock().unwrap().as_mut() {
+                backend.activate(BUS_NAME);
+            }
+        }
+    });
+}
+
+fn open_settings(backend: &SharedBackend, settings_client: &mut SettingsClient, restore: bool) {
+    if settings_client.activate_existing(restore) {
+        info!("settings activated");
+        if !restore {
+            raise_settings(backend);
+        }
+        return;
+    }
+    let bin = settings_binary();
+    let missing = display_env_with(settings_client.connection());
+    if !missing.is_empty() {
+        debug!(
+            keys = missing.len(),
+            "settings: display env from the user manager"
+        );
+    }
+    let args: &[&str] = if restore { &["--restore-windows"] } else { &[] };
+    match spawn_settings_process(&bin, args, missing) {
         // The agent outlives every settings process, so each launch that
         // nobody waits for stays a zombie. A second instance exits at once
         // after forwarding activation over D-Bus, so the count grows quickly.
         Ok(child) => {
             info!("settings opened");
-            // The tray brings an already open settings window forward. Wayland
-            // ignores the toolkit's focus request without an activation token,
-            // so ask the backend for it, the same way it restores an
-            // app. Two tries cover a window that is still being created.
             if !restore {
-                let backend = backend.clone();
-                thread::spawn(move || {
-                    for delay in [Duration::from_millis(300), Duration::from_millis(900)] {
-                        thread::sleep(delay);
-                        if let Some(backend) = backend.lock().unwrap().as_mut() {
-                            backend.activate(BUS_NAME);
-                        }
-                    }
-                });
+                raise_settings(backend);
             }
             thread::spawn(move || {
                 let mut child = child;
@@ -1531,6 +1709,14 @@ mod tests {
             (
                 vec!["notifications", "status", "--format=toml"],
                 Mode::Notifications(vec!["status".into(), "--format=toml".into()]),
+            ),
+            (
+                vec!["recent-files", "sync"],
+                Mode::RecentFiles(vec!["sync".into()]),
+            ),
+            (
+                vec!["recent-files", "status", "--format=toml"],
+                Mode::RecentFiles(vec!["status".into(), "--format=toml".into()]),
             ),
             (vec!["--help"], Mode::Usage),
             (vec!["status"], Mode::Usage),
@@ -1637,6 +1823,61 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_lock_failure_notifies_once_after_the_settings_window_exits() {
+        let (reply, wait) = futures_channel::oneshot::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let worker_notices = notices.clone();
+        let worker = std::thread::spawn(move || {
+            complete_lock_all(
+                move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err("folder service unavailable".to_string())
+                },
+                || panic!("window check must not run after a failed lock"),
+                Some(reply),
+                |_| panic!("a failed lock has no window report"),
+                |error| {
+                    worker_notices.lock().unwrap().push(error.to_string());
+                },
+            );
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(wait);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            *notices.lock().unwrap(),
+            vec!["folder service unavailable".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_completed_lock_checks_windows_once_and_replies_once() {
+        let (reply, wait) = futures_channel::oneshot::channel();
+        let mut checks = 0;
+        let mut notices = 0;
+        complete_lock_all(
+            || Ok(()),
+            || {
+                checks += 1;
+                (LOCK_CONFIRMED, 1, 2, 2, Vec::new())
+            },
+            Some(reply),
+            |report| {
+                assert_eq!(report.2, 2);
+                notices += 1;
+            },
+            |_| panic!("a completed lock must not report failure"),
+        );
+        let result = futures_lite::future::block_on(wait).unwrap();
+        assert_eq!(result.unwrap().2, 2);
+        assert_eq!((checks, notices), (1, 1));
+    }
+
+    #[test]
     fn the_tray_keeps_a_reserve_when_bus_callers_fill_the_queue() {
         let (tx, requests) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
         let queued = Arc::<Mutex<QueueState>>::default();
@@ -1667,6 +1908,7 @@ mod tests {
             hidden_windows: ((1, 1), HashMap::from([("org.kde.kate".into(), 2)])),
             ticketed: None,
             protected_count: 2,
+            has_folders: false,
             last_lock: Some("已收起 2 个窗口".into()),
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1702,6 +1944,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: None,
             protected_count: 0,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1715,6 +1958,13 @@ mod tests {
         };
         assert!(!lock_all.enabled);
         assert!(lock_all.label.contains("没有受保护的应用"));
+        let folder_only = TrayState {
+            has_folders: true,
+            ..tray
+        };
+        assert!(
+            matches!(&folder_only.menu()[1], MenuItem::Standard(item) if item.enabled && item.label.contains("文件夹"))
+        );
     }
 
     #[test]
@@ -1724,6 +1974,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: None,
             protected_count: 2,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: true,
@@ -1746,6 +1997,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: Some(TicketCounts::default()),
             protected_count: 1,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1798,6 +2050,7 @@ mod tests {
                 total: 2,
             }),
             protected_count: 2,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1855,6 +2108,7 @@ mod tests {
             hidden_windows: ((1, 1), HashMap::from([("org.kde.kate".into(), 2)])),
             ticketed: None,
             protected_count: 1,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -1962,6 +2216,7 @@ mod tests {
             hidden_windows: Default::default(),
             ticketed: Some(TicketCounts::default()),
             protected_count: 1,
+            has_folders: false,
             last_lock: None,
             refusals: LockRefusalSummary::default(),
             offline: false,
@@ -2180,7 +2435,7 @@ mod tests {
                 || true
             )
             .summary,
-            "已锁定，已隐藏 2/2 个受保护窗口"
+            "已锁定。已隐藏 2 个窗口。"
         );
         assert_eq!(
             lock_notification(
@@ -2190,7 +2445,7 @@ mod tests {
                 || true
             )
             .summary,
-            "Lock applied. Hid 2 of 2 protected windows"
+            "Locked. Hid 2 windows."
         );
     }
 
@@ -2286,6 +2541,51 @@ mod tests {
     fn a_complete_environment_gets_nothing() {
         let variables = vec!["WAYLAND_DISPLAY=wayland-1".to_string()];
         assert!(select_display_vars(variables, |_| true).is_empty());
+    }
+
+    #[test]
+    fn complete_display_env_skips_manager_query() {
+        let mut queried = false;
+        let missing = missing_display_env(
+            |_| true,
+            || {
+                queried = true;
+                vec!["WAYLAND_DISPLAY=wayland-1".to_string()]
+            },
+        );
+        assert!(missing.is_empty());
+        assert!(!queried);
+
+        let mut queried_when_missing = false;
+        let missing = missing_display_env(
+            |key| key != "WAYLAND_DISPLAY",
+            || {
+                queried_when_missing = true;
+                vec![
+                    "WAYLAND_DISPLAY=wayland-1".to_string(),
+                    "DISPLAY=:0".to_string(),
+                ]
+            },
+        );
+        assert!(queried_when_missing);
+        assert_eq!(
+            missing,
+            vec![("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string())]
+        );
+    }
+
+    #[test]
+    fn graphical_display_check_covers_local_and_copied_vars() {
+        assert!(!has_graphical_display(&[], |_| false));
+        assert!(has_graphical_display(&[], |key| key == "WAYLAND_DISPLAY"));
+        assert!(has_graphical_display(
+            &[("DISPLAY".to_string(), ":0".to_string())],
+            |_| false,
+        ));
+        assert!(!has_graphical_display(
+            &[("XAUTHORITY".to_string(), "/tmp/xauth".to_string())],
+            |_| false,
+        ));
     }
 
     #[test]
