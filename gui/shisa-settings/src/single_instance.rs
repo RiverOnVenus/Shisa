@@ -4,12 +4,9 @@
 //! a time. A second launch forwards its `--restore-windows` flag to the running
 //! instance over the session bus and exits immediately.
 
+use shisa_core::dbus::{SETTINGS_BUS_NAME, SETTINGS_INTERFACE, SETTINGS_PATH};
 use std::time::Duration;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
-
-const SERVICE_NAME: &str = "io.github.RiverOnVenus.Shisa.Settings";
-const OBJECT_PATH: &str = "/io/github/RiverOnVenus/Shisa/Settings";
-const INTERFACE_NAME: &str = "io.github.RiverOnVenus.Shisa.Settings";
 
 pub struct Activation {
     pub restore: bool,
@@ -54,7 +51,7 @@ pub fn acquire(restore: bool) -> SingleInstance {
 
 async fn claim(conn: &zbus::Connection) -> bool {
     matches!(
-        conn.request_name_with_flags(SERVICE_NAME, RequestNameFlags::DoNotQueue.into())
+        conn.request_name_with_flags(SETTINGS_BUS_NAME, RequestNameFlags::DoNotQueue.into())
             .await,
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner)
     )
@@ -74,7 +71,7 @@ async fn acquire_async(
     };
     let Ok(conn) = builder
         .method_timeout(Duration::from_secs(3))
-        .serve_at(OBJECT_PATH, Activator { tx: tx.clone() })
+        .serve_at(SETTINGS_PATH, Activator { tx: tx.clone() })
         .expect("valid settings object path")
         .build()
         .await
@@ -97,9 +94,9 @@ async fn acquire_async(
     // Another instance owns the name; forward the launch request to it.
     let Err(error) = conn
         .call_method(
-            Some(SERVICE_NAME),
-            OBJECT_PATH,
-            Some(INTERFACE_NAME),
+            Some(SETTINGS_BUS_NAME),
+            SETTINGS_PATH,
+            Some(SETTINGS_INTERFACE),
             "Activate",
             &(restore,),
         )

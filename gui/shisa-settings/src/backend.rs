@@ -20,6 +20,7 @@ use shisa_core::plasma_notifications;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zbus::MatchRule;
@@ -446,6 +447,7 @@ pub struct LiveBackend {
     links: Links,
     bus: Bus,
     icons: IconResolver,
+    retained: Arc<AtomicBool>,
 }
 
 impl LiveBackend {
@@ -454,7 +456,20 @@ impl LiveBackend {
             links: Links::default(),
             bus,
             icons: IconResolver::default(),
+            retained: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// True after a change call was attempted in this process. polkit may
+    /// have stored its retained `auth_admin_keep` decision even when the
+    /// change later failed.
+    pub fn retains_authorization(&self) -> bool {
+        self.retained.load(Ordering::Acquire)
+    }
+
+    fn changed(&self, result: zbus::Result<()>) -> R<()> {
+        self.retained.store(true, Ordering::Release);
+        result.map_err(err)
     }
 }
 
@@ -592,7 +607,7 @@ impl SettingsBackend for LiveBackend {
                 return Err(error);
             }
             let manager = self.bus.settings_manager().await?;
-            manager.disable_notification_hiding().await.map_err(err)?;
+            self.changed(manager.disable_notification_hiding().await)?;
             notification_command(vec!["reset".into(), "--apply".into()]).await?;
             Ok(())
         })
@@ -715,45 +730,48 @@ impl SettingsBackend for LiveBackend {
     fn set_protected(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager.set_protected(&app_id, on).await.map_err(err)
+            self.changed(manager.set_protected(&app_id, on).await)
         })
     }
 
     fn set_grace(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(
-                    &app_id,
-                    "grace_seconds",
-                    zbus::zvariant::Value::from(seconds),
-                )
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(
+                        &app_id,
+                        "grace_seconds",
+                        zbus::zvariant::Value::from(seconds),
+                    )
+                    .await,
+            )
         })
     }
 
     fn set_autostart(&self, app_id: String, allow: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(&app_id, "autostart", zbus::zvariant::Value::from(allow))
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(&app_id, "autostart", zbus::zvariant::Value::from(allow))
+                    .await,
+            )
         })
     }
 
     fn set_relock(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(
-                    &app_id,
-                    "relock_after_unfocus_seconds",
-                    zbus::zvariant::Value::from(seconds),
-                )
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(
+                        &app_id,
+                        "relock_after_unfocus_seconds",
+                        zbus::zvariant::Value::from(seconds),
+                    )
+                    .await,
+            )
         })
     }
 
@@ -764,62 +782,67 @@ impl SettingsBackend for LiveBackend {
     ) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(
-                    &app_id,
-                    "notification_hiding",
-                    zbus::zvariant::Value::from(mode.as_str()),
-                )
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(
+                        &app_id,
+                        "notification_hiding",
+                        zbus::zvariant::Value::from(mode.as_str()),
+                    )
+                    .await,
+            )
         })
     }
 
     fn set_paths(&self, app_id: String, paths: Vec<String>) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(&app_id, "paths", zbus::zvariant::Value::from(paths))
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(&app_id, "paths", zbus::zvariant::Value::from(paths))
+                    .await,
+            )
         })
     }
 
     fn set_clear_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option("", "clear_on_screen_lock", zbus::zvariant::Value::from(on))
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option("", "clear_on_screen_lock", zbus::zvariant::Value::from(on))
+                    .await,
+            )
         })
     }
 
     fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(
-                    "",
-                    "clear_clipboard_on_lock",
-                    zbus::zvariant::Value::from(on),
-                )
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(
+                        "",
+                        "clear_clipboard_on_lock",
+                        zbus::zvariant::Value::from(on),
+                    )
+                    .await,
+            )
         })
     }
 
     fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.bus.settings_manager().await?;
-            manager
-                .set_option(
-                    "",
-                    "prompt_timeout_seconds",
-                    zbus::zvariant::Value::from(seconds),
-                )
-                .await
-                .map_err(err)
+            self.changed(
+                manager
+                    .set_option(
+                        "",
+                        "prompt_timeout_seconds",
+                        zbus::zvariant::Value::from(seconds),
+                    )
+                    .await,
+            )
         })
     }
 
@@ -909,6 +932,25 @@ mod tests {
     fn changing_settings_requires_a_confirmed_registration() {
         let bus = Bus::default();
         assert!(smol::block_on(bus.settings_manager()).is_err());
+    }
+
+    #[test]
+    fn a_change_attempt_marks_possible_retained_authorization() {
+        let backend = LiveBackend::new(Bus::default());
+        assert!(!backend.retains_authorization());
+        let call = zbus::Message::method_call("/Test", "Change")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let reply = zbus::Message::error(&call.header(), "org.freedesktop.DBus.Error.Failed")
+            .unwrap()
+            .build(&"denied")
+            .unwrap();
+        assert!(backend.changed(Err(zbus::Error::from(reply))).is_err());
+        assert!(backend.retains_authorization());
+        let fresh = LiveBackend::new(Bus::default());
+        assert!(fresh.changed(Ok(())).is_ok());
+        assert!(fresh.retains_authorization());
     }
 
     #[test]

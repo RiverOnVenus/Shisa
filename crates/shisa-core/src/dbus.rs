@@ -13,6 +13,10 @@ pub const INTERFACE: &str = "io.github.RiverOnVenus.Shisa.Manager";
 pub const WINDOW_BUS_NAME: &str = "io.github.RiverOnVenus.Shisa.Window";
 pub const WINDOW_PATH: &str = "/io/github/RiverOnVenus/Shisa/Window";
 pub const WINDOW_INTERFACE: &str = "io.github.RiverOnVenus.Shisa.Window";
+/// The single-instance settings process on the session bus.
+pub const SETTINGS_BUS_NAME: &str = "io.github.RiverOnVenus.Shisa.Settings";
+pub const SETTINGS_PATH: &str = "/io/github/RiverOnVenus/Shisa/Settings";
+pub const SETTINGS_INTERFACE: &str = "io.github.RiverOnVenus.Shisa.Settings";
 /// polkit actions, defined in io.github.<user>.Shisa.policy.
 pub const POLKIT_LAUNCH: &str = "io.github.RiverOnVenus.Shisa.launch";
 pub const POLKIT_CHANGE: &str = "io.github.RiverOnVenus.Shisa.change";

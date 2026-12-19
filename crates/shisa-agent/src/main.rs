@@ -14,7 +14,8 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::{Tray, menu::MenuItem};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, FaillockRow, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL,
-    LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, method_absent,
+    LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, SETTINGS_BUS_NAME,
+    SETTINGS_INTERFACE, SETTINGS_PATH, method_absent,
 };
 use shisa_core::desktop::{Env, display_name};
 use shisa_core::i18n::{self, Language, faillock_lockout_text, lock_report_text};
@@ -1469,7 +1470,49 @@ fn select_display_vars(
         .collect()
 }
 
+const SETTINGS_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn activate_existing_settings(restore: bool) -> bool {
+    let Ok(connection) = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(SETTINGS_ACTIVATE_TIMEOUT).build())
+    else {
+        return false;
+    };
+    connection
+        .call_method(
+            Some(SETTINGS_BUS_NAME),
+            SETTINGS_PATH,
+            Some(SETTINGS_INTERFACE),
+            "Activate",
+            &(restore,),
+        )
+        .is_ok()
+}
+
+/// The tray brings an already open settings window forward. Wayland ignores
+/// the toolkit's focus request without an activation token, so ask the
+/// backend for it, the same way it restores an app. Two tries cover a window
+/// that is still being created.
+fn raise_settings(backend: &SharedBackend) {
+    let backend = backend.clone();
+    thread::spawn(move || {
+        for delay in [Duration::from_millis(300), Duration::from_millis(900)] {
+            thread::sleep(delay);
+            if let Some(backend) = backend.lock().unwrap().as_mut() {
+                backend.activate(BUS_NAME);
+            }
+        }
+    });
+}
+
 fn open_settings(backend: &SharedBackend, restore: bool) {
+    if activate_existing_settings(restore) {
+        info!("settings activated");
+        if !restore {
+            raise_settings(backend);
+        }
+        return;
+    }
     // The absolute settings path keeps a user-writable directory earlier in
     // PATH from supplying the launcher. SHISA_SETTINGS_BIN overrides it for
     // development. Arch, Fedora, and Debian install the settings binary and
@@ -1502,20 +1545,8 @@ fn open_settings(backend: &SharedBackend, restore: bool) {
         // after forwarding activation over D-Bus, so the count grows quickly.
         Ok(child) => {
             info!("settings opened");
-            // The tray brings an already open settings window forward. Wayland
-            // ignores the toolkit's focus request without an activation token,
-            // so ask the backend for it, the same way it restores an
-            // app. Two tries cover a window that is still being created.
             if !restore {
-                let backend = backend.clone();
-                thread::spawn(move || {
-                    for delay in [Duration::from_millis(300), Duration::from_millis(900)] {
-                        thread::sleep(delay);
-                        if let Some(backend) = backend.lock().unwrap().as_mut() {
-                            backend.activate(BUS_NAME);
-                        }
-                    }
-                });
+                raise_settings(backend);
             }
             thread::spawn(move || {
                 let mut child = child;

@@ -103,8 +103,9 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             follow_theme(cx);
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            let close_backend = backend.clone();
+            cx.on_window_closed(move |cx, _| {
+                if cx.windows().is_empty() && close_backend.retains_authorization() {
                     cx.quit();
                 }
             })

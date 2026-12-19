@@ -48,14 +48,9 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    async fn read(backend: &dyn SettingsBackend, installed: Option<InstalledRead>) -> Self {
-        let (counts, (), protected, refusals, folders) = futures_util::join!(
+    async fn read(backend: &dyn SettingsBackend) -> Self {
+        let (counts, protected, refusals, folders) = futures_util::join!(
             backend.hidden_apps(),
-            async {
-                if let Some(read) = installed {
-                    read.await
-                }
-            },
             backend.list_apps(),
             backend.refusals_since_lock(),
             backend.has_folders(),
@@ -216,19 +211,19 @@ impl RestoreView {
         self.load(true, window, cx);
     }
 
-    fn fetch_installed(&mut self, cx: &mut Context<Self>) -> Option<InstalledRead> {
+    fn fetch_installed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use futures_util::FutureExt;
         if self
             .installed_next_try
             .is_some_and(|next| cx.background_executor().now() < next)
         {
-            return None;
+            return;
         }
         if self.installed_in_flight.is_none() {
             let backend = self.backend.clone();
-            let read = cx.spawn(async move |this, cx| {
+            let read = cx.spawn_in(window, async move |this, cx| {
                 let result = backend.list_installed().await;
-                let _ = this.update(cx, |view, cx| {
+                let _ = this.update_in(cx, |view, window, cx| {
                     let age = if let Ok(rows) = result {
                         view.installed_index = Some(
                             rows.into_iter()
@@ -238,6 +233,9 @@ impl RestoreView {
                                 })
                                 .collect(),
                         );
+                        view.apply_installed_names();
+                        view.load_row_icons(window.scale_factor(), window, cx);
+                        cx.notify();
                         INSTALLED_AGE
                     } else {
                         INSTALLED_RETRY
@@ -248,7 +246,27 @@ impl RestoreView {
             });
             self.installed_in_flight = Some(read.shared());
         }
-        self.installed_in_flight.clone()
+    }
+
+    fn apply_installed_names(&mut self) {
+        let Some(installed) = self.installed_index.as_ref() else {
+            return;
+        };
+        let selected = self.rows.get(self.selected_index).map(|row| row.id.clone());
+        for row in &mut self.rows {
+            let Some(app) = installed.get(&row.id) else {
+                continue;
+            };
+            row.name = app.name.clone();
+            row.icon = app.icon.clone();
+        }
+        self.rows
+            .sort_by_cached_key(|row| (row.name.to_lowercase(), row.id.clone()));
+        self.selected_index = self
+            .rows
+            .iter()
+            .position(|row| Some(&row.id) == selected.as_ref())
+            .unwrap_or(0);
     }
 
     fn load(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -267,9 +285,9 @@ impl RestoreView {
             }));
         }
         let backend = self.backend.clone();
-        let installed = self.fetch_installed(cx);
+        self.fetch_installed(window, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let snapshot = Snapshot::read(backend.as_ref(), installed).await;
+            let snapshot = Snapshot::read(backend.as_ref()).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 if background {
                     view.refreshing = false
@@ -412,7 +430,7 @@ impl RestoreView {
         self.error.clear();
         cx.notify();
         let backend = self.backend.clone();
-        let installed = self.fetch_installed(cx);
+        self.fetch_installed(window, cx);
         let wait_interval = self.wait_interval;
         cx.spawn_in(window, async move |this, cx| {
             let outcome = backend.restore_hidden(id.clone()).await;
@@ -428,7 +446,7 @@ impl RestoreView {
                     cx.background_executor().timer(wait_interval).await;
                 }
             }
-            let snapshot = Snapshot::read(backend.as_ref(), installed).await;
+            let snapshot = Snapshot::read(backend.as_ref()).await;
             let failed = !confirmed
                 || snapshot
                     .counts
@@ -483,7 +501,7 @@ impl RestoreView {
         self.error.clear();
         cx.notify();
         let backend = self.backend.clone();
-        let installed = self.fetch_installed(cx);
+        self.fetch_installed(window, cx);
         let lang = self.lang;
         let wait_interval = self.wait_interval;
         cx.spawn_in(window, async move |this, cx| {
@@ -499,7 +517,7 @@ impl RestoreView {
                     cx.background_executor().timer(wait_interval).await;
                 }
             }
-            let snapshot = Snapshot::read(backend.as_ref(), installed).await;
+            let snapshot = Snapshot::read(backend.as_ref()).await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.apply_snapshot(snapshot, false, window, cx);
                 view.busy_lock = false;

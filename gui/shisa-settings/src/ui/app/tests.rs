@@ -1089,6 +1089,27 @@ fn duplicate_restore_names_show_ids_in_stable_order(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn restore_rows_show_before_installed_names_arrive(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (sender, receiver) = async_channel::bounded(1);
+    *mock.scan_gate.lock().unwrap() = Some(receiver);
+    let (handle, view) = mount(cx, |window, cx| restore(mock.clone(), window, cx));
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert!(!view.loading);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].id, CHAT);
+        assert_eq!(view.rows[0].name, CHAT);
+    });
+    sender.try_send(()).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert_eq!(view.read(cx).rows[0].name, "WeChat"));
+    update(cx, handle, &view, |view, _, _| {
+        assert_eq!(view.rows[0].name, "WeChat");
+    });
+}
+
+#[gpui_kit::test]
 fn unconfirmed_restore_keeps_the_panel_open(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         keep_hidden: true,
@@ -1140,10 +1161,10 @@ fn refresh_and_restore_share_an_expired_scan(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes(handle, "enter");
     assert_eq!(*mock.scans.lock().unwrap(), 2);
-    cx.update(|cx| assert!(view.read(cx).opening.is_some()));
+    cx.update(|cx| assert_eq!(view.read(cx).notice, "Restored."));
     sender.try_send(()).unwrap();
     cx.run_until_parked();
-    cx.update(|cx| assert_eq!(view.read(cx).notice, "Restored."));
+    assert_eq!(*mock.scans.lock().unwrap(), 2);
 }
 
 #[gpui_kit::test]
