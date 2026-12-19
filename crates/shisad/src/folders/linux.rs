@@ -68,6 +68,20 @@ fn identity(file: &File) -> io::Result<Identity> {
     })
 }
 
+fn supported(file: &File) -> io::Result<()> {
+    if matches!(
+        filesystem(file)?.f_type,
+        libc::EXT4_SUPER_MAGIC
+            | libc::BTRFS_SUPER_MAGIC
+            | libc::XFS_SUPER_MAGIC
+            | libc::F2FS_SUPER_MAGIC
+    ) {
+        Ok(())
+    } else {
+        Err(Error::other("unsupported folder filesystem"))
+    }
+}
+
 fn open_directory(parent: &File, name: &str) -> io::Result<File> {
     if matches!(name, "" | "." | "..") || name.contains('/') {
         return Err(Error::other("invalid folder component"));
@@ -113,34 +127,43 @@ impl Linux {
     fn target(&self, path: &str) -> io::Result<(File, bool)> {
         let home =
             shisa_core::users::home(self.uid).ok_or_else(|| Error::other("no home directory"))?;
-        if home.parent() != Some(Path::new("/home"))
-            || !Path::new(path).starts_with(&home)
-            || Path::new(path) == home
-        {
-            return Err(Error::other("choose a folder inside your home directory"));
+        let path_ref = Path::new(path);
+        let in_home = path_ref.starts_with(&home);
+        let outside =
+            || Error::other("choose a folder inside your home directory or an owned mount");
+        if in_home && (home.parent() != Some(Path::new("/home")) || path_ref == home) {
+            return Err(outside());
         }
         let mut parent = File::open("/")?;
         let mut prefix = std::path::PathBuf::from("/");
-        let mut home_mount = None;
+        let mut parent_mount = stat(&parent)?.stx_mnt_id;
+        let mut boundary = None;
         for part in path[1..].split('/') {
             prefix.push(part);
             parent = open_directory(&parent, part)?;
             let info = stat(&parent)?;
-            if prefix == home {
-                if !matches!(
-                    filesystem(&parent)?.f_type,
-                    libc::EXT4_SUPER_MAGIC
-                        | libc::BTRFS_SUPER_MAGIC
-                        | libc::XFS_SUPER_MAGIC
-                        | libc::F2FS_SUPER_MAGIC
-                ) {
-                    return Err(Error::other("unsupported home filesystem"));
+            if in_home {
+                if prefix == home {
+                    supported(&parent)?;
+                    if info.stx_uid != self.uid {
+                        return Err(Error::other("folder belongs to another account"));
+                    }
+                    boundary = Some(info.stx_mnt_id);
                 }
-                home_mount = Some(info.stx_mnt_id);
-            }
-            if let Some(mount_id) = home_mount {
+                if let Some(mount_id) = boundary {
+                    if info.stx_mnt_id != mount_id {
+                        if prefix == path_ref {
+                            return Ok((parent, true));
+                        }
+                        return Err(Error::other("nested mount in folder path"));
+                    }
+                    if info.stx_uid != self.uid {
+                        return Err(Error::other("folder belongs to another account"));
+                    }
+                }
+            } else if let Some(mount_id) = boundary {
                 if info.stx_mnt_id != mount_id {
-                    if prefix == Path::new(path) {
+                    if prefix == path_ref {
                         return Ok((parent, true));
                     }
                     return Err(Error::other("nested mount in folder path"));
@@ -148,7 +171,20 @@ impl Linux {
                 if info.stx_uid != self.uid {
                     return Err(Error::other("folder belongs to another account"));
                 }
+            } else if info.stx_mnt_id != parent_mount {
+                if prefix == path_ref {
+                    return Err(Error::other("folder is a mount point"));
+                }
+                supported(&parent)?;
+                if info.stx_uid != self.uid {
+                    return Err(Error::other("folder belongs to another account"));
+                }
+                boundary = Some(info.stx_mnt_id);
             }
+            parent_mount = info.stx_mnt_id;
+        }
+        if boundary.is_none() {
+            return Err(outside());
         }
         Ok((parent, false))
     }

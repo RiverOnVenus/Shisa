@@ -243,10 +243,13 @@ const ERROR_TEXT: &[(&str, &str)] = &[
         "文件夹已受保护，或与已有的保护路径重叠。",
     ),
     ("folder is not protected", "此文件夹未受保护。"),
-    ("choose a folder inside", "请选择主目录内的文件夹。"),
     (
-        "unsupported home filesystem",
-        "主目录所在的文件系统暂不受支持。",
+        "choose a folder inside",
+        "请选择主目录或自有挂载点内的文件夹。",
+    ),
+    (
+        "unsupported folder filesystem",
+        "文件夹所在的文件系统暂不受支持。",
     ),
     ("folder identity changed", "原文件夹已更换，请重新登记。"),
     ("folder belongs to another account", "目录属于其他用户。"),

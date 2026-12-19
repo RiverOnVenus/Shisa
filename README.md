@@ -77,7 +77,7 @@ General also has **Clear clipboard on lock**, off by default. When enabled, a gl
 
 ### Folder protection
 
-Folder protection requires a build that includes `shisa-folders`. Choose up to 64 non-overlapping folders under your own `/home/<user>` on ext4, Btrfs, XFS or F2FS. The path must stay on the home mount, use directories you own and contain no symbolic links. Leave the home directory itself and mount points out of the selection.
+Folder protection requires a build that includes `shisa-folders`. Choose up to 64 non-overlapping folders in your own `/home/<user>` or under a local mount you own, on ext4, Btrfs, XFS or F2FS. The path must stay on that mount, use directories you own and contain no symbolic links. Leave the home directory itself, mount roots and mount points out of the selection.
 
 ```sh
 shisa folder protect "$HOME/Videos/Private"

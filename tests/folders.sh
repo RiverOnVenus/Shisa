@@ -17,17 +17,22 @@ unshare --map-auto --map-user=1000 --map-group=1000 --setuid=0 --setgid=0 \
     --cap-add CAP_SYS_ADMIN --cap-add CAP_DAC_READ_SEARCH \
     --cap-add CAP_SETUID --cap-add CAP_SETGID --cap-add CAP_SETPCAP \
     --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-    --proc /proc --dev /dev --dir /run --dir /var/lib --dir /home --chmod 0755 /home \
+    --proc /proc --dev /dev --dir /run --dir /var/lib --dir /mnt --dir /home --chmod 0755 /home \
     --bind "$home" /home/test --ro-bind "$helper" /helper \
     --file 3 /etc/passwd --chdir / /usr/bin/bash -euo pipefail \
     3<<<'test:x:1000:1000::/home/test:/usr/bin/bash' <<'SANDBOX'
 umask 077
 mkdir /run/shisa-folders /var/lib/shisa-folders
+mkdir /mnt/data
+mount --bind /home/test/Other /mnt/data
 helper=(setpriv --bounding-set=-all,+sys_admin,+dac_read_search --no-new-privs /helper)
 user=(setpriv --reuid=1000 --regid=1000 --clear-groups)
 socket=/run/shisa-folders/control
 folder=/home/test/Videos/Private
+data=/mnt/data/Private
 moved='/home/test/Moved videos\040'
+"${user[@]}" mkdir "$data"
+printf 'data\n' | "${user[@]}" tee "$data/sample" >/dev/null
 
 start() {
     "${helper[@]}" &
@@ -46,9 +51,15 @@ stop() {
 }
 
 request() {
-    local result
-    result=$(printf '1000\t%s\t%s\n' "$1" "$folder" | socat - "UNIX-CONNECT:$socket")
+    local action=$1 path=${2:-$folder}
+    result=$(printf '1000\t%s\t%s\n' "$action" "$path" | socat - "UNIX-CONNECT:$socket")
     [[ $result == ok ]] || { echo "$result" >&2; exit 1; }
+}
+
+reject() {
+    local action=$1 path=$2
+    result=$(printf '1000\t%s\t%s\n' "$action" "$path" | socat - "UNIX-CONNECT:$socket")
+    [[ $result == error$'\t'* ]] || { echo "expected rejection: $result" >&2; exit 1; }
 }
 
 start
@@ -73,6 +84,15 @@ request unprotect
 mountpoint -q "$folder"
 umount "$folder"
 [[ $("${user[@]}" cat "$moved/Private/sample") == "video data" ]]
+reject protect /mnt/data
+request protect "$data"
+mountpoint -q "$data"
+if "${user[@]}" cat "$data/sample" 2>/dev/null; then exit 1; fi
+request unlock "$data"
+[[ $("${user[@]}" cat "$data/sample") == "data" ]]
+request lock "$data"
+request unprotect "$data"
+[[ $("${user[@]}" cat "$data/sample") == "data" ]]
 stop
 echo "Folder lock and recovery checks passed"
 SANDBOX

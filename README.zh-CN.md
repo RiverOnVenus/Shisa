@@ -77,7 +77,7 @@ systemctl --user enable --now shisa-agent.service
 
 ### 文件夹保护
 
-文件夹保护需要包含 `shisa-folders` 的版本。每个账号最多可登记 64 个互不包含的文件夹，支持 ext4、Btrfs、XFS 和 F2FS。请选择自己主目录 `/home/<用户名>` 下的子目录。从主目录到目标文件夹的各级目录都必须归自己所有，路径中不能有符号链接，也不能跨越挂载点。主目录本身和挂载点无法登记。
+文件夹保护需要包含 `shisa-folders` 的版本。每个账号最多可登记 64 个互不包含的文件夹，支持 ext4、Btrfs、XFS 和 F2FS。请选择自己主目录 `/home/<用户名>` 下或自有挂载点内的子目录。从主目录或挂载点到目标文件夹的各级目录都必须归自己所有，路径中不能有符号链接，也不能跨越挂载点。主目录本身、挂载点根目录和挂载点无法登记。
 
 ```sh
 shisa folder protect "$HOME/Videos/Private"

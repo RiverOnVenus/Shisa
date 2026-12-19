@@ -6,14 +6,14 @@ The [user guide](../../README.md#folder-protection) covers Settings, Dolphin and
 
 The [manager](../../crates/shisad/src/bus.rs) derives the UID from the system bus. `Folder(action, path)` accepts four operations for that account.
 
-| Operation | Authorization | Effect |
-| --- | --- | --- |
-| `protect` | `folder-protect` | Record the original directory, then lock it. |
-| `lock` | None | Cover a registered directory. Repeated locks keep a single mount. |
-| `unlock` | `folder-unlock` | Detach the cover and keep the registration. |
-| `unprotect` | `folder-remove` | Release the cover before deleting the registration. |
+| Operation   | Authorization    | Effect                                                            |
+| ----------- | ---------------- | ----------------------------------------------------------------- |
+| `protect`   | `folder-protect` | Record the original directory, then lock it.                      |
+| `lock`      | None             | Cover a registered directory. Repeated locks keep a single mount. |
+| `unlock`    | `folder-unlock`  | Detach the cover and keep the registration.                       |
+| `unprotect` | `folder-remove`  | Release the cover before deleting the registration.               |
 
-The [registry](../../crates/shisad/src/folders/registry.rs) holds up to 64 disjoint paths per non-root UID. The home directory must resolve through NSS to `/home/<user>`. Each candidate must be a strict descendant on the same mount. The helper accepts ext4, Btrfs, XFS and F2FS when the kernel supplies mount IDs and directory creation times. It checks ownership from the home directory down and refuses symbolic links, mount points and paths through other mounts.
+The [registry](../../crates/shisad/src/folders/registry.rs) holds up to 64 disjoint paths per non-root UID. The home directory must resolve through NSS to `/home/<user>`. A path under the home directory must be a strict descendant on the same mount. Other paths must sit below a supported mount whose root the account owns. Each candidate must pass ownership checks from the home directory or that mount root down. The helper accepts ext4, Btrfs, XFS and F2FS when the kernel supplies mount IDs and directory creation times. It refuses symbolic links, mount points and paths through other mounts.
 
 The [Linux backend](../../crates/shisad/src/folders/linux.rs) opens one component at a time with `O_PATH`, `O_DIRECTORY` and `O_NOFOLLOW`. Before covering a directory it checks the recorded filesystem identity, inode and creation time. Btrfs uses `f_fsid`, which incorporates the subvolume. Other supported filesystems use the device number. A new directory at the same name requires a new registration.
 

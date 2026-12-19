@@ -50,7 +50,7 @@ fn help_lines(language: Language) -> Vec<String> {
             "  shisa unprotect <app-id> stop protecting an app".into(),
             "  shisa resolve <app-id>   show the launch entries a desktop file resolves to".into(),
             "  shisa folder list        show protected folders and their current state".into(),
-            "  shisa folder protect|lock|unlock|unprotect <path>  manage a folder in your home directory".into(),
+            "  shisa folder protect|lock|unlock|unprotect <path>  manage a folder in your home directory or on an owned mount".into(),
             "".into(),
             "app-id is the desktop file name without .desktop, for example org.kde.dolphin.".into(),
             "Use shisa status or Shisa Settings to see protected apps.".into(),
