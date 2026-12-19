@@ -22,8 +22,8 @@ const INSTALLED_AGE: Duration = Duration::from_secs(30);
 const INSTALLED_RETRY: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const LOADING_DELAY: Duration = Duration::from_millis(120);
-const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const WAIT_MAX_ATTEMPTS: usize = 20;
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const WAIT_MAX_ATTEMPTS: usize = 120;
 const AUTO_CLOSE_DELAY: Duration = Duration::from_millis(560);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,27 +397,29 @@ impl RestoreView {
             self.icons.clear();
             self.icon_size = px;
         }
-        let to_load: HashSet<String> = self
-            .rows
-            .iter()
-            .filter(|row| !row.icon.is_empty() && !self.icons.contains_key(&row.icon))
-            .map(|row| row.icon.clone())
-            .collect();
-        for icon_name in to_load {
-            self.icons.insert(icon_name.clone(), None);
-            let backend = self.backend.clone();
-            cx.spawn_in(window, async move |this, cx| {
-                let resolved = backend.icon(icon_name.clone(), px).await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.icon_size != px {
-                        return;
-                    }
-                    view.icons.insert(icon_name, resolved);
-                    cx.notify();
-                });
-            })
-            .detach();
+        let mut names = Vec::new();
+        for row in &self.rows {
+            if row.icon.is_empty() || self.icons.contains_key(&row.icon) {
+                continue;
+            }
+            self.icons.insert(row.icon.clone(), None);
+            names.push(row.icon.clone());
         }
+        if names.is_empty() {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = crate::ui::load_icon_batch(backend, names, px).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.icon_size != px {
+                    return;
+                }
+                view.icons.extend(loaded);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn restore(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {

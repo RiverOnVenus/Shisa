@@ -907,6 +907,12 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+pub(crate) fn status_toml() -> io::Result<String> {
+    let recovery = Recovery::for_user()?;
+    let status = recovery.status()?;
+    toml::to_string(&status).map_err(io::Error::other)
+}
+
 pub fn command(args: &[String]) -> io::Result<()> {
     match args {
         [action] if action == "sync" => {
@@ -924,9 +930,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
             sync(disabled)
         }
         [action, format] if action == "status" && format == "--format=toml" => {
-            let recovery = Recovery::for_user()?;
-            let status = recovery.status()?;
-            let text = toml::to_string(&status).map_err(io::Error::other)?;
+            let text = status_toml()?;
             io::stdout().write_all(text.as_bytes())
         }
         _ => Err(invalid(

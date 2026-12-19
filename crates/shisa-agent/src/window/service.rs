@@ -54,6 +54,14 @@ impl WindowService {
         self.events.hidden_apps()
     }
 
+    async fn notifications_status(&self) -> zbus::fdo::Result<String> {
+        status_off_executor(crate::notifications::status_toml).await
+    }
+
+    async fn recent_files_status(&self) -> zbus::fdo::Result<String> {
+        status_off_executor(crate::recent_files::status_toml).await
+    }
+
     fn restore_window(&self, app: String) -> zbus::fdo::Result<()> {
         self.actions.queue_restore(app).map_err(action_error)
     }
@@ -232,6 +240,18 @@ impl WindowService {
 
 fn action_error(error: &str) -> zbus::fdo::Error {
     zbus::fdo::Error::Failed(error.to_owned())
+}
+
+/// Status reads open and lock user state files, so keep them off the executor
+/// that serves KWin's window reports.
+async fn status_off_executor(read: fn() -> std::io::Result<String>) -> zbus::fdo::Result<String> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    rx.await
+        .map_err(|_| zbus::fdo::Error::Failed("status read dropped".into()))?
+        .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
 }
 
 #[cfg(test)]

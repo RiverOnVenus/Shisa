@@ -359,8 +359,10 @@ impl SettingsView {
         self.reads.agent = Some(cx.spawn(async move |this, cx| {
             let online = backend.agent_status().await.unwrap_or(false);
             let _ = this.update(cx, |view, cx| {
-                view.agent = online;
-                cx.notify();
+                if view.agent != online {
+                    view.agent = online;
+                    cx.notify();
+                }
             });
         }));
         self.refresh(self.apps.is_empty(), window, cx);
@@ -404,17 +406,26 @@ impl SettingsView {
                 if view.folders_generation != generation {
                     return;
                 }
+                let was_busy = view.busy;
                 view.reads.folders = None;
-                view.registration_failed = registered.is_err();
-                if let Ok(known) = registered {
+                let failed = registered.is_err();
+                let mut changed = view.registration_failed != failed;
+                view.registration_failed = failed;
+                if let Ok(known) = registered
+                    && view.has_folders != Some(known)
+                {
                     view.has_folders = Some(known);
+                    changed = true;
                 }
-                if details || view.has_folders == Some(false) {
+                if (details || view.has_folders == Some(false)) && view.folders != folders {
                     view.folders = folders;
+                    changed = true;
                 }
                 view.folder_refresh_pending = false;
                 view.finish_reload();
-                cx.notify();
+                if changed || was_busy != view.busy {
+                    cx.notify();
+                }
             });
         }));
     }
@@ -456,23 +467,32 @@ impl SettingsView {
                 }
             };
             let _ = this.update_in(cx, |view, window, cx| {
+                let was_busy = view.busy;
                 view.reads.apps = None;
                 view.finish_reload();
-                view.daemon = result.is_ok();
+                let daemon = result.is_ok();
+                let ready_changed = !view.apps_ready || view.daemon != daemon;
+                view.daemon = daemon;
                 view.apps_ready = true;
-                cx.notify();
                 let rows = match result {
                     Ok(rows) => rows,
                     Err(err) => {
                         if full && view.error.is_empty() {
-                            view.error = err
+                            view.error = err;
+                            cx.notify();
+                        } else if ready_changed || was_busy != view.busy {
+                            cx.notify();
                         }
                         return;
                     }
                 };
+                let changed = ready_changed || view.apps != rows;
                 view.apps = rows;
                 view.load_icons(window.scale_factor(), cx);
                 if view.page != SettingsPage::App {
+                    if changed || was_busy != view.busy {
+                        cx.notify();
+                    }
                     return;
                 }
                 if let Some(current) = view.current() {
@@ -480,6 +500,9 @@ impl SettingsView {
                         && (current.protected != view.config.protected || !view.config.ready)
                     {
                         view.load_selection(current.id.clone(), window, cx);
+                    }
+                    if changed || was_busy != view.busy {
+                        cx.notify();
                     }
                     return;
                 }
@@ -491,8 +514,9 @@ impl SettingsView {
                     .or(view.apps.first());
                 if let Some(app) = target {
                     view.select(app.id.clone(), window, cx);
-                } else {
+                } else if changed || was_busy != view.busy {
                     view.selected = None;
+                    cx.notify();
                 }
             });
         }));
@@ -504,24 +528,29 @@ impl SettingsView {
             self.icons.clear();
             self.icon_size = pixels;
         }
+        let mut names = Vec::new();
         for app in &self.apps {
-            let name = app.icon.clone();
-            if name.is_empty() || self.icons.contains_key(&name) {
+            if app.icon.is_empty() || self.icons.contains_key(&app.icon) {
                 continue;
             }
-            self.icons.insert(name.clone(), None);
-            let backend = self.backend.clone();
-            cx.spawn(async move |this, cx| {
-                let icon = backend.icon(name.clone(), pixels).await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.icon_size == pixels {
-                        view.icons.insert(name, icon);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            self.icons.insert(app.icon.clone(), None);
+            names.push(app.icon.clone());
         }
+        if names.is_empty() {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = super::load_icon_batch(backend, names, pixels).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.icon_size != pixels {
+                    return;
+                }
+                view.icons.extend(loaded);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn navigate(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
@@ -725,11 +754,23 @@ impl SettingsView {
             let result = backend.recent_launches().await;
             let _ = this.update(cx, |view, cx| {
                 view.reads.activity = None;
-                view.activity_error = result.is_err();
-                cx.notify();
+                let failed = result.is_err();
+                let error_changed = view.activity_error != failed;
+                view.activity_error = failed;
                 let Ok((rows, requests, allowed, denied)) = result else {
+                    if error_changed {
+                        cx.notify();
+                    }
                     return;
                 };
+                let counts = ActivityCounts {
+                    requests,
+                    allowed,
+                    denied,
+                };
+                if !error_changed && view.counts == counts && view.activity == rows {
+                    return;
+                }
                 if view.page == SettingsPage::Activity && !view.activity.is_empty() {
                     let previous: HashMap<_, _> = view
                         .activity
@@ -754,12 +795,9 @@ impl SettingsView {
                         }));
                     }
                 }
-                view.counts = ActivityCounts {
-                    requests,
-                    allowed,
-                    denied,
-                };
+                view.counts = counts;
                 view.activity = rows;
+                cx.notify();
             });
         }));
     }

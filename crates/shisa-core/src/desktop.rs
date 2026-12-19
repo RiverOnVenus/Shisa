@@ -255,10 +255,32 @@ fn may_read_as_owner(owner_uid: u32, meta_uid: u32, resolved: Option<&Path>) -> 
 /// `user@<uid>.service/init.scope` whose real uid is the account is accepted.
 /// The daemon itself has none of them.
 fn session_env(uid: u32) -> HashMap<String, String> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return HashMap::new();
-    };
-    let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service/init.scope");
+    session_env_cgroup(uid)
+        .or_else(|| session_env_proc(uid))
+        .unwrap_or_default()
+}
+
+/// The manager PID from the account's cgroup, which avoids reading every
+/// `/proc/<pid>` entry. The process still has to pass the same checks as the
+/// scan.
+fn session_env_cgroup(uid: u32) -> Option<HashMap<String, String>> {
+    let path = format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/init.scope/cgroup.procs"
+    );
+    let text = fs::read_to_string(path).ok()?;
+    for pid in text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+    {
+        if let Some(vars) = manager_env(uid, &Path::new("/proc").join(pid.to_string())) {
+            return Some(vars);
+        }
+    }
+    None
+}
+
+fn session_env_proc(uid: u32) -> Option<HashMap<String, String>> {
+    let entries = fs::read_dir("/proc").ok()?;
     for entry in entries.flatten() {
         if entry
             .file_name()
@@ -268,48 +290,48 @@ fn session_env(uid: u32) -> HashMap<String, String> {
         {
             continue;
         }
-        let dir = entry.path();
-        let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
-            continue;
-        };
-        if comm.trim() != "systemd" {
-            continue;
+        if let Some(vars) = manager_env(uid, &entry.path()) {
+            return Some(vars);
         }
-        let Ok(cgroup) = fs::read_to_string(dir.join("cgroup")) else {
-            continue;
-        };
-        let Some(path) = cgroup.lines().find_map(|line| line.strip_prefix("0::")) else {
-            continue;
-        };
-        if path.trim_end() != manager {
-            continue;
-        }
-        let Ok(status) = fs::read_to_string(dir.join("status")) else {
-            continue;
-        };
-        let real_uid = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Uid:"))
-            .and_then(|line| line.split_ascii_whitespace().next())
-            .and_then(|value| value.parse::<u32>().ok());
-        if real_uid != Some(uid) {
-            continue;
-        }
-        let Ok(environ) = fs::read(dir.join("environ")) else {
-            continue;
-        };
-        let mut vars = HashMap::new();
-        for pair in environ.split(|b| *b == 0) {
-            let Some(eq) = pair.iter().position(|b| *b == b'=') else {
-                continue;
-            };
-            let key = String::from_utf8_lossy(&pair[..eq]).into_owned();
-            let value = String::from_utf8_lossy(&pair[eq + 1..]).into_owned();
-            vars.insert(key, value);
-        }
-        return vars;
     }
-    HashMap::new()
+    None
+}
+
+fn manager_env(uid: u32, dir: &Path) -> Option<HashMap<String, String>> {
+    let comm = fs::read_to_string(dir.join("comm")).ok()?;
+    if comm.trim() != "systemd" {
+        return None;
+    }
+    let manager = format!("/user.slice/user-{uid}.slice/user@{uid}.service/init.scope");
+    let cgroup = fs::read_to_string(dir.join("cgroup")).ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    if path.trim_end() != manager {
+        return None;
+    }
+    let status = fs::read_to_string(dir.join("status")).ok()?;
+    let real_uid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|line| line.split_ascii_whitespace().next())
+        .and_then(|value| value.parse::<u32>().ok());
+    if real_uid != Some(uid) {
+        return None;
+    }
+    let environ = fs::read(dir.join("environ")).ok()?;
+    Some(parse_environ(&environ))
+}
+
+fn parse_environ(environ: &[u8]) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for pair in environ.split(|b| *b == 0) {
+        let Some(eq) = pair.iter().position(|b| *b == b'=') else {
+            continue;
+        };
+        let key = String::from_utf8_lossy(&pair[..eq]).into_owned();
+        let value = String::from_utf8_lossy(&pair[eq + 1..]).into_owned();
+        vars.insert(key, value);
+    }
+    vars
 }
 
 /// One row of the settings application list.
@@ -462,6 +484,38 @@ pub fn display_name(app_id: &str, env: &Env) -> String {
     app_id.to_string()
 }
 
+/// The names of several apps in one pass over the desktop files. Each app
+/// keeps the first desktop file found for it, as [`display_name`] does.
+pub fn display_names(app_ids: &[String], env: &Env) -> Vec<String> {
+    let wanted: HashSet<&str> = app_ids.iter().map(String::as_str).collect();
+    let mut names: HashMap<&str, String> = HashMap::new();
+    for (id, path) in all_desktop_files(env) {
+        let Some(key) = wanted.get(id.as_str()).copied() else {
+            continue;
+        };
+        if names.contains_key(key) {
+            continue;
+        }
+        let name = match env.read(&path) {
+            Ok(text) if !is_hidden(&text) => {
+                let name = desktop_name(&text, env.locale.as_deref());
+                if name.is_empty() { id } else { name }
+            }
+            _ => id,
+        };
+        names.insert(key, name);
+    }
+    app_ids
+        .iter()
+        .map(|id| {
+            names
+                .get(id.as_str())
+                .cloned()
+                .unwrap_or_else(|| id.clone())
+        })
+        .collect()
+}
+
 /// Window identifiers KWin can report for the given apps, mapped to the app
 /// id. KWin reports a Wayland window's own `app_id` (or an X11 window's
 /// `WM_CLASS`), which is not always the desktop file id. `StartupWMClass` is
@@ -475,63 +529,226 @@ pub fn display_name(app_id: &str, env: &Env) -> String {
 /// other's lock, even when only one of them is protected. A scan that stops
 /// at the entry or byte budget returns no aliases: a partial table cannot
 /// tell which identifiers are ambiguous.
+/// Metadata for the directories and files that feed desktop-file scans. A
+/// caller that keeps parsed results can validate this stamp cheaply and
+/// rebuild only when the desktop changed or the cache's own age ran out.
+#[derive(Clone, Debug)]
+pub struct DesktopStamp {
+    entries: Vec<(PathBuf, Option<EntryStamp>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl EntryStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+fn entry_stamp(path: &Path) -> Option<EntryStamp> {
+    fs::metadata(path).ok().map(|meta| EntryStamp::of(&meta))
+}
+
+impl DesktopStamp {
+    pub fn capture(env: &Env) -> Self {
+        let mut paths = Vec::new();
+        let mut visited = 0;
+        for dir in &env.data_dirs {
+            collect_scan_dirs(&dir.join("applications"), 0, &mut paths, &mut visited);
+        }
+        for dir in &env.portable_roots {
+            paths.push(dir.clone());
+        }
+        for dir in &env.flatpak_roots {
+            paths.push(dir.clone());
+            paths.push(dir.join("app"));
+        }
+        paths.extend(env.path.iter().cloned());
+        if env.config_home.is_absolute() {
+            paths.push(crate::i18n::config_path(&env.config_home));
+        }
+        paths.sort();
+        paths.dedup();
+        let entries = paths
+            .into_iter()
+            .map(|path| {
+                let stamp = entry_stamp(&path);
+                (path, stamp)
+            })
+            .collect();
+        Self { entries }
+    }
+
+    pub fn matches(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|(path, stamp)| entry_stamp(path) == *stamp)
+    }
+}
+
+fn collect_scan_dirs(dir: &Path, depth: u8, out: &mut Vec<PathBuf>, visited: &mut usize) {
+    out.push(dir.to_path_buf());
+    if depth >= 3 || *visited >= MAX_ENTRIES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if *visited >= MAX_ENTRIES {
+            break;
+        }
+        *visited += 1;
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if is_dir {
+            collect_scan_dirs(&entry.path(), depth + 1, out, visited);
+        }
+    }
+}
+
+/// Parsed fields of one desktop file, kept against its metadata so a forced
+/// alias rebuild can walk the directory without rereading unchanged files.
+#[derive(Clone)]
+struct FileFacts {
+    bytes: usize,
+    hidden: bool,
+    startup_wm_class: Option<String>,
+}
+
+/// Per-process cache for desktop file facts.
+#[derive(Default)]
+pub struct FileFactsCache {
+    entries: HashMap<PathBuf, (EntryStamp, Option<FileFacts>)>,
+}
+
+impl FileFactsCache {
+    pub fn window_aliases(&mut self, app_ids: &[String], env: &Env) -> Vec<(String, String)> {
+        self.window_aliases_with(app_ids, env, MAX_ENTRIES)
+    }
+
+    fn window_aliases_with(
+        &mut self,
+        app_ids: &[String],
+        env: &Env,
+        limit: usize,
+    ) -> Vec<(String, String)> {
+        if app_ids.is_empty() {
+            return Vec::new();
+        }
+        let (files, complete) = all_desktop_files_with(env, limit);
+        if !complete {
+            return Vec::new();
+        }
+        let wanted: HashSet<&str> = app_ids.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let mut desktop_ids: HashSet<String> = HashSet::new();
+        let mut claims: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut bytes = 0usize;
+        for (id, path) in files {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            // A window can report any desktop id as its class, including one
+            // whose file is hidden or unreadable. Collected before the read so a
+            // truncated or unreadable entry still blocks an alias.
+            desktop_ids.insert(id.clone());
+            let Some(facts) = self.facts(&path, env) else {
+                continue;
+            };
+            bytes += facts.bytes;
+            if bytes > MAX_SCAN_BYTES {
+                return Vec::new();
+            }
+            if facts.hidden {
+                continue;
+            }
+            let Some(class) = facts.startup_wm_class else {
+                continue;
+            };
+            if class.is_empty() || class == id {
+                continue;
+            }
+            claims.entry(class).or_default().insert(id);
+        }
+        let mut aliases = Vec::new();
+        for (class, apps) in claims {
+            if apps.len() != 1 || desktop_ids.contains(&class) {
+                continue;
+            }
+            let Some(app) = apps.into_iter().next() else {
+                continue;
+            };
+            if wanted.contains(app.as_str()) {
+                aliases.push((class, app));
+            }
+        }
+        aliases.sort();
+        aliases
+    }
+
+    fn facts(&mut self, path: &Path, env: &Env) -> Option<FileFacts> {
+        let meta = match fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                self.entries.remove(path);
+                return None;
+            }
+        };
+        let stamp = EntryStamp::of(&meta);
+        if let Some((cached, facts)) = self.entries.get(path)
+            && *cached == stamp
+        {
+            return facts.clone();
+        }
+        if self.entries.len() >= MAX_ENTRIES * 2 && !self.entries.contains_key(path) {
+            self.entries.clear();
+        }
+        let facts = env.read(path).ok().map(|text| {
+            let hidden = is_hidden(&text);
+            let startup_wm_class = (!hidden).then(|| startup_wm_class(&text)).flatten();
+            FileFacts {
+                bytes: text.len(),
+                hidden,
+                startup_wm_class,
+            }
+        });
+        let unchanged = entry_stamp(path) == Some(stamp);
+        if unchanged {
+            self.entries
+                .insert(path.to_path_buf(), (stamp, facts.clone()));
+        } else {
+            self.entries.remove(path);
+        }
+        facts
+    }
+}
+
 pub fn window_aliases(app_ids: &[String], env: &Env) -> Vec<(String, String)> {
-    window_aliases_with(app_ids, env, MAX_ENTRIES)
+    FileFactsCache::default().window_aliases(app_ids, env)
 }
 
 /// The same table with an explicit entry budget. Tests use a small budget to
 /// exercise the rule that a partial scan publishes no aliases.
+#[cfg(test)]
 fn window_aliases_with(app_ids: &[String], env: &Env, limit: usize) -> Vec<(String, String)> {
-    if app_ids.is_empty() {
-        return Vec::new();
-    }
-    let (files, complete) = all_desktop_files_with(env, limit);
-    if !complete {
-        return Vec::new();
-    }
-    let wanted: HashSet<&str> = app_ids.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut desktop_ids: HashSet<String> = HashSet::new();
-    let mut claims: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut bytes = 0usize;
-    for (id, path) in files {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        // A window can report any desktop id as its class, including one
-        // whose file is hidden or unreadable. Collected before the read so a
-        // truncated or unreadable entry still blocks an alias.
-        desktop_ids.insert(id.clone());
-        let Ok(text) = env.read(&path) else { continue };
-        bytes += text.len();
-        if bytes > MAX_SCAN_BYTES {
-            return Vec::new();
-        }
-        if is_hidden(&text) {
-            continue;
-        }
-        let Some(class) = startup_wm_class(&text) else {
-            continue;
-        };
-        if class.is_empty() || class == id {
-            continue;
-        }
-        claims.entry(class).or_default().insert(id);
-    }
-    let mut aliases = Vec::new();
-    for (class, apps) in claims {
-        if apps.len() != 1 || desktop_ids.contains(&class) {
-            continue;
-        }
-        let Some(app) = apps.into_iter().next() else {
-            continue;
-        };
-        if wanted.contains(app.as_str()) {
-            aliases.push((class, app));
-        }
-    }
-    aliases.sort();
-    aliases
+    FileFactsCache::default().window_aliases_with(app_ids, env, limit)
 }
 
 /// `StartupWMClass` from the main group.

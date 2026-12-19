@@ -17,7 +17,7 @@ use shisa_core::dbus::{
     LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, SETTINGS_BUS_NAME,
     SETTINGS_INTERFACE, SETTINGS_PATH, method_absent,
 };
-use shisa_core::desktop::{Env, display_name};
+use shisa_core::desktop::{Env, display_names};
 use shisa_core::i18n::{self, Language, faillock_lockout_text, lock_report_text};
 use std::collections::HashMap;
 use std::env;
@@ -438,8 +438,7 @@ fn read_refusals(result: zbus::Result<LockRefusals>) -> Option<LockRefusals> {
 }
 
 fn resolve_app_names(ids: &[String]) -> Vec<String> {
-    let env = Env::current();
-    ids.iter().map(|id| display_name(id, &env)).collect()
+    display_names(ids, &Env::current())
 }
 
 /// Read the post-lock refusal summary under the ticket lock and publish it to

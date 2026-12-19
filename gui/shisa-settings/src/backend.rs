@@ -279,6 +279,8 @@ trait WindowAgent {
     fn hidden_apps(&self) -> zbus::Result<HashMap<String, u32>>;
     fn restore_window(&self, app: &str) -> zbus::Result<()>;
     fn lock_all(&self) -> zbus::Result<LockReport>;
+    fn notifications_status(&self) -> zbus::Result<String>;
+    fn recent_files_status(&self) -> zbus::Result<String>;
 }
 
 fn lock_all_fallback_allowed(error: &zbus::Error) -> bool {
@@ -487,6 +489,18 @@ impl LiveBackend {
         self.retained.store(true, Ordering::Release);
         result.map_err(err)
     }
+
+    /// Read a status document from the resident agent. None when the session
+    /// agent is not reachable; callers then use the CLI.
+    async fn agent_status(&self, recent: bool) -> Option<zbus::Result<String>> {
+        let connection = self.links.session().await.ok()?;
+        let agent = WindowAgentProxy::new(&connection).await.ok()?;
+        Some(if recent {
+            agent.recent_files_status().await
+        } else {
+            agent.notifications_status().await
+        })
+    }
 }
 
 impl SettingsBackend for LiveBackend {
@@ -606,7 +620,13 @@ impl SettingsBackend for LiveBackend {
 
     fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>> {
         Box::pin(async {
-            let mut status = read_notification_status().await?;
+            let mut status: NotificationStatus = match self.agent_status(false).await {
+                Some(Ok(text)) => match toml::from_str(&text) {
+                    Ok(status) => status,
+                    Err(_) => read_notification_status().await?,
+                },
+                _ => read_notification_status().await?,
+            };
             if !status.undo_pending {
                 let conn = self.links.system().await?;
                 let manager = ManagerProxy::new(&conn).await.map_err(err)?;
@@ -625,7 +645,13 @@ impl SettingsBackend for LiveBackend {
                 Err(error) if shisa_core::dbus::method_absent(&error) => return Ok(None),
                 Err(error) => return Err(err(error)),
             };
-            let mut status = read_recent_files_status().await?;
+            let mut status: RecentFilesStatus = match self.agent_status(true).await {
+                Some(Ok(text)) => match toml::from_str(&text) {
+                    Ok(status) => status,
+                    Err(_) => read_recent_files_status().await?,
+                },
+                _ => read_recent_files_status().await?,
+            };
             status.pending |= disabled;
             Ok(Some(status))
         })

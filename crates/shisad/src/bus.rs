@@ -258,7 +258,9 @@ pub fn spawn(
     let waiting: Waiting = Arc::default();
     let iface = ManagerIface {
         folder_versions: Arc::default(),
-        indexes: Arc::default(),
+        installed: Arc::default(),
+        resolved: Arc::default(),
+        uids: Arc::default(),
         activity,
         diag,
         state,
@@ -372,15 +374,50 @@ fn run(
     }
 }
 
-/// How long a scan of the desktop files is reused. The settings window asks
-/// for one app after another while the user clicks through the list.
-const INDEX_AGE: Duration = Duration::from_secs(5);
+/// How long desktop-file scan results are reused without a metadata change.
+/// Directory timestamps invalidate them sooner after an install or removal;
+/// this bounds in-place edits and changes to the session environment.
+const DESKTOP_CACHE_AGE: Duration = Duration::from_secs(30);
+/// How often a valid cache rechecks its directory metadata. Installs and
+/// removals are seen within this window; the alternative would stat the
+/// directories on every UI request.
+const STAMP_REVALIDATE: Duration = Duration::from_millis(250);
+/// Bus unique names do not repeat within one bus, so a connection's uid is
+/// stable. The cap keeps short-lived clients from growing the map forever.
+const UID_CACHE_CAP: usize = 256;
+const CACHE_USERS: usize = 64;
+const CACHE_APPS: usize = 256;
 
-type IndexCache = Arc<Mutex<HashMap<u32, (Instant, Arc<shisa_core::desktop::Index>)>>>;
+type InstalledRow = (String, String, String);
+type ResolvedRow = (Vec<String>, Vec<String>);
+
+struct InstalledSnapshot {
+    stamp: shisa_core::desktop::DesktopStamp,
+    built: Instant,
+    checked: Instant,
+    refreshing: bool,
+    rows: Arc<Vec<InstalledRow>>,
+}
+
+type InstalledCache = Arc<Mutex<HashMap<u32, InstalledSnapshot>>>;
+
+struct ResolvedSnapshot {
+    stamp: shisa_core::desktop::DesktopStamp,
+    built: Instant,
+    checked: Instant,
+    refreshing: bool,
+    env: Arc<shisa_core::desktop::Env>,
+    index: Arc<shisa_core::desktop::Index>,
+    apps: HashMap<String, ResolvedRow>,
+}
+
+type ResolvedCache = Arc<Mutex<HashMap<u32, ResolvedSnapshot>>>;
 
 struct ManagerIface {
     folder_versions: Arc<Mutex<HashMap<u32, u64>>>,
-    indexes: IndexCache,
+    installed: InstalledCache,
+    resolved: ResolvedCache,
+    uids: Arc<Mutex<HashMap<String, u32>>>,
     activity: Arc<activity::Log>,
     diag: Arc<Diag>,
     state: Shared,
@@ -401,7 +438,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<bool> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         folders::registered(uid).map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
     }
 
@@ -410,7 +447,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<FolderRow>> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if matches!(folders::registered(uid), Ok(false)) {
             return Ok(Vec::new());
         }
@@ -426,7 +463,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if uid == 0 || !folders::valid_path(path) {
             return Err(zbus::fdo::Error::InvalidArgs(
                 "invalid folder path or account".into(),
@@ -499,7 +536,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<AppRow>> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().list_apps(uid, Instant::now()))
     }
 
@@ -510,7 +547,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<(Vec<LaunchRow>, u64, u64, u64)> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.activity.recent(uid))
     }
 
@@ -520,7 +557,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<LockRefusals> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.activity.refusals_since_lock(uid))
     }
 
@@ -531,7 +568,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<DiagRow> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         let (apps, marked, known_name) = {
             let state = self.state.lock().unwrap();
             let user = state.policy().users.get(&uid);
@@ -578,7 +615,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         let global = app_id.is_empty();
         // The app id becomes a key in the revocation map. Refuse garbage the
         // same way Hide and Unhide do instead of storing an arbitrary string.
@@ -660,7 +697,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if !valid_app_id(app_id) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid app id {app_id:?}"
@@ -688,7 +725,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<UnhideReply> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if !valid_app_id(app_id) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid app id {app_id:?}"
@@ -734,7 +771,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<String>> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().window_allowed(uid))
     }
 
@@ -743,7 +780,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<WindowSnapshot> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         let state = self.state.lock().unwrap();
         let protected = state
             .policy()
@@ -762,19 +799,19 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<(String, String, String)>> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
+        if let Some(hit) = lookup_installed(&self.installed, uid) {
+            if hit.refresh {
+                self.refresh_installed(uid);
+            }
+            return Ok(hit.value.as_ref().clone());
+        }
+        let cache = self.installed.clone();
         let rows = self
-            .blocking(uid, move || {
-                let Some(env) = shisa_core::desktop::Env::for_user(uid) else {
-                    return Err("no home directory".to_string());
-                };
-                Ok(shisa_core::desktop::installed(&env)
-                    .into_iter()
-                    .map(|a| (a.id, a.name, a.icon))
-                    .collect())
-            })
+            .blocking(uid, move || fill_installed(&cache, uid))
             .await?;
-        rows.map_err(zbus::fdo::Error::Failed)
+        let rows = rows.map_err(zbus::fdo::Error::Failed)?;
+        Ok(rows.as_ref().clone())
     }
 
     /// Resolved paths and the caveats that go with them.
@@ -784,28 +821,22 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<(Vec<String>, Vec<String>)> {
-        let uid = caller_uid(conn, &hdr).await?;
-        let cache = self.indexes.clone();
+        let uid = self.caller_uid(conn, &hdr).await?;
+        if let Some(hit) = lookup_resolved(&self.resolved, uid, app_id) {
+            if hit.refresh {
+                self.refresh_resolved(uid, app_id.to_string());
+            }
+            return Ok(hit.value);
+        }
+        let cache = self.resolved.clone();
         let app_id = app_id.to_string();
-        let found = self
-            .blocking(uid, move || {
-                let Some(env) = shisa_core::desktop::Env::for_user(uid) else {
-                    return Err("no home directory".to_string());
-                };
-                let index = index_for(&cache, uid, &env);
-                let found = shisa_core::desktop::resolve_in(&index, &app_id, &env)
-                    .map_err(|e| e.to_string())?;
-                let language = env.language();
-                let paths = found
-                    .paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
-                let notes = found.notes.iter().map(|n| n.message(language)).collect();
-                Ok((paths, notes))
-            })
+        let (result, refresh) = self
+            .blocking(uid, move || resolve_row(&cache, uid, &app_id))
             .await?;
-        found.map_err(zbus::fdo::Error::Failed)
+        if let Some(app) = refresh {
+            self.refresh_resolved(uid, app);
+        }
+        result.map_err(zbus::fdo::Error::Failed)
     }
 
     /// Effective grace period, autostart flag, protection state and the
@@ -816,7 +847,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<(u64, bool, bool, u64)> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().app_config(uid, app_id))
     }
 
@@ -827,7 +858,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<(String, u64)>> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().relock_seconds(uid))
     }
 
@@ -838,7 +869,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<(String, bool)>> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().notification_hiding(uid))
     }
 
@@ -847,7 +878,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         let sender = hdr
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
@@ -863,7 +894,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<(u64, bool, u64)> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().global_config(uid))
     }
 
@@ -875,7 +906,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<bool> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().clear_clipboard_on_lock(uid))
     }
 
@@ -886,7 +917,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<bool> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().disable_recent_files(uid))
     }
 
@@ -898,7 +929,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<FaillockRow> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         self.blocking(uid, || crate::faillock::read_admin_status().into_row())
             .await
     }
@@ -911,7 +942,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<u64> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         Ok(self.state.lock().unwrap().settings_revocation(uid))
     }
 
@@ -924,7 +955,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if !valid_app_id(app_id) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid app id {app_id:?}"
@@ -953,7 +984,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if !app_id.is_empty() && !valid_app_id(app_id) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid app id {app_id:?}"
@@ -1005,7 +1036,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         let sender = hdr
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
@@ -1023,7 +1054,7 @@ impl ManagerIface {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         let sender = hdr
             .sender()
             .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
@@ -1074,6 +1105,42 @@ impl ManagerIface {
             .map_err(|_| zbus::fdo::Error::Failed("worker exited".into()))
     }
 
+    fn refresh_installed(&self, uid: u32) {
+        let Some(slot) = Slot::acquire(self.limits.clone(), uid) else {
+            clear_installed_refresh(&self.installed, uid);
+            return;
+        };
+        let cache = self.installed.clone();
+        if thread::Builder::new()
+            .name("desktop-refresh".into())
+            .spawn(move || {
+                let _slot = slot;
+                let _ = rebuild_installed(&cache, uid);
+            })
+            .is_err()
+        {
+            clear_installed_refresh(&self.installed, uid);
+        }
+    }
+
+    fn refresh_resolved(&self, uid: u32, app_id: String) {
+        let Some(slot) = Slot::acquire(self.limits.clone(), uid) else {
+            clear_resolved_refresh(&self.resolved, uid);
+            return;
+        };
+        let cache = self.resolved.clone();
+        if thread::Builder::new()
+            .name("desktop-refresh".into())
+            .spawn(move || {
+                let _slot = slot;
+                let _ = rebuild_resolved(&cache, uid, &app_id);
+            })
+            .is_err()
+        {
+            clear_resolved_refresh(&self.resolved, uid);
+        }
+    }
+
     /// The body of `Unlock` and `UnlockIfCurrent`. A pinned request carries
     /// the lock generations its caller read before it decided to
     /// authenticate, and is refused when those are no longer current. Both
@@ -1088,7 +1155,7 @@ impl ManagerIface {
         hdr: Header<'_>,
         conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        let uid = caller_uid(conn, &hdr).await?;
+        let uid = self.caller_uid(conn, &hdr).await?;
         if !valid_app_id(app_id) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid app id {app_id:?}"
@@ -1198,22 +1265,262 @@ impl ManagerIface {
     }
 }
 
-/// The user's desktop file index, rebuilt when it is older than
-/// [`INDEX_AGE`]. Runs on the blocking worker, never on the bus executor.
-fn index_for(
-    cache: &IndexCache,
-    uid: u32,
-    env: &shisa_core::desktop::Env,
-) -> Arc<shisa_core::desktop::Index> {
+fn stamp_current(stamp: &shisa_core::desktop::DesktopStamp, checked: &mut Instant) -> bool {
+    if checked.elapsed() >= STAMP_REVALIDATE {
+        if !stamp.matches() {
+            return false;
+        }
+        *checked = Instant::now();
+    }
+    true
+}
+
+fn fresh(built: Instant) -> bool {
+    built.elapsed() < DESKTOP_CACHE_AGE
+}
+
+struct Lookup<T> {
+    value: T,
+    refresh: bool,
+}
+
+fn lookup_installed(cache: &InstalledCache, uid: u32) -> Option<Lookup<Arc<Vec<InstalledRow>>>> {
     let mut cache = cache.lock().unwrap();
-    cache.retain(|_, (built, _)| built.elapsed() < INDEX_AGE);
-    let entry = cache.entry(uid).or_insert_with(|| {
-        (
-            Instant::now(),
-            Arc::new(shisa_core::desktop::Index::scan(env)),
-        )
-    });
-    entry.1.clone()
+    let entry = cache.get_mut(&uid)?;
+    if !stamp_current(&entry.stamp, &mut entry.checked) {
+        return None;
+    }
+    let refresh = !fresh(entry.built) && !entry.refreshing;
+    if refresh {
+        entry.refreshing = true;
+    }
+    Some(Lookup {
+        value: entry.rows.clone(),
+        refresh,
+    })
+}
+
+fn clear_installed_refresh(cache: &InstalledCache, uid: u32) {
+    if let Some(entry) = cache.lock().unwrap().get_mut(&uid) {
+        entry.refreshing = false;
+    }
+}
+
+fn rebuild_installed(cache: &InstalledCache, uid: u32) -> Result<Arc<Vec<InstalledRow>>, String> {
+    let result = (|| {
+        let Some(env) = shisa_core::desktop::Env::for_user(uid) else {
+            cache.lock().unwrap().remove(&uid);
+            return Err("no home directory".to_string());
+        };
+        // Capture before scanning: a change during the scan leaves an old
+        // stamp, so the next request rebuilds instead of keeping stale rows.
+        let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
+        let rows: Vec<InstalledRow> = shisa_core::desktop::installed(&env)
+            .into_iter()
+            .map(|app| (app.id, app.name, app.icon))
+            .collect();
+        let rows = Arc::new(rows);
+        let mut cache = cache.lock().unwrap();
+        if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
+            cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
+            if cache.len() >= CACHE_USERS {
+                cache.clear();
+            }
+        }
+        let now = Instant::now();
+        cache.insert(
+            uid,
+            InstalledSnapshot {
+                stamp,
+                built: now,
+                checked: now,
+                refreshing: false,
+                rows: rows.clone(),
+            },
+        );
+        Ok(rows)
+    })();
+    if result.is_err() {
+        clear_installed_refresh(cache, uid);
+    }
+    result
+}
+
+fn fill_installed(cache: &InstalledCache, uid: u32) -> Result<Arc<Vec<InstalledRow>>, String> {
+    if let Some(hit) = lookup_installed(cache, uid)
+        && !hit.refresh
+    {
+        return Ok(hit.value);
+    }
+    rebuild_installed(cache, uid)
+}
+
+fn lookup_resolved(cache: &ResolvedCache, uid: u32, app_id: &str) -> Option<Lookup<ResolvedRow>> {
+    let mut cache = cache.lock().unwrap();
+    let entry = cache.get_mut(&uid)?;
+    if !stamp_current(&entry.stamp, &mut entry.checked) {
+        return None;
+    }
+    let value = entry.apps.get(app_id)?.clone();
+    let refresh = !fresh(entry.built) && !entry.refreshing;
+    if refresh {
+        entry.refreshing = true;
+    }
+    Some(Lookup { value, refresh })
+}
+
+fn clear_resolved_refresh(cache: &ResolvedCache, uid: u32) {
+    if let Some(entry) = cache.lock().unwrap().get_mut(&uid) {
+        entry.refreshing = false;
+    }
+}
+
+fn resolve_row(
+    cache: &ResolvedCache,
+    uid: u32,
+    app_id: &str,
+) -> (Result<ResolvedRow, String>, Option<String>) {
+    let cached = {
+        let mut cache = cache.lock().unwrap();
+        cache.get_mut(&uid).and_then(|entry| {
+            if !stamp_current(&entry.stamp, &mut entry.checked) {
+                return None;
+            }
+            let row = entry.apps.get(app_id)?.clone();
+            let refresh = !fresh(entry.built) && !entry.refreshing;
+            if refresh {
+                entry.refreshing = true;
+            }
+            Some((row, refresh))
+        })
+    };
+    if let Some((row, refresh)) = cached {
+        return (Ok(row), refresh.then(|| app_id.to_string()));
+    }
+    let base = {
+        let mut cache = cache.lock().unwrap();
+        cache.get_mut(&uid).and_then(|entry| {
+            if !stamp_current(&entry.stamp, &mut entry.checked) {
+                return None;
+            }
+            let stale = !fresh(entry.built);
+            let refresh = stale && !entry.refreshing;
+            if refresh {
+                entry.refreshing = true;
+            }
+            Some((entry.env.clone(), entry.index.clone(), refresh))
+        })
+    };
+    if let Some((env, index, refresh)) = base {
+        let row = match resolved_row(&index, &env, app_id) {
+            Ok(row) => row,
+            Err(error) => return (Err(error), refresh.then(|| app_id.to_string())),
+        };
+        {
+            let mut cache = cache.lock().unwrap();
+            if let Some(entry) = cache.get_mut(&uid)
+                && Arc::ptr_eq(&entry.index, &index)
+            {
+                if entry.apps.len() >= CACHE_APPS && !entry.apps.contains_key(app_id) {
+                    entry.apps.clear();
+                }
+                entry.apps.insert(app_id.to_string(), row.clone());
+            }
+        }
+        return (Ok(row), refresh.then(|| app_id.to_string()));
+    }
+    let env = match shisa_core::desktop::Env::for_user(uid) {
+        Some(env) => env,
+        None => return (Err("no home directory".to_string()), None),
+    };
+    let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
+    let index = Arc::new(shisa_core::desktop::Index::scan(&env));
+    let row = match resolved_row(&index, &env, app_id) {
+        Ok(row) => row,
+        Err(error) => return (Err(error), None),
+    };
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
+        cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
+        if cache.len() >= CACHE_USERS {
+            cache.clear();
+        }
+    }
+    let now = Instant::now();
+    let mut apps = HashMap::new();
+    apps.insert(app_id.to_string(), row.clone());
+    cache.insert(
+        uid,
+        ResolvedSnapshot {
+            stamp,
+            built: now,
+            checked: now,
+            refreshing: false,
+            env: Arc::new(env),
+            index,
+            apps,
+        },
+    );
+    (Ok(row), None)
+}
+
+fn resolved_row(
+    index: &shisa_core::desktop::Index,
+    env: &shisa_core::desktop::Env,
+    app_id: &str,
+) -> Result<ResolvedRow, String> {
+    let found =
+        shisa_core::desktop::resolve_in(index, app_id, env).map_err(|error| error.to_string())?;
+    let language = env.language();
+    Ok((
+        found
+            .paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
+        found
+            .notes
+            .iter()
+            .map(|note| note.message(language))
+            .collect(),
+    ))
+}
+
+fn rebuild_resolved(cache: &ResolvedCache, uid: u32, app_id: &str) -> Result<(), String> {
+    let Some(env) = shisa_core::desktop::Env::for_user(uid) else {
+        cache.lock().unwrap().remove(&uid);
+        return Err("no home directory".to_string());
+    };
+    let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
+    let index = Arc::new(shisa_core::desktop::Index::scan(&env));
+    let resolved = resolved_row(&index, &env, app_id);
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
+        cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
+        if cache.len() >= CACHE_USERS {
+            cache.clear();
+        }
+    }
+    let now = Instant::now();
+    let mut apps = HashMap::new();
+    if let Ok(row) = &resolved {
+        apps.insert(app_id.to_string(), row.clone());
+    }
+    // Store the fresh index even when the app itself is gone, so a later read
+    // does not keep serving the stale row and retrying the same refresh.
+    cache.insert(
+        uid,
+        ResolvedSnapshot {
+            stamp,
+            built: now,
+            checked: now,
+            refreshing: false,
+            env: Arc::new(env),
+            index,
+            apps,
+        },
+    );
+    resolved.map(|_| ())
 }
 
 fn parse_option(key: &str, value: &zbus::zvariant::Value<'_>) -> zbus::fdo::Result<Change> {
@@ -1297,6 +1604,28 @@ async fn state_changed(conn: &AsyncConnection, agent: &str, app: String, unlocke
         .await;
     if let Err(e) = sent {
         debug!("StateChanged: {e}");
+    }
+}
+
+impl ManagerIface {
+    /// The uid behind a bus connection, remembered by the connection's unique
+    /// name. The bus alone decides the uid, so the caller cannot claim to be
+    /// someone else.
+    async fn caller_uid(&self, conn: &AsyncConnection, hdr: &Header<'_>) -> zbus::fdo::Result<u32> {
+        let sender = hdr
+            .sender()
+            .ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?
+            .to_string();
+        if let Some(uid) = self.uids.lock().unwrap().get(&sender).copied() {
+            return Ok(uid);
+        }
+        let uid = caller_uid(conn, hdr).await?;
+        let mut uids = self.uids.lock().unwrap();
+        if uids.len() >= UID_CACHE_CAP && !uids.contains_key(&sender) {
+            uids.clear();
+        }
+        uids.insert(sender, uid);
+        Ok(uid)
     }
 }
 

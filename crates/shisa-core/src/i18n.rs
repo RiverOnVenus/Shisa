@@ -9,7 +9,7 @@
 use crate::dbus::{
     FaillockRow, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LockReport, lock_status,
 };
-use crate::desktop::{Env, display_name};
+use crate::desktop::{Env, display_names};
 use crate::files::{WriteDurability, write_atomic};
 use serde::Deserialize;
 use std::fs;
@@ -390,10 +390,8 @@ pub fn lock_report_text(report: &LockReport, language: Language) -> String {
 }
 
 fn missed_names(missed: &[(String, u32)], language: Language, env: &Env) -> String {
-    let mut names: Vec<String> = missed
-        .iter()
-        .map(|(app, _)| display_name(app, env))
-        .collect();
+    let ids: Vec<String> = missed.iter().map(|(app, _)| app.clone()).collect();
+    let mut names = display_names(&ids, env);
     names.sort();
     names.dedup();
     let (shown, remaining) = names.split_at(names.len().min(3));

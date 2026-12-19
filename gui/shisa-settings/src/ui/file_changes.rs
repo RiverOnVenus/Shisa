@@ -218,30 +218,55 @@ impl FileChangesCard {
         }
         let backend = self.backend.clone();
         self.reading = Some(cx.spawn_in(window, async move |this, cx| {
-            let notifications = backend.notification_status().await;
-            let recent = backend.recent_files_status().await;
+            let (notifications, recent) =
+                futures_util::join!(backend.notification_status(), backend.recent_files_status());
             let _ = this.update(cx, |card, cx| {
                 card.reading = None;
+                let mut changed = false;
                 match notifications {
                     Ok(status) => {
-                        card.status_error = status.config_error.clone().unwrap_or_default();
-                        card.status = Some(status);
+                        let error = status.config_error.clone().unwrap_or_default();
+                        if card.status_error != error {
+                            card.status_error = error;
+                            changed = true;
+                        }
+                        if card.status.as_ref() != Some(&status) {
+                            card.status = Some(status);
+                            changed = true;
+                        }
                     }
                     Err(err) => {
-                        card.status = None;
-                        card.status_error = err;
-                    }
-                }
-                match recent {
-                    Ok(status) => card.recent = status,
-                    Err(err) => {
-                        card.recent = None;
-                        if card.status_error.is_empty() {
+                        if card.status.is_some() {
+                            card.status = None;
+                            changed = true;
+                        }
+                        if card.status_error != err {
                             card.status_error = err;
+                            changed = true;
                         }
                     }
                 }
-                cx.notify();
+                match recent {
+                    Ok(status) => {
+                        if card.recent != status {
+                            card.recent = status;
+                            changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        if card.recent.is_some() {
+                            card.recent = None;
+                            changed = true;
+                        }
+                        if card.status_error.is_empty() && card.status_error != err {
+                            card.status_error = err;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
             });
         }));
     }

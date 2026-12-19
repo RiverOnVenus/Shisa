@@ -4,7 +4,7 @@ use crate::backend::{BoxFuture, LaunchHistory, R, SettingsBackend};
 use crate::icons::{IconResolver, ResolvedIcon};
 use crate::state::*;
 use crate::theme::apply_theme;
-use crate::ui::restore::RestoreView;
+use crate::ui::restore::{RestoreView, WAIT_MAX_ATTEMPTS};
 use gpui_kit::Focusable;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
@@ -1602,7 +1602,7 @@ fn refresh_and_restore_share_an_expired_scan(cx: &mut TestAppContext) {
 fn failed_inventory_reads_cannot_confirm_a_restore(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| restore(mock.clone(), window, cx));
-    *mock.failed_reads.lock().unwrap() = 20;
+    *mock.failed_reads.lock().unwrap() = WAIT_MAX_ATTEMPTS;
     update(cx, handle, &view, |view, window, cx| {
         view.wait_interval = Duration::ZERO;
         view.restore(CHAT.into(), window, cx);
