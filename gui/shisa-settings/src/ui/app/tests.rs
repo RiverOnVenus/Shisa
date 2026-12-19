@@ -225,14 +225,32 @@ impl SettingsBackend for Mock {
                 undo_pending: pending,
                 apps: if pending { vec![CHAT.into()] } else { vec![] },
                 config_error: None,
-                restore_phase: None,
             })
         })
+    }
+    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>> {
+        if self.old {
+            return ready(Ok(None));
+        }
+        let pending = *self.recent_files.lock().unwrap();
+        ready(Ok(Some(RecentFilesStatus {
+            pending,
+            files: if pending {
+                vec![
+                    "/home/user/.config/kdeglobals".into(),
+                    "/home/user/.config/krunnerrc".into(),
+                ]
+            } else {
+                vec![]
+            },
+            gsettings: pending,
+        })))
     }
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         if let Some(error) = self.undo_error.lock().unwrap().take() {
             return ready(Err(error));
         }
+        *self.recent_files.lock().unwrap() = false;
         self.record("undo".into())
     }
     fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>> {
@@ -742,6 +760,41 @@ fn undo_retries_and_discards_pending_status_reads(cx: &mut TestAppContext) {
         assert!(card.action_error.is_empty());
         assert!(!card.can_undo());
     });
+}
+
+#[gpui_kit::test]
+fn file_changes_lists_recent_files_and_undo_clears_it(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    click(cx, handle, "extensions");
+    let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
+    cx.update(|cx| {
+        let card = card.read(cx);
+        assert!(!card.can_undo() || card.recent.as_ref().is_some_and(|s| !s.pending));
+        assert_eq!(card.recent.as_ref().map(|s| s.pending), Some(false));
+    });
+    click(cx, handle, "recent-files");
+    cx.update(|cx| {
+        let card = card.read(cx);
+        let recent = card.recent.as_ref().unwrap();
+        assert!(card.can_undo());
+        assert!(recent.pending);
+        assert_eq!(recent.files.len(), 2);
+        assert!(recent.gsettings);
+    });
+    update(cx, handle, &card, |card, window, cx| {
+        card.start_confirm(window, cx);
+        card.apply_undo(window, cx);
+    });
+    cx.update(|cx| {
+        let card = card.read(cx);
+        assert!(card.restored);
+        assert!(!card.can_undo());
+        assert_eq!(card.recent.as_ref().map(|s| s.pending), Some(false));
+    });
+    assert_eq!(*mock.writes.lock().unwrap(), ["recent-files true", "undo"]);
 }
 
 #[gpui_kit::test]

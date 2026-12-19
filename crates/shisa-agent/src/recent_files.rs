@@ -283,6 +283,13 @@ struct Changed {
     kconfig: bool,
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct Status {
+    pending: bool,
+    files: Vec<String>,
+    gsettings: bool,
+}
+
 impl Recovery {
     fn for_user() -> io::Result<Self> {
         Ok(Self {
@@ -291,6 +298,31 @@ impl Recovery {
             gsettings: Path::new(GSETTINGS_BIN)
                 .is_file()
                 .then(|| PathBuf::from(GSETTINGS_BIN)),
+        })
+    }
+
+    fn status(&self) -> io::Result<Status> {
+        let state = match fs::symlink_metadata(&self.dir) {
+            Ok(metadata) => {
+                if !metadata.is_dir() {
+                    return Err(invalid("recent-files backup directory is not a directory"));
+                }
+                check_mode(&metadata, 0o700)?;
+                read_record::<State>(&self.dir.join("state.toml"))?.unwrap_or_default()
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(error),
+        };
+        state.validate()?;
+        let files = TARGETS
+            .iter()
+            .filter(|target| state.files.contains_key(target.id))
+            .map(|target| self.config.join(target.path).to_string_lossy().into_owned())
+            .collect();
+        Ok(Status {
+            pending: !state.files.is_empty(),
+            files,
+            gsettings: state.files.contains_key(GSETTINGS_ID),
         })
     }
 
@@ -891,7 +923,15 @@ pub fn command(args: &[String]) -> io::Result<()> {
             };
             sync(disabled)
         }
-        _ => Err(invalid("Usage: shisa-agent recent-files sync")),
+        [action, format] if action == "status" && format == "--format=toml" => {
+            let recovery = Recovery::for_user()?;
+            let status = recovery.status()?;
+            let text = toml::to_string(&status).map_err(io::Error::other)?;
+            io::stdout().write_all(text.as_bytes())
+        }
+        _ => Err(invalid(
+            "Usage: shisa-agent recent-files sync | status --format=toml",
+        )),
     }
 }
 
@@ -975,6 +1015,49 @@ mod tests {
         fn state(&self) -> State {
             Journal::open(&self.recovery.dir).unwrap().state
         }
+    }
+
+    #[test]
+    fn status_reports_saved_files_without_creating_the_journal() {
+        let fixture = Fixture::with_gsettings();
+        assert_eq!(
+            fixture.recovery.status().unwrap(),
+            Status {
+                pending: false,
+                files: vec![],
+                gsettings: false,
+            }
+        );
+        assert!(!fixture.recovery.dir.exists());
+
+        fixture.recovery.sync(true).unwrap();
+        let status = fixture.recovery.status().unwrap();
+        assert!(status.pending);
+        assert!(status.gsettings);
+        assert_eq!(
+            status.files,
+            TARGETS
+                .iter()
+                .map(|target| {
+                    fixture
+                        .recovery
+                        .config
+                        .join(target.path)
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect::<Vec<_>>()
+        );
+
+        fixture.recovery.sync(false).unwrap();
+        assert_eq!(
+            fixture.recovery.status().unwrap(),
+            Status {
+                pending: false,
+                files: vec![],
+                gsettings: false,
+            }
+        );
     }
 
     #[test]

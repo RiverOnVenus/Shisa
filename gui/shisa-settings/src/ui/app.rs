@@ -1003,6 +1003,9 @@ impl SettingsView {
                 }
                 if recent {
                     view.load_recent_files(cx);
+                    if let Some(files) = &view.files {
+                        files.update(cx, |card, cx| card.load_status(window, cx));
+                    }
                 }
                 view.finish_reload();
                 cx.notify();

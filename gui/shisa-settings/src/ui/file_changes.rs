@@ -1,8 +1,8 @@
-//! General page file-changes card for undoing Plasma notification edits.
+//! Extensions page file-changes card for undoing configuration edits.
 
 use crate::backend::SettingsBackend;
 use crate::i18n::{t, t_args};
-use crate::state::NotificationStatus;
+use crate::state::{NotificationStatus, RecentFilesStatus};
 use crate::theme::{MONO_FONT, TEXT_LG, TEXT_SM, palette};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,6 +17,7 @@ pub struct FileChangesCard {
     backend: Arc<dyn SettingsBackend>,
     lang: Language,
     pub status: Option<NotificationStatus>,
+    pub recent: Option<RecentFilesStatus>,
     pub confirming: bool,
     pub working: bool,
     pub status_error: String,
@@ -58,6 +59,7 @@ impl FileChangesCard {
             backend,
             lang,
             status: None,
+            recent: None,
             confirming: false,
             working: false,
             status_error: String::new(),
@@ -79,11 +81,12 @@ impl FileChangesCard {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| {
-            s.undo_pending
-                && s.config_error.is_none()
-                && s.restore_phase.as_deref() != Some("conflict")
-        })
+        let notifications = self
+            .status
+            .as_ref()
+            .is_some_and(|s| s.undo_pending && s.config_error.is_none());
+        let recent = self.recent.as_ref().is_some_and(|s| s.pending);
+        notifications || recent
     }
 
     pub fn matches_query(&self, needle: &str) -> bool {
@@ -114,29 +117,39 @@ impl FileChangesCard {
                 &[("count", &count_str)],
             ));
         }
+        if let Some(recent) = &self.recent {
+            haystacks.push(t(self.lang, "recent.title"));
+            haystacks.extend(recent.files.iter().cloned());
+            if recent.gsettings {
+                haystacks.push(t(self.lang, "fileChanges.recent.gsettings"));
+            }
+            let count = recent.files.len() + usize::from(recent.gsettings);
+            if count > 0 {
+                let count_str = count.to_string();
+                haystacks.push(t_args(
+                    self.lang,
+                    "fileChanges.recent.count",
+                    &[("count", &count_str)],
+                ));
+            }
+            if recent.files.is_empty() && !recent.gsettings {
+                haystacks.push(t(self.lang, "recent.note"));
+            }
+        }
         if self.confirming {
             haystacks.extend(
                 [
                     "fileChanges.confirmTitle",
-                    "fileChanges.notifications.effects",
+                    "fileChanges.effects",
                     "fileChanges.cancel",
                     "fileChanges.confirm",
                 ]
                 .map(|key| t(self.lang, key)),
             );
         }
-        if self
-            .status
-            .as_ref()
-            .is_some_and(|status| status.restore_phase.as_deref() == Some("conflict"))
-        {
-            haystacks.push(t(self.lang, "fileChanges.conflict"));
-        } else if self.restored
-            && self
-                .status
-                .as_ref()
-                .is_some_and(|status| !status.undo_pending)
-        {
+        let notifications_pending = self.status.as_ref().is_some_and(|s| s.undo_pending);
+        let recent_pending = self.recent.as_ref().is_some_and(|s| s.pending);
+        if self.restored && !notifications_pending && !recent_pending {
             haystacks.push(t(self.lang, "fileChanges.restored"));
         }
         if !self.status_error.is_empty() || !self.action_error.is_empty() {
@@ -153,10 +166,11 @@ impl FileChangesCard {
         }
         let backend = self.backend.clone();
         self.reading = Some(cx.spawn_in(window, async move |this, cx| {
-            let res = backend.notification_status().await;
+            let notifications = backend.notification_status().await;
+            let recent = backend.recent_files_status().await;
             let _ = this.update(cx, |card, cx| {
                 card.reading = None;
-                match res {
+                match notifications {
                     Ok(status) => {
                         card.status_error = status.config_error.clone().unwrap_or_default();
                         card.status = Some(status);
@@ -164,6 +178,15 @@ impl FileChangesCard {
                     Err(err) => {
                         card.status = None;
                         card.status_error = err;
+                    }
+                }
+                match recent {
+                    Ok(status) => card.recent = status,
+                    Err(err) => {
+                        card.recent = None;
+                        if card.status_error.is_empty() {
+                            card.status_error = err;
+                        }
                     }
                 }
                 cx.notify();
@@ -211,7 +234,11 @@ impl FileChangesCard {
                         if let Some(ref mut s) = card.status {
                             s.undo_pending = false;
                             s.apps.clear();
-                            s.restore_phase = Some("none".into());
+                        }
+                        if let Some(ref mut recent) = card.recent {
+                            recent.pending = false;
+                            recent.files.clear();
+                            recent.gsettings = false;
                         }
                     }
                     Err(err) => {
@@ -239,12 +266,7 @@ impl Render for FileChangesCard {
             .as_ref()
             .and_then(|s| s.config_path.clone())
             .unwrap_or_else(|| "$XDG_CONFIG_HOME/plasmanotifyrc".to_owned());
-        let is_conflict = self
-            .status
-            .as_ref()
-            .and_then(|s| s.restore_phase.as_deref())
-            == Some("conflict");
-        let show_restored = self.restored && self.status.as_ref().is_some_and(|s| !s.undo_pending);
+        let show_restored = self.restored && !can_undo;
         let err_detail = if !self.action_error.is_empty() {
             Some(self.action_error.clone())
         } else if !self.status_error.is_empty() {
@@ -308,18 +330,78 @@ impl Render for FileChangesCard {
                     }),
             );
 
-        if is_conflict {
+        if let Some(recent) = &self.recent {
+            let recent_count = recent.files.len() + usize::from(recent.gsettings);
+            let count_str = recent_count.to_string();
             panel = panel.child(
                 div()
                     .border_t_1()
                     .border_color(p.line_2)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(16.0))
+                    .gap_y(px(4.0))
                     .px(px(14.0))
-                    .py(px(6.0))
-                    .text_size(TEXT_SM)
-                    .text_color(crate::theme::mix(p.red, 0.72, p.fg))
-                    .child(t(lang, "fileChanges.conflict")),
+                    .py(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(t(lang, "recent.title")),
+                            )
+                            .when(recent.files.is_empty() && !recent.gsettings, |this| {
+                                this.child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .text_size(TEXT_SM)
+                                        .text_color(p.muted)
+                                        .child(t(lang, "recent.note")),
+                                )
+                            })
+                            .children(recent.files.iter().map(|path| {
+                                div()
+                                    .mt(px(2.0))
+                                    .font_family(MONO_FONT)
+                                    .text_size(TEXT_SM)
+                                    .text_color(p.muted)
+                                    .child(path.clone())
+                            }))
+                            .when(recent.gsettings, |this| {
+                                this.child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .font_family(MONO_FONT)
+                                        .text_size(TEXT_SM)
+                                        .text_color(p.muted)
+                                        .child(t(lang, "fileChanges.recent.gsettings")),
+                                )
+                            }),
+                    )
+                    .when(recent_count > 0, |this| {
+                        this.child(
+                            div()
+                                .ml_auto()
+                                .whitespace_nowrap()
+                                .text_size(TEXT_SM)
+                                .text_color(p.muted)
+                                .child(t_args(
+                                    lang,
+                                    "fileChanges.recent.count",
+                                    &[("count", &count_str)],
+                                )),
+                        )
+                    }),
             );
-        } else if show_restored {
+        }
+
+        if show_restored {
             panel = panel.child(
                 div()
                     .border_t_1()
@@ -373,7 +455,7 @@ impl Render for FileChangesCard {
                             .mb(px(12.0))
                             .text_size(TEXT_SM)
                             .text_color(p.fg_2)
-                            .child(t(lang, "fileChanges.notifications.effects")),
+                            .child(t(lang, "fileChanges.effects")),
                     )
                     .child(
                         div()

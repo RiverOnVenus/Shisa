@@ -80,8 +80,9 @@ EOT
 
 pre_remove() {
     cat <<'EOT'
-Before removing Shisa, open General → File changes and choose "Undo changes".
-Unprotect any folders in General to remove their registrations before uninstalling.
+Before removing Shisa, unprotect each folder under Extensions → Folder protection
+and choose "Undo changes" under Extensions → File changes to restore Shisa's
+notification and recent-files settings.
 
 You can stop the services before removing:
 

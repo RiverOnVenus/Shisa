@@ -8,7 +8,7 @@
 use crate::icons::{IconResolver, ResolvedIcon};
 use crate::state::{
     DiagInfo, FaillockStatus, LaunchEntry, LockRefusalSummary, LockResult, NotificationMode,
-    NotificationSettings, NotificationStatus,
+    NotificationSettings, NotificationStatus, RecentFilesStatus,
 };
 use futures_util::StreamExt;
 use shisa_core::dbus::{
@@ -49,6 +49,7 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<(Vec<String>, Vec<String>)>>;
     fn notification_settings(&self, app_id: String) -> BoxFuture<'_, R<NotificationSettings>>;
     fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>>;
+    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>>;
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>>;
     fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>>;
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>>;
@@ -314,8 +315,17 @@ async fn notification_command(args: Vec<String>) -> R<String> {
     agent_command("notifications", args).await
 }
 
+async fn recent_files_command(args: Vec<String>) -> R<String> {
+    agent_command("recent-files", args).await
+}
+
 async fn read_notification_status() -> R<NotificationStatus> {
     let output = notification_command(vec!["status".into(), "--format=toml".into()]).await?;
+    toml::from_str(&output).map_err(|error| error.message().into())
+}
+
+async fn read_recent_files_status() -> R<RecentFilesStatus> {
+    let output = recent_files_command(vec!["status".into(), "--format=toml".into()]).await?;
     toml::from_str(&output).map_err(|error| error.message().into())
 }
 
@@ -606,6 +616,21 @@ impl SettingsBackend for LiveBackend {
         })
     }
 
+    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>> {
+        Box::pin(async {
+            let conn = self.links.system().await?;
+            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+            let disabled = match manager.disable_recent_files().await {
+                Ok(disabled) => disabled,
+                Err(error) if shisa_core::dbus::method_absent(&error) => return Ok(None),
+                Err(error) => return Err(err(error)),
+            };
+            let mut status = read_recent_files_status().await?;
+            status.pending |= disabled;
+            Ok(Some(status))
+        })
+    }
+
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         Box::pin(async {
             let status = read_notification_status().await?;
@@ -615,6 +640,27 @@ impl SettingsBackend for LiveBackend {
             let manager = self.bus.settings_manager().await?;
             self.changed(manager.disable_notification_hiding().await)?;
             notification_command(vec!["reset".into(), "--apply".into()]).await?;
+            match manager.disable_recent_files().await {
+                Ok(disabled) => {
+                    let saved = read_recent_files_status().await?;
+                    if disabled || saved.pending {
+                        if disabled {
+                            self.changed(
+                                manager
+                                    .set_option(
+                                        "",
+                                        "disable_recent_files",
+                                        zbus::zvariant::Value::from(false),
+                                    )
+                                    .await,
+                            )?;
+                        }
+                        recent_files_command(vec!["sync".into()]).await?;
+                    }
+                }
+                Err(error) if shisa_core::dbus::method_absent(&error) => {}
+                Err(error) => return Err(err(error)),
+            }
             Ok(())
         })
     }

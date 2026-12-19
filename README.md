@@ -150,7 +150,7 @@ See the [threat model](docs/architecture.md#threat-model) for the full list.
 
 ## Uninstall
 
-Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → Extensions → Folder protection**, turn off **Recent files and locations** under **Extensions**, and choose **Undo changes** under **Extensions → File changes** to restore notification settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
+Before stopping the services, choose **Unprotect** for each folder under **Shisa Settings → Extensions → Folder protection**, then choose **Undo changes** under **Extensions → File changes** to restore Shisa's notification and recent-file settings. A clean stop releases folder mounts. Registrations left in `/var/lib/shisa-folders` can lock those paths again when the service next starts.
 
 Stop the services and remove the package:
 

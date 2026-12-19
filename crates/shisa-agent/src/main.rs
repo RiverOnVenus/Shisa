@@ -567,7 +567,7 @@ enum Mode {
     Usage,
 }
 
-const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply\n       shisa-agent recent-files sync";
+const USAGE: &str = "Usage: shisa-agent\n       shisa-agent notifications status [--format=toml]\n       shisa-agent notifications reset --apply\n       shisa-agent recent-files sync\n       shisa-agent recent-files status --format=toml";
 
 /// Split the arguments before any connection is opened. `None` for the
 /// program name is already consumed by the caller. Everything that is not
@@ -1604,6 +1604,10 @@ mod tests {
             (
                 vec!["recent-files", "sync"],
                 Mode::RecentFiles(vec!["sync".into()]),
+            ),
+            (
+                vec!["recent-files", "status", "--format=toml"],
+                Mode::RecentFiles(vec!["status".into(), "--format=toml".into()]),
             ),
             (vec!["--help"], Mode::Usage),
             (vec!["status"], Mode::Usage),

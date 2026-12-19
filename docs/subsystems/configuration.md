@@ -145,8 +145,9 @@ The user reviews the full report before sharing it.
 
 ### File undo
 
-The settings undo action first obtains daemon authorization to disable the
-feature, then invokes the agent's offline reset as the desktop user.
+The settings **Undo changes** action first obtains daemon authorization to
+disable notification hiding and recent-files recording, then invokes the
+agent's offline reset and recent-files sync as the desktop user.
 This also works when there are no saved fields or the session agent is
 stopped. See [Undoing file changes](window-management.md#undoing-file-changes)
 for conditional recovery.

@@ -32,7 +32,7 @@ These are the checks the matrix does not cover. A green cell is not a full verif
 - **Tray menu changes.** The new Restore windows item and the disabled lock labels are covered by `shisa-agent` tests. The live right-click menu was opened on 2026-12-04 and held the three expected items with the lock action enabled. A disabled lock label was not exercised live.
 - **Tray ticket poll.** `a_ticket_poll_counts_hidden_and_total_tickets` covers the decision table, but no automated test runs the two-second loop against a live agent. The live tooltip's unconfirmed branch was not exercised.
 - **Package postinstall D-Bus reload.** The warning branch was exercised with a fake `systemctl`. A real upgrade where an active bus refuses a reload was not run.
-- **Notification hiding.** Removing the package leaves user files alone. Use **Undo changes** in General before uninstalling. Fedora's `kf6-kconfig` and Debian 13's `libkf6config-bin` provide the editor. The package hooks and live desktop behavior still need verification on Fedora and Debian. The Arch Plasma session confirmed live `ShowInHistory` filtering, all three notification modes, and Undo changes on 2026-12-04.
+- **Notification hiding.** Removing the package leaves user files alone. Use **Undo changes** in Extensions before uninstalling. Fedora's `kf6-kconfig` and Debian 13's `libkf6config-bin` provide the editor. The package hooks and live desktop behavior still need verification on Fedora and Debian. The Arch Plasma session confirmed live `ShowInHistory` filtering, all three notification modes, and Undo changes on 2026-12-04.
 - **Restore close timing.** `restore_closes_only_after_confirming_the_last_window` checks the confirmation and the 560 ms close using a simulated clock. Live timing still needs verification.
 - **Recent files and locations.** Config patching, journal, restore, conflict handling, and the settings controls are covered by unit tests. A live Plasma 6.8.4 session on 2026-12-19 verified the effective fields, KRecentDocument, ActivityManager recording, KIO recent files and locations, and GTK 3 and GTK 4 settings under Wayland and X11. KRunner's recent-documents UI and Fedora and Debian checks have not been exercised live.
 
@@ -55,6 +55,12 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 ## Verification log
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
+
+### 2026-12-19 — File changes card includes recent files
+
+- `shisa-agent recent-files status --format=toml` reports saved configuration files and GSettings presence without creating the journal directory. The settings card lists both notification hiding and recent files and locations, searches their paths, and Undo disables both features and restores their saved fields.
+- `cargo test -p shisa-agent` passed 123 tests with one ignored. `cargo test -p shisa-settings` passed 67 tests with the renderer test ignored. `cargo clippy -p shisa-agent -p shisa-settings --all-targets --locked -- -D warnings` and `bash tests/meta.sh` passed.
+- Not run: a live settings window, a real polkit prompt, and a package removal on Fedora or Debian.
 
 ### 2026-12-19 — Recent files and locations
 
