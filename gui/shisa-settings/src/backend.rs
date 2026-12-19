@@ -11,6 +11,7 @@ use crate::state::{
     NotificationSettings, NotificationStatus, RecentFilesStatus,
 };
 use futures_util::StreamExt;
+use futures_util::future::select;
 use shisa_core::dbus::{
     AppRow, BUS_NAME, FolderRow, LOCK_UNCONFIRMED, LockReport, ManagerProxy, WINDOW_BUS_NAME,
     WINDOW_INTERFACE, WINDOW_PATH,
@@ -19,7 +20,7 @@ use shisa_core::i18n::{self, Language};
 use shisa_core::plasma_notifications;
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +35,8 @@ pub type LaunchHistory = (Vec<LaunchEntry>, u64, u64, u64);
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_ALL_TIMEOUT: Duration = Duration::from_secs(30);
+const LOCK_RETRY_DELAY: Duration = Duration::from_secs(2);
+const LOCK_REWATCH_DELAY: Duration = Duration::from_millis(200);
 
 pub trait SettingsBackend: Send + Sync + 'static {
     fn app_version(&self) -> String;
@@ -93,6 +96,7 @@ fn err(e: impl std::fmt::Display) -> String {
 #[derive(Clone, Default)]
 struct Links {
     system: Slot,
+    system_auth: Slot,
     session: Slot,
 }
 
@@ -107,29 +111,37 @@ enum Side {
 
 impl Links {
     async fn system(&self) -> R<zbus::Connection> {
-        self.system.connection(Side::System, READ_TIMEOUT).await
+        self.system
+            .connection(Side::System, Some(READ_TIMEOUT))
+            .await
+    }
+
+    async fn system_auth(&self) -> R<zbus::Connection> {
+        self.system_auth.connection(Side::System, None).await
     }
 
     async fn session(&self) -> R<zbus::Connection> {
         self.session
-            .connection(Side::Session, SESSION_READ_TIMEOUT)
+            .connection(Side::Session, Some(SESSION_READ_TIMEOUT))
             .await
     }
 }
 
 impl Slot {
-    async fn connection(&self, side: Side, timeout: Duration) -> R<zbus::Connection> {
+    async fn connection(&self, side: Side, timeout: Option<Duration>) -> R<zbus::Connection> {
         if let Some(conn) = self.0.lock().await.as_ref()
             && !conn.is_closed()
         {
             return Ok(conn.clone());
         }
-        let builder = match side {
+        let mut builder = match side {
             Side::System => zbus::connection::Builder::system(),
             Side::Session => zbus::connection::Builder::session(),
         }
-        .map_err(err)?
-        .method_timeout(timeout);
+        .map_err(err)?;
+        if let Some(timeout) = timeout {
+            builder = builder.method_timeout(timeout);
+        }
         let conn = builder.build().await.map_err(err)?;
         let mut slot = self.0.lock().await;
         if let Some(existing) = slot.as_ref()
@@ -144,7 +156,6 @@ impl Slot {
 
 #[derive(Clone, Default)]
 pub struct Bus {
-    connection: Arc<futures_util::lock::Mutex<Option<zbus::Connection>>>,
     registration: Arc<Mutex<Option<SettingsRegistration>>>,
 }
 
@@ -155,21 +166,8 @@ struct SettingsRegistration {
 }
 
 impl Bus {
-    async fn connection(&self) -> R<zbus::Connection> {
-        if let Some(conn) = self.connection.lock().await.as_ref()
-            && !conn.is_closed()
-        {
-            return Ok(conn.clone());
-        }
-        let conn = zbus::Connection::system().await.map_err(err)?;
-        let mut slot = self.connection.lock().await;
-        if let Some(existing) = slot.as_ref()
-            && !existing.is_closed()
-        {
-            return Ok(existing.clone());
-        }
-        *slot = Some(conn.clone());
-        Ok(conn)
+    fn clear_registration(&self) {
+        *self.registration.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub async fn settings_manager(&self) -> R<ManagerProxy<'static>> {
@@ -378,61 +376,97 @@ async fn name_owner(conn: &zbus::Connection, name: &str) -> Option<String> {
     reply.body().deserialize::<String>().ok()
 }
 
-/// Registers this process with shisad and invokes `on_lock` when `SettingsLocked`
-/// arrives or the daemon owner changes, so the process exits and ends polkit's
-/// retained `auth_admin_keep` authorization.
-pub fn spawn_lock_watch(bus: Bus, on_lock: Arc<dyn Fn() + Send + Sync>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchOutcome {
+    Exit,
+    Rewatch(Duration),
+}
+
+/// Registers this process with shisad and watches `SettingsLocked` and daemon
+/// owner changes. When this process may hold polkit's retained
+/// `auth_admin_keep` authorization, an invalidation invokes `on_lock` so the
+/// process exits and drops that decision. Otherwise the invalidated registration
+/// connection closes so shisad can prune its slot, and the process stays
+/// resident and registers a fresh connection.
+pub fn spawn_lock_watch(
+    bus: Bus,
+    retains_authorization: Arc<dyn Fn() -> bool + Send + Sync>,
+    on_lock: Arc<dyn Fn() + Send + Sync>,
+) {
     smol::spawn(async move {
         let mut last: Option<String> = None;
         loop {
-            match watch_lock(&bus, &on_lock).await {
-                Ok(true) => return,
-                Ok(false) => last = None,
+            let delay = match watch_lock(
+                &bus,
+                zbus::connection::Builder::system(),
+                &*retains_authorization,
+                &*on_lock,
+            )
+            .await
+            {
+                Ok(WatchOutcome::Exit) => return,
+                Ok(WatchOutcome::Rewatch(delay)) => {
+                    last = None;
+                    delay
+                }
                 Err(e) => {
                     if last.as_deref() != Some(e.as_str()) {
                         eprintln!("Shisa: lock watch: {e}");
                         last = Some(e);
                     }
+                    LOCK_RETRY_DELAY
                 }
-            }
-            async_io::Timer::after(Duration::from_secs(2)).await;
+            };
+            async_io::Timer::after(delay).await;
         }
     })
     .detach();
 }
 
-async fn watch_lock(bus: &Bus, on_lock: &Arc<dyn Fn() + Send + Sync>) -> Result<bool, String> {
-    let conn = bus.connection().await?;
-    let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+async fn watch_lock(
+    bus: &Bus,
+    builder: zbus::Result<zbus::connection::Builder<'_>>,
+    retains_authorization: &(dyn Fn() -> bool + Send + Sync),
+    on_lock: &(dyn Fn() + Send + Sync),
+) -> Result<WatchOutcome, String> {
+    let conn = builder.map_err(err)?.build().await.map_err(err)?;
+    let outcome = watch_lock_connection(bus, &conn, retains_authorization, on_lock).await;
+    bus.clear_registration();
+    let _ = conn.close().await;
+    outcome
+}
+
+async fn watch_lock_connection(
+    bus: &Bus,
+    conn: &zbus::Connection,
+    retains_authorization: &(dyn Fn() -> bool + Send + Sync),
+    on_lock: &(dyn Fn() + Send + Sync),
+) -> Result<WatchOutcome, String> {
+    let manager = ManagerProxy::new(conn).await.map_err(err)?;
     let mut owners =
-        zbus::MessageStream::for_match_rule(owner_changes_rule().map_err(err)?, &conn, None)
+        zbus::MessageStream::for_match_rule(owner_changes_rule().map_err(err)?, conn, None)
             .await
             .map_err(err)?;
-    let Some(current) = name_owner(&conn, BUS_NAME).await else {
-        return Ok(false);
+    let Some(current) = name_owner(conn, BUS_NAME).await else {
+        return Ok(WatchOutcome::Rewatch(LOCK_RETRY_DELAY));
     };
     let generation = manager.settings_generation().await.map_err(err)?;
     let mut locked = manager.receive_settings_locked().await.map_err(err)?;
     manager.register_settings().await.map_err(err)?;
-    match manager.settings_generation().await {
-        Ok(gen_after) if gen_after == generation => {}
-        _ => {
+    let still_current = matches!(manager.settings_generation().await, Ok(gen_after) if gen_after == generation)
+        && name_owner(conn, BUS_NAME).await.as_deref() == Some(current.as_str());
+    if !still_current {
+        if retains_authorization() {
             on_lock();
-            return Ok(true);
+            return Ok(WatchOutcome::Exit);
         }
-    }
-    if name_owner(&conn, BUS_NAME).await.as_deref() != Some(current.as_str()) {
-        on_lock();
-        return Ok(true);
+        return Ok(WatchOutcome::Rewatch(LOCK_REWATCH_DELAY));
     }
     *bus.registration.lock().unwrap_or_else(|e| e.into_inner()) = Some(SettingsRegistration {
         connection: conn.clone(),
         owner: current.clone(),
     });
-    let owner_bus = bus.clone();
-    let owner_exit = on_lock.clone();
-    let registered_owner = current.clone();
-    smol::spawn(async move {
+    let owner_changed = async {
         while let Some(message) = owners.next().await {
             let Ok(message) = message else { continue };
             let Some(signal) = NameOwnerChanged::from_message(message) else {
@@ -443,21 +477,20 @@ async fn watch_lock(bus: &Bus, on_lock: &Arc<dyn Fn() + Send + Sync>) -> Result<
                 Some(name) => name.as_str(),
                 None => "",
             };
-            if owner_replaced(BUS_NAME, &registered_owner, args.name().as_str(), new_owner) {
-                *owner_bus
-                    .registration
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                owner_exit();
+            if owner_replaced(BUS_NAME, &current, args.name().as_str(), new_owner) {
                 return;
             }
         }
-    })
-    .detach();
-    let _ = locked.next().await;
-    *bus.registration.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    on_lock();
-    Ok(true)
+    };
+    let locked_signal = async {
+        let _ = locked.next().await;
+    };
+    let _ = select(pin!(owner_changed), pin!(locked_signal)).await;
+    if retains_authorization() {
+        on_lock();
+        return Ok(WatchOutcome::Exit);
+    }
+    Ok(WatchOutcome::Rewatch(LOCK_REWATCH_DELAY))
 }
 
 #[derive(Clone, Default)]
@@ -478,11 +511,33 @@ impl LiveBackend {
         }
     }
 
+    /// Pre-establishes D-Bus read connections and icon-theme metadata in the
+    /// background so the first restore or settings window avoids cold lookups.
+    pub fn prewarm(&self) {
+        let links = self.links.clone();
+        let icons = self.icons.clone();
+        smol::spawn(async move {
+            let system = links.system();
+            let session = links.session();
+            let icon_theme = smol::unblock(move || icons.prewarm());
+            let _ = futures_util::join!(system, session, icon_theme);
+        })
+        .detach();
+    }
+
     /// True after a change call was attempted in this process. polkit may
     /// have stored its retained `auth_admin_keep` decision even when the
     /// change later failed.
     pub fn retains_authorization(&self) -> bool {
         self.retained.load(Ordering::Acquire)
+    }
+
+    async fn change_manager(&self) -> R<ManagerProxy<'static>> {
+        let manager = self.bus.settings_manager().await?;
+        // Mark before the privileged call goes out so a lock arriving while a
+        // polkit prompt is still open still terminates this process.
+        self.retained.store(true, Ordering::Release);
+        Ok(manager)
     }
 
     fn changed(&self, result: zbus::Result<()>) -> R<()> {
@@ -566,7 +621,7 @@ impl SettingsBackend for LiveBackend {
 
     fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             manager.folder(action, &path).await.map_err(err)
         })
     }
@@ -663,7 +718,7 @@ impl SettingsBackend for LiveBackend {
             if let Some(error) = status.config_error {
                 return Err(error);
             }
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(manager.disable_notification_hiding().await)?;
             notification_command(vec!["reset".into(), "--apply".into()]).await?;
             match manager.disable_recent_files().await {
@@ -811,7 +866,7 @@ impl SettingsBackend for LiveBackend {
 
     fn unlock(&self, app_id: String) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let conn = self.bus.connection().await?;
+            let conn = self.links.system_auth().await?;
             let manager = ManagerProxy::new(&conn).await.map_err(err)?;
             manager.unlock(&app_id).await.map_err(err)
         })
@@ -819,14 +874,14 @@ impl SettingsBackend for LiveBackend {
 
     fn set_protected(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(manager.set_protected(&app_id, on).await)
         })
     }
 
     fn set_grace(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(
@@ -841,7 +896,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_autostart(&self, app_id: String, allow: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(&app_id, "autostart", zbus::zvariant::Value::from(allow))
@@ -852,7 +907,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_relock(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(
@@ -871,7 +926,7 @@ impl SettingsBackend for LiveBackend {
         mode: NotificationMode,
     ) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(
@@ -886,7 +941,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_paths(&self, app_id: String, paths: Vec<String>) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(&app_id, "paths", zbus::zvariant::Value::from(paths))
@@ -897,7 +952,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_clear_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option("", "clear_on_screen_lock", zbus::zvariant::Value::from(on))
@@ -908,7 +963,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(
@@ -923,7 +978,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option("", "disable_recent_files", zbus::zvariant::Value::from(on))
@@ -937,7 +992,7 @@ impl SettingsBackend for LiveBackend {
 
     fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
-            let manager = self.bus.settings_manager().await?;
+            let manager = self.change_manager().await?;
             self.changed(
                 manager
                     .set_option(
@@ -996,7 +1051,7 @@ impl SettingsBackend for LiveBackend {
                     Language::En => "this window is no longer in the list".into(),
                 });
             }
-            let system = self.bus.connection().await?;
+            let system = self.links.system_auth().await?;
             let manager = ManagerProxy::new(&system).await.map_err(err)?;
             if !manager
                 .window_states()
@@ -1130,5 +1185,176 @@ mod tests {
         assert_eq!(appearance::scheme(owned(Value::from(0u32))), None);
         assert_eq!(appearance::scheme(owned(Value::from(3u32))), None);
         assert_eq!(appearance::scheme(owned(Value::from("dark"))), None);
+    }
+
+    #[test]
+    fn settings_locked_exits_only_after_an_authorization_attempt_and_closes_old_registration() {
+        use shisa_core::dbus::{INTERFACE, OBJECT_PATH};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicUsize;
+
+        struct FakeManager {
+            registered: async_channel::Sender<String>,
+        }
+
+        #[zbus::interface(name = "io.github.RiverOnVenus.Shisa.Manager")]
+        impl FakeManager {
+            fn settings_generation(&self) -> u64 {
+                1
+            }
+
+            async fn register_settings(&self, #[zbus(header)] hdr: zbus::message::Header<'_>) {
+                if let Some(sender) = hdr.sender() {
+                    let _ = self.registered.send(sender.to_string()).await;
+                }
+            }
+        }
+
+        let mut daemon = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_string();
+
+        let result = smol::block_on(async {
+            let (reg_tx, reg_rx) = async_channel::bounded(4);
+            let server = zbus::connection::Builder::address(address.as_str())
+                .unwrap()
+                .name(BUS_NAME)
+                .unwrap()
+                .serve_at(OBJECT_PATH, FakeManager { registered: reg_tx })
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+
+            let bus = Bus::default();
+            let backend = LiveBackend::new(bus.clone());
+            // Unregistered change attempt fails without marking retained authorization.
+            assert!(backend.change_manager().await.is_err());
+            assert!(!backend.retains_authorization());
+
+            let exits = Arc::new(AtomicUsize::new(0));
+            let watch_bus = bus.clone();
+            let watch_backend = backend.clone();
+            let watch_exits = exits.clone();
+            let addr = address.clone();
+            let first_watch = smol::spawn(async move {
+                watch_lock(
+                    &watch_bus,
+                    zbus::connection::Builder::address(addr.as_str()),
+                    &move || watch_backend.retains_authorization(),
+                    &move || {
+                        watch_exits.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+            });
+
+            let first_sender = reg_rx.recv().await.unwrap();
+            // Wait until watch_lock finishes its post-register generation check and stores registration.
+            for _ in 0..50 {
+                if bus.settings_manager().await.is_ok() {
+                    break;
+                }
+                async_io::Timer::after(Duration::from_millis(10)).await;
+            }
+            assert!(bus.settings_manager().await.is_ok());
+
+            server
+                .emit_signal(
+                    Some(first_sender.as_str()),
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "SettingsLocked",
+                    &(),
+                )
+                .await
+                .unwrap();
+
+            let outcome = first_watch.await.unwrap();
+            assert_eq!(outcome, WatchOutcome::Rewatch(LOCK_REWATCH_DELAY));
+            assert_eq!(exits.load(Ordering::SeqCst), 0);
+            assert!(bus.settings_manager().await.is_err());
+
+            // The old registration connection must disconnect so shisad can prune its slot.
+            let mut disconnected = false;
+            for _ in 0..50 {
+                let has_owner = server
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &(first_sender.as_str(),),
+                    )
+                    .await
+                    .unwrap()
+                    .body()
+                    .deserialize::<bool>()
+                    .unwrap();
+                if !has_owner {
+                    disconnected = true;
+                    break;
+                }
+                async_io::Timer::after(Duration::from_millis(10)).await;
+            }
+            assert!(disconnected);
+
+            // Second cycle: once a change attempt begins, SettingsLocked must invoke on_lock and exit.
+            let watch_bus = bus.clone();
+            let watch_backend = backend.clone();
+            let watch_exits = exits.clone();
+            let addr = address.clone();
+            let second_watch = smol::spawn(async move {
+                watch_lock(
+                    &watch_bus,
+                    zbus::connection::Builder::address(addr.as_str()),
+                    &move || watch_backend.retains_authorization(),
+                    &move || {
+                        watch_exits.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+            });
+
+            let second_sender = reg_rx.recv().await.unwrap();
+            assert_ne!(second_sender, first_sender);
+            for _ in 0..50 {
+                if bus.settings_manager().await.is_ok() {
+                    break;
+                }
+                async_io::Timer::after(Duration::from_millis(10)).await;
+            }
+
+            assert!(backend.change_manager().await.is_ok());
+            assert!(backend.retains_authorization());
+
+            server
+                .emit_signal(
+                    Some(second_sender.as_str()),
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "SettingsLocked",
+                    &(),
+                )
+                .await
+                .unwrap();
+
+            let outcome = second_watch.await.unwrap();
+            assert_eq!(outcome, WatchOutcome::Exit);
+            assert_eq!(exits.load(Ordering::SeqCst), 1);
+            true
+        });
+
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        assert!(result);
     }
 }

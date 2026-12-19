@@ -15,7 +15,7 @@ use ksni::{Tray, menu::MenuItem};
 use shisa_core::dbus::{
     AppRow, BUS_NAME, FaillockRow, INTERFACE, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL,
     LOCK_UNCONFIRMED, LockRefusals, LockReport, ManagerProxyBlocking, SETTINGS_BUS_NAME,
-    SETTINGS_INTERFACE, SETTINGS_PATH, method_absent,
+    SETTINGS_INTERFACE, SETTINGS_PATH, method_absent, service_absent,
 };
 use shisa_core::desktop::{Env, display_names};
 use shisa_core::i18n::{self, Language, faillock_lockout_text, lock_report_text};
@@ -739,6 +739,10 @@ fn main() -> std::process::ExitCode {
     let session = window::start(&backend, tracker.clone(), bus_actions, trusted_actions);
     if session.is_some() {
         media::start();
+        thread::Builder::new()
+            .name("settings-prewarm".into())
+            .spawn(prewarm_settings)
+            .expect("settings-prewarm thread");
     }
 
     // A window that lost focus longer than its app's delay is hidden
@@ -1014,6 +1018,7 @@ fn action_loop(
     faillock_notifier: &Mutex<FaillockNotifier>,
 ) {
     let mut tickets = TicketReader::default();
+    let mut settings = SettingsClient::default();
     dispatch_actions(
         rx,
         &queued,
@@ -1053,8 +1058,8 @@ fn action_loop(
                         tickets.read(hidden)
                     });
                 }
-                Action::OpenSettings => open_settings(backend, false),
-                Action::OpenRestore => open_settings(backend, true),
+                Action::OpenSettings => open_settings(backend, &mut settings, false),
+                Action::OpenRestore => open_settings(backend, &mut settings, true),
             }
         },
     );
@@ -1451,6 +1456,24 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
     }
 }
 
+const DISPLAY_ENV_KEYS: [&str; 3] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"];
+const SETTINGS_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Delay the background settings prewarm briefly so it does not compete with
+/// early graphical-session startup and lets the compositor export display vars.
+const SETTINGS_PREWARM_DELAY: Duration = Duration::from_millis(1500);
+
+/// Copy only display variables the agent lacks, skipping the systemd user
+/// manager query entirely when every display variable is already present.
+fn missing_display_env(
+    present: impl Fn(&str) -> bool,
+    read_manager: impl FnOnce() -> Vec<String>,
+) -> Vec<(String, String)> {
+    if DISPLAY_ENV_KEYS.iter().all(|key| present(key)) {
+        return Vec::new();
+    }
+    select_display_vars(read_manager(), present)
+}
+
 /// The display variables the systemd user manager knows about and this
 /// process lacks.
 ///
@@ -1458,17 +1481,33 @@ fn relock_loop(conn: &Connection, tracker: &Arc<Mutex<window::Tracker>>) -> ! {
 /// `DISPLAY` to the manager, so the agent's own environment may not have
 /// them. The GPUI settings window cannot open without one, so the missing
 /// values are copied from the manager onto the child.
-fn display_env() -> Vec<(String, String)> {
-    select_display_vars(manager_environment(), |key| env::var_os(key).is_some())
+fn display_env_with(session: Option<&Connection>) -> Vec<(String, String)> {
+    missing_display_env(
+        |key| env::var_os(key).is_some(),
+        || manager_environment_on(session),
+    )
 }
 
 /// The whole environment the session's systemd user manager exports.
+#[cfg(test)]
 fn manager_environment() -> Vec<String> {
-    let Ok(connection) = Connection::session() else {
-        return Vec::new();
+    manager_environment_on(None)
+}
+
+fn manager_environment_on(session: Option<&Connection>) -> Vec<String> {
+    let owned;
+    let connection = match session {
+        Some(conn) => conn,
+        None => {
+            let Ok(conn) = Connection::session() else {
+                return Vec::new();
+            };
+            owned = conn;
+            &owned
+        }
     };
     let Ok(manager) = Proxy::new(
-        &connection,
+        connection,
         "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1",
         "org.freedesktop.systemd1.Manager",
@@ -1486,7 +1525,6 @@ fn select_display_vars(
     variables: Vec<String>,
     present: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
-    const KEYS: [&str; 3] = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"];
     variables
         .into_iter()
         .filter_map(|entry| {
@@ -1494,27 +1532,116 @@ fn select_display_vars(
                 .split_once('=')
                 .map(|(key, value)| (key.to_owned(), value.to_owned()))
         })
-        .filter(|(key, _)| KEYS.contains(&key.as_str()) && !present(key))
+        .filter(|(key, _)| DISPLAY_ENV_KEYS.contains(&key.as_str()) && !present(key))
         .collect()
 }
 
-const SETTINGS_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(1);
+fn has_graphical_display(missing: &[(String, String)], present: impl Fn(&str) -> bool) -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|key| present(key) || missing.iter().any(|(name, _)| name == key))
+}
 
-fn activate_existing_settings(restore: bool) -> bool {
-    let Ok(connection) = zbus::blocking::connection::Builder::session()
-        .and_then(|builder| builder.method_timeout(SETTINGS_ACTIVATE_TIMEOUT).build())
-    else {
-        return false;
-    };
-    connection
-        .call_method(
+fn settings_session_connection() -> zbus::Result<Connection> {
+    zbus::blocking::connection::Builder::session()?
+        .method_timeout(SETTINGS_ACTIVATE_TIMEOUT)
+        .build()
+}
+
+/// Reuses one session-bus connection on the action thread for activating an
+/// already resident settings process and querying missing display variables.
+#[derive(Default)]
+struct SettingsClient(Option<Connection>);
+
+impl SettingsClient {
+    fn connection(&mut self) -> Option<&Connection> {
+        if self.0.is_none() {
+            self.0 = settings_session_connection().ok();
+        }
+        self.0.as_ref()
+    }
+
+    fn activate_existing(&mut self, restore: bool) -> bool {
+        let Some(connection) = self.connection() else {
+            return false;
+        };
+        match connection.call_method(
             Some(SETTINGS_BUS_NAME),
             SETTINGS_PATH,
             Some(SETTINGS_INTERFACE),
             "Activate",
             &(restore,),
-        )
-        .is_ok()
+        ) {
+            Ok(_) => true,
+            Err(error) => {
+                if !service_absent(&error) {
+                    self.0 = None;
+                }
+                false
+            }
+        }
+    }
+}
+
+/// The absolute settings path keeps a user-writable directory earlier in PATH
+/// from supplying the launcher. `SHISA_SETTINGS_BIN` overrides it for
+/// development. Arch, Fedora, and Debian install the settings binary and
+/// systemd-run at these paths.
+fn settings_binary() -> std::path::PathBuf {
+    env::var_os("SHISA_SETTINGS_BIN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/usr/bin/shisa-settings".into())
+}
+
+fn spawn_settings_process(
+    bin: &std::path::Path,
+    extra_args: &[&str],
+    missing: Vec<(String, String)>,
+) -> std::io::Result<std::process::Child> {
+    // The agent's user unit is a cgroup. Stopping or restarting it would kill
+    // every process in that group, including an open settings window. A
+    // transient scope gives the window its own lifetime, so the user can
+    // keep reading the health line while the agent is down.
+    let mut settings = Command::new("/usr/bin/systemd-run");
+    settings
+        .args(["--user", "--scope", "--collect", "--quiet", "--"])
+        .arg(bin)
+        .args(extra_args)
+        .envs(missing);
+    settings.spawn()
+}
+
+/// Start a resident settings process with no window after graphical-session
+/// startup so the first tray click skips process launch, font scanning, and
+/// initial bus setup.
+fn prewarm_settings() {
+    thread::sleep(SETTINGS_PREWARM_DELAY);
+    if env::var_os("SHISA_NO_PREWARM").is_some() {
+        return;
+    }
+    let bin = settings_binary();
+    if !bin.is_file() {
+        return;
+    }
+    let Ok(connection) = settings_session_connection() else {
+        return;
+    };
+    if !name_has_owner(&connection, "org.freedesktop.systemd1")
+        || name_has_owner(&connection, SETTINGS_BUS_NAME)
+    {
+        return;
+    }
+    let missing = display_env_with(Some(&connection));
+    if !has_graphical_display(&missing, |key| env::var_os(key).is_some()) {
+        return;
+    }
+    match spawn_settings_process(&bin, &["--background"], missing) {
+        Ok(mut child) => {
+            debug!("settings prewarmed");
+            let _ = child.wait();
+        }
+        Err(e) => debug!("settings prewarm: {e}"),
+    }
 }
 
 /// The tray brings an already open settings window forward. Wayland ignores
@@ -1533,41 +1660,24 @@ fn raise_settings(backend: &SharedBackend) {
     });
 }
 
-fn open_settings(backend: &SharedBackend, restore: bool) {
-    if activate_existing_settings(restore) {
+fn open_settings(backend: &SharedBackend, settings_client: &mut SettingsClient, restore: bool) {
+    if settings_client.activate_existing(restore) {
         info!("settings activated");
         if !restore {
             raise_settings(backend);
         }
         return;
     }
-    // The absolute settings path keeps a user-writable directory earlier in
-    // PATH from supplying the launcher. SHISA_SETTINGS_BIN overrides it for
-    // development. Arch, Fedora, and Debian install the settings binary and
-    // systemd-run at these paths.
-    let bin = env::var_os("SHISA_SETTINGS_BIN")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/usr/bin/shisa-settings".into());
-    let missing = display_env();
+    let bin = settings_binary();
+    let missing = display_env_with(settings_client.connection());
     if !missing.is_empty() {
         debug!(
             keys = missing.len(),
             "settings: display env from the user manager"
         );
     }
-    // The agent's user unit is a cgroup. Stopping or restarting it would kill
-    // every process in that group, including an open settings window. A
-    // transient scope gives the window its own lifetime, so the user can
-    // keep reading the health line while the agent is down.
-    let mut settings = Command::new("/usr/bin/systemd-run");
-    settings
-        .args(["--user", "--scope", "--collect", "--quiet", "--"])
-        .arg(bin);
-    if restore {
-        settings.arg("--restore-windows");
-    }
-    settings.envs(missing);
-    match settings.spawn() {
+    let args: &[&str] = if restore { &["--restore-windows"] } else { &[] };
+    match spawn_settings_process(&bin, args, missing) {
         // The agent outlives every settings process, so each launch that
         // nobody waits for stays a zombie. A second instance exits at once
         // after forwarding activation over D-Bus, so the count grows quickly.
@@ -2431,6 +2541,51 @@ mod tests {
     fn a_complete_environment_gets_nothing() {
         let variables = vec!["WAYLAND_DISPLAY=wayland-1".to_string()];
         assert!(select_display_vars(variables, |_| true).is_empty());
+    }
+
+    #[test]
+    fn complete_display_env_skips_manager_query() {
+        let mut queried = false;
+        let missing = missing_display_env(
+            |_| true,
+            || {
+                queried = true;
+                vec!["WAYLAND_DISPLAY=wayland-1".to_string()]
+            },
+        );
+        assert!(missing.is_empty());
+        assert!(!queried);
+
+        let mut queried_when_missing = false;
+        let missing = missing_display_env(
+            |key| key != "WAYLAND_DISPLAY",
+            || {
+                queried_when_missing = true;
+                vec![
+                    "WAYLAND_DISPLAY=wayland-1".to_string(),
+                    "DISPLAY=:0".to_string(),
+                ]
+            },
+        );
+        assert!(queried_when_missing);
+        assert_eq!(
+            missing,
+            vec![("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string())]
+        );
+    }
+
+    #[test]
+    fn graphical_display_check_covers_local_and_copied_vars() {
+        assert!(!has_graphical_display(&[], |_| false));
+        assert!(has_graphical_display(&[], |key| key == "WAYLAND_DISPLAY"));
+        assert!(has_graphical_display(
+            &[("DISPLAY".to_string(), ":0".to_string())],
+            |_| false,
+        ));
+        assert!(!has_graphical_display(
+            &[("XAUTHORITY".to_string(), "/tmp/xauth".to_string())],
+            |_| false,
+        ));
     }
 
     #[test]

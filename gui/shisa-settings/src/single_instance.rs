@@ -1,12 +1,41 @@
 //! Session-bus single-instance coordinator for `shisa-settings`.
 //!
 //! Ensures only one settings process holds polkit's retained authorization at
-//! a time. A second launch forwards its `--restore-windows` flag to the running
-//! instance over the session bus and exits immediately.
+//! a time. A second launch forwards its target window to the running instance
+//! over the session bus and exits immediately, while a background prewarm
+//! exits quietly when an instance is already running.
 
 use shisa_core::dbus::{SETTINGS_BUS_NAME, SETTINGS_INTERFACE, SETTINGS_PATH};
 use std::time::Duration;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Launch {
+    Settings,
+    Restore,
+    Background,
+}
+
+impl Launch {
+    pub fn from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Self {
+        let mut restore = false;
+        let mut background = false;
+        for arg in args {
+            if arg == "--restore-windows" {
+                restore = true;
+            } else if arg == "--background" {
+                background = true;
+            }
+        }
+        if restore {
+            Self::Restore
+        } else if background {
+            Self::Background
+        } else {
+            Self::Settings
+        }
+    }
+}
 
 pub struct Activation {
     pub restore: bool,
@@ -17,6 +46,9 @@ pub enum SingleInstance {
     /// Another instance is running and has been asked to focus or open the
     /// requested window. This process should exit cleanly.
     ActivatedExisting,
+    /// Another instance is already running and this background launch does not
+    /// need to open a window.
+    AlreadyRunning,
     Failed(String),
     /// This process owns the single-instance service (or no session bus is
     /// reachable). Keep `_guard` alive for the process lifetime and read
@@ -45,8 +77,8 @@ impl Activator {
     }
 }
 
-pub fn acquire(restore: bool) -> SingleInstance {
-    smol::block_on(acquire_async(restore, zbus::connection::Builder::session()))
+pub fn acquire(launch: Launch) -> SingleInstance {
+    smol::block_on(acquire_async(launch, zbus::connection::Builder::session()))
 }
 
 async fn claim(conn: &zbus::Connection) -> bool {
@@ -58,7 +90,7 @@ async fn claim(conn: &zbus::Connection) -> bool {
 }
 
 async fn acquire_async(
-    restore: bool,
+    launch: Launch,
     builder: zbus::Result<zbus::connection::Builder<'_>>,
 ) -> SingleInstance {
     let (tx, rx) = async_channel::bounded(16);
@@ -91,6 +123,12 @@ async fn acquire_async(
         };
     }
 
+    let restore = match launch {
+        Launch::Background => return SingleInstance::AlreadyRunning,
+        Launch::Restore => true,
+        Launch::Settings => false,
+    };
+
     // Another instance owns the name; forward the launch request to it.
     let Err(error) = conn
         .call_method(
@@ -120,8 +158,29 @@ async fn acquire_async(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn launch_mode_parses_restore_and_background_flags() {
+        assert_eq!(Launch::from_args(Vec::<OsString>::new()), Launch::Settings);
+        assert_eq!(
+            Launch::from_args([OsString::from("--background")]),
+            Launch::Background
+        );
+        assert_eq!(
+            Launch::from_args([OsString::from("--restore-windows")]),
+            Launch::Restore
+        );
+        assert_eq!(
+            Launch::from_args([
+                OsString::from("--background"),
+                OsString::from("--restore-windows")
+            ]),
+            Launch::Restore
+        );
+    }
 
     #[test]
     fn subsequent_launches_forward_to_the_original_owner() {
@@ -140,13 +199,24 @@ mod tests {
                 activations,
                 _guard: Some(_owner),
                 ..
-            } = acquire_async(false, connect()).await
+            } = acquire_async(Launch::Background, connect()).await
             else {
                 return false;
             };
-            for restore in [true, false, true] {
+            if !matches!(
+                acquire_async(Launch::Background, connect()).await,
+                SingleInstance::AlreadyRunning
+            ) || activations.try_recv().is_ok()
+            {
+                return false;
+            }
+            for (launch, restore) in [
+                (Launch::Restore, true),
+                (Launch::Settings, false),
+                (Launch::Restore, true),
+            ] {
                 if !matches!(
-                    acquire_async(restore, connect()).await,
+                    acquire_async(launch, connect()).await,
                     SingleInstance::ActivatedExisting
                 ) || !activations
                     .try_recv()
