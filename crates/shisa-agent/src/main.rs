@@ -90,6 +90,7 @@ const DAEMON_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// result that still needs attention stays longer.
 const NOTIFY_TIMEOUT_MS: i32 = 5_000;
 const NOTIFY_PROBLEM_TIMEOUT_MS: i32 = 8_000;
+const NOTIFY_HINT_TIMEOUT_MS: i32 = 4_000;
 /// A focus-loss hide is silent by design, so the first one explains where
 /// the window went. Later hides stay quiet: the user opted into the feature
 /// and the tray icon already shows the locked state.
@@ -1233,7 +1234,7 @@ fn hint_relock_once() {
             Language::ZhCn => "窗口失焦后已隐藏，左键托盘图标可恢复。",
             Language::En => "Window hidden on focus loss. Left-click the tray icon to restore.",
         };
-        if !notify(message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON) {
+        if !notify(message, NOTIFY_HINT_TIMEOUT_MS, LOCKED_ICON) {
             RELOCK_HINTED.store(false, Ordering::Relaxed);
         }
     });
