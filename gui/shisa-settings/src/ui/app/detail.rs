@@ -60,7 +60,7 @@ impl SettingsView {
             .items_center()
             .child(label(t(lang, "app.relock.name"), colors.fg));
         if config.relock > 0 {
-            relock = relock.child(self.help("relock", relock_keys, window, cx));
+            relock = relock.child(self.help("relock", relock_keys, cx));
         }
         let relock_pending = self
             .pending_for_app()
@@ -103,11 +103,6 @@ impl SettingsView {
                         }),
                 ),
         );
-        if config.relock > 0
-            && let Some(inline) = self.inline_help("relock", relock_keys, window, cx)
-        {
-            card = card.child(inline);
-        }
         let Some(settings) = &config.notifications else {
             return card;
         };
@@ -124,7 +119,7 @@ impl SettingsView {
             .items_center()
             .child(label(t(lang, "app.notifications.name"), colors.fg));
         if mode != NotificationMode::Off {
-            name = name.child(self.help("notifications", notification_keys, window, cx));
+            name = name.child(self.help("notifications", notification_keys, cx));
         }
         let notifications_pending =
             self.pending_for_app()
@@ -174,11 +169,6 @@ impl SettingsView {
                         }),
                 ),
         );
-        if mode != NotificationMode::Off
-            && let Some(inline) = self.inline_help("notifications", notification_keys, window, cx)
-        {
-            card = card.child(inline);
-        }
         card
     }
 
@@ -225,7 +215,7 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .child(label(t(lang, "app.autostart.name"), colors.fg))
-                                    .child(self.help("autostart", autostart_keys, window, cx)),
+                                    .child(self.help("autostart", autostart_keys, cx)),
                             ),
                         )
                         .child(
@@ -257,9 +247,6 @@ impl SettingsView {
                                 }),
                         ),
                 );
-            if let Some(inline) = self.inline_help("autostart", autostart_keys, window, cx) {
-                rows = rows.child(inline);
-            }
         }
         let paths_pending = self
             .pending_for_app()

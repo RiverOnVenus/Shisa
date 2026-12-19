@@ -470,7 +470,7 @@ fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: impl Into<gpui_ki
 }
 
 #[gpui_kit::test]
-fn narrow_help_popover_avoids_options_and_falls_back_inline(cx: &mut TestAppContext) {
+fn narrow_help_popover_avoids_options(cx: &mut TestAppContext) {
     let (handle, _) = mount_sized(cx, 760., 520., |window, cx| {
         cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
     });
@@ -488,27 +488,33 @@ fn narrow_help_popover_avoids_options_and_falls_back_inline(cx: &mut TestAppCont
         );
     })
     .unwrap();
+}
 
-    // Scroll the row near the top of a compact viewport so there is not enough
-    // headroom above `?` and help expands inline below the option instead.
-    let (short_handle, short_view) = mount_sized(cx, 760., 280., |window, cx| {
+#[gpui_kit::test]
+fn folder_help_floats_below_without_shifting_layout(cx: &mut TestAppContext) {
+    let (handle, _) = mount_sized(cx, 760., 520., |window, cx| {
         cx.new(|cx| SettingsView::new(Arc::new(Mock::default()), window, cx))
     });
-    update(cx, short_handle, &short_view, |view, _, cx| {
-        view.scroll.set_offset(gpui_kit::point(px(0.), px(-190.)));
-        cx.notify();
-    });
-    cx.update_window(short_handle, |_, window, cx| window.render_frame(cx))
+    click(cx, handle, "extensions");
+    let add_before = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("folder-add").bounds()
+        })
         .unwrap();
-    click(cx, short_handle, "help-btn-notifications");
-    cx.update_window(short_handle, |_, window, cx| {
+    click(cx, handle, "help-btn-folder");
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let popup = window.find("help-popup").bounds();
-        let control = window.find("notifications").bounds();
+        let button = window.find("help-btn-folder").bounds();
+        let add = window.find("folder-add").bounds();
+        assert_eq!(add, add_before);
         assert!(
-            popup.top() >= control.bottom(),
-            "inline fallback should expand below options: popup={popup:?}, control={control:?}"
+            popup.top() >= button.bottom(),
+            "folder help should open below top-row button: popup={popup:?}, button={button:?}"
         );
+        assert!(popup.left() >= px(0.) && popup.right() <= px(760.));
+        assert!(popup.top() >= px(0.) && popup.bottom() <= px(520.));
     })
     .unwrap();
 }

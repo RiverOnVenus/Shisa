@@ -440,13 +440,13 @@ pub fn skeleton_card(p: ShisaPalette) -> Div {
     card_list(p).child(row(false)).child(row(true))
 }
 
-/// Help icon button with floating popover placed above the button so it does
-/// not cover controls wrapped below the label. Callers fall back to
-/// [`inline_help_box`] when there is not enough room above the button.
+/// Help icon button with floating popover preferred above the button so it
+/// does not cover controls wrapped below the label. The anchor flips it below
+/// when there is not enough room above.
 #[allow(clippy::too_many_arguments)]
 pub fn help_popover(
     id: &'static str,
-    active_floating: bool,
+    active: bool,
     lines: Vec<String>,
     focus_handle: &FocusHandle,
     p: ShisaPalette,
@@ -492,7 +492,7 @@ pub fn help_popover(
                         .text_color(p.muted),
                 ),
         )
-        .when(active_floating, |this| {
+        .when(active, |this| {
             let mut pop = div()
                 .id("help-popup")
                 .test_support()
@@ -531,31 +531,6 @@ pub fn help_popover(
                     .child(deferred(popup).with_priority(20)),
             )
         })
-}
-
-/// Inline help disclosure rendered below a row when there is not enough room
-/// above its `?` button for a floating popover.
-pub fn inline_help_box(lines: Vec<String>, p: ShisaPalette) -> impl IntoElement {
-    let mut box_el = div()
-        .id("help-popup")
-        .test_support()
-        .mx(px(14.0))
-        .mb(px(9.0))
-        .px(px(11.0))
-        .py(px(8.0))
-        .bg(p.bg)
-        .border_1()
-        .border_color(p.line)
-        .text_color(p.fg_2)
-        .text_size(TEXT_SM)
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-    for line in lines {
-        box_el = box_el.child(div().child(line));
-    }
-    box_el
 }
 
 pub type BannerAction = (

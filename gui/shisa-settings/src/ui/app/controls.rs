@@ -128,44 +128,13 @@ impl SettingsView {
         }
     }
 
-    fn estimate_help_height(lines: &[String]) -> Pixels {
-        let mut total = 24.0_f32;
-        for line in lines {
-            let units: f32 = line
-                .chars()
-                .map(|ch| if ch.is_ascii() { 7.2 } else { 13.5 })
-                .sum();
-            let wrapped = (units / 276.0).ceil().max(1.0);
-            total += wrapped * 18.0 + 4.0;
-        }
-        px(total)
-    }
-
-    pub(super) fn help_use_inline(
-        &self,
-        id: &'static str,
-        keys: &[&str],
-        window: &Window,
-    ) -> bool {
-        let lines: Vec<String> = keys.iter().map(|key| t(self.lang, key)).collect();
-        let needed = Self::estimate_help_height(&lines) + px(16.0);
-        let inset = window.client_inset().unwrap_or_default();
-        let Some(bounds) = self.help_bounds.borrow().get(id).copied() else {
-            return true;
-        };
-        bounds.top() - inset < needed
-    }
-
     pub(super) fn help(
         &self,
         id: &'static str,
         keys: &[&str],
-        window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let active = self.hint == Some(id);
-        let inline = active && self.help_use_inline(id, keys, window);
-        let active_floating = active && !inline;
         let lines = keys.iter().map(|key| t(self.lang, key)).collect();
         let focus = self
             .help_focus
@@ -174,7 +143,7 @@ impl SettingsView {
         let bounds_map = self.help_bounds.clone();
         help_popover(
             id,
-            active_floating,
+            active,
             lines,
             focus,
             palette(cx),
@@ -203,20 +172,6 @@ impl SettingsView {
         .when(active, |element| {
             element.on_mouse_down_out(cx.listener(|view, _, _, cx| view.hide_hint(cx)))
         })
-    }
-
-    pub(super) fn inline_help(
-        &self,
-        id: &'static str,
-        keys: &[&str],
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<impl IntoElement> {
-        if self.hint != Some(id) || !self.help_use_inline(id, keys, window) {
-            return None;
-        }
-        let lines = keys.iter().map(|key| t(self.lang, key)).collect();
-        Some(inline_help_box(lines, palette(cx)))
     }
 
     pub(super) fn number(

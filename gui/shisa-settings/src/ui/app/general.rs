@@ -265,7 +265,7 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .child(label(t(lang, "general.clear.name"), colors.fg))
-                            .child(self.help("clear", clear_keys, window, cx)),
+                            .child(self.help("clear", clear_keys, cx)),
                     ),
                 )
                 .child(
@@ -290,9 +290,6 @@ impl SettingsView {
                         )),
                 ),
         );
-        if let Some(inline) = self.inline_help("clear", clear_keys, window, cx) {
-            card = card.child(inline);
-        }
         let timeout_keys: &[&str] = &["general.timeout.note"];
         let timeout_pending = self
             .pending_global()
@@ -305,7 +302,7 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .child(label(t(lang, "general.timeout.name"), colors.fg))
-                            .child(self.help("timeout", timeout_keys, window, cx)),
+                            .child(self.help("timeout", timeout_keys, cx)),
                     ),
                 )
                 .child(
@@ -325,9 +322,6 @@ impl SettingsView {
                         }),
                 ),
         );
-        if let Some(inline) = self.inline_help("timeout", timeout_keys, window, cx) {
-            card = card.child(inline);
-        }
         card
     }
 
@@ -358,13 +352,7 @@ impl SettingsView {
         .detach();
     }
 
-    fn folder_card(
-        &self,
-        narrow: bool,
-        needle: &str,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
+    fn folder_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
         let colors = palette(cx);
         let lang = self.lang;
         let folder_keys: &[&str] = &["folder.note"];
@@ -384,7 +372,7 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .child(label(t(lang, "folder.title"), colors.fg))
-                        .child(self.help("folder", folder_keys, window, cx)),
+                        .child(self.help("folder", folder_keys, cx)),
                 ),
             )
             .child(
@@ -398,9 +386,6 @@ impl SettingsView {
                 .test_support(),
             );
         let mut card = card_list(colors).child(header);
-        if let Some(inline) = self.inline_help("folder", folder_keys, window, cx) {
-            card = card.child(inline);
-        }
         let rows = match &self.folders {
             Some(Ok(rows)) => rows,
             Some(Err(_)) => {
@@ -665,13 +650,7 @@ impl SettingsView {
             ))
     }
 
-    fn integrations_card(
-        &self,
-        narrow: bool,
-        needle: &str,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
+    fn integrations_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
         let colors = palette(cx);
         let lang = self.lang;
         let contains = |text: &str| text.to_lowercase().contains(needle);
@@ -709,7 +688,7 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .child(label(t(lang, "recent.title"), colors.fg))
-                                .child(self.help("recent", recent_keys, window, cx)),
+                                .child(self.help("recent", recent_keys, cx)),
                         ),
                     )
                     .child(
@@ -734,9 +713,6 @@ impl SettingsView {
                             )),
                     ),
             );
-            if let Some(inline) = self.inline_help("recent", recent_keys, window, cx) {
-                card = card.child(inline);
-            }
             has_rows = true;
         }
         if let Some(clipboard) = clipboard {
@@ -752,7 +728,7 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .child(label(t(lang, "general.clipboard.name"), colors.fg))
-                                .child(self.help("clipboard", clipboard_keys, window, cx)),
+                                .child(self.help("clipboard", clipboard_keys, cx)),
                         ),
                     )
                     .child(
@@ -777,25 +753,17 @@ impl SettingsView {
                             )),
                     ),
             );
-            if let Some(inline) = self.inline_help("clipboard", clipboard_keys, window, cx) {
-                card = card.child(inline);
-            }
         }
         Some(card)
     }
 
-    pub(super) fn extensions_page(
-        &self,
-        narrow: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(super) fn extensions_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let needle = self.settings_search.read(cx).value().trim().to_lowercase();
         let mut page = div().flex().flex_col().pt(px(4.0)).gap(px(14.0));
         let mut any = false;
         for card in [
-            self.folder_card(narrow, &needle, window, cx),
-            self.integrations_card(narrow, &needle, window, cx),
+            self.folder_card(narrow, &needle, cx),
+            self.integrations_card(narrow, &needle, cx),
         ]
         .into_iter()
         .flatten()
