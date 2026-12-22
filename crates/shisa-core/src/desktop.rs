@@ -437,6 +437,7 @@ impl From<io::Error> for Error {
 /// Every installed application, sorted by name. The first desktop file for an
 /// id wins, in data directory order.
 pub fn installed(env: &Env) -> Vec<InstalledApp> {
+    let wanted = locale_keys(env.locale.as_deref());
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut bytes = 0usize;
@@ -449,14 +450,10 @@ pub fn installed(env: &Env) -> Vec<InstalledApp> {
         if bytes > MAX_SCAN_BYTES {
             break;
         }
-        if !is_application(&text) {
+        let Some((name, icon)) = parse_installed_entry(&text, &wanted) else {
             continue;
-        }
-        out.push(InstalledApp {
-            name: desktop_name(&text, env.locale.as_deref()),
-            icon: desktop_icon(&text),
-            id,
-        });
+        };
+        out.push(InstalledApp { name, icon, id });
     }
     out.sort_by_key(|a| a.name.to_lowercase());
     out
@@ -751,75 +748,65 @@ fn window_aliases_with(app_ids: &[String], env: &Env, limit: usize) -> Vec<(Stri
     FileFactsCache::default().window_aliases_with(app_ids, env, limit)
 }
 
-/// `StartupWMClass` from the main group.
-fn startup_wm_class(text: &str) -> Option<String> {
-    let mut group = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            group = name.to_string();
-            continue;
-        }
-        if group != "Desktop Entry" {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "StartupWMClass"
-        {
-            return Some(decode_escapes(value.trim()));
-        }
-    }
-    None
+fn desktop_entry_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !(line.starts_with('[') && line.ends_with(']')))
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
 }
 
-/// `Icon` from the main group.
-fn desktop_icon(text: &str) -> String {
-    let mut group = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            group = name.to_string();
-            continue;
-        }
-        if group != "Desktop Entry" {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "Icon"
-        {
-            return decode_escapes(value.trim());
-        }
-    }
-    String::new()
-}
+fn parse_installed_entry(text: &str, wanted: &[String]) -> Option<(String, String)> {
+    let mut kind: Option<&str> = None;
+    let mut has_exec = false;
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut icon = "";
+    let mut default_name: Option<&str> = None;
+    let mut best_name: Option<(usize, &str)> = None;
 
-/// `Type` must be Application, or be absent with an Exec line present.
-/// Entries marked NoDisplay or Hidden are not shown in menus, so the settings
-/// list leaves them out too.
-fn is_application(text: &str) -> bool {
-    let mut group = String::new();
-    let (mut kind, mut has_exec) = (None::<String>, false);
-    let (mut no_display, mut hidden) = (false, false);
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            group = name.to_string();
-            continue;
-        }
-        if group != "Desktop Entry" {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            match key.trim() {
-                "Type" => kind = Some(value.trim().to_string()),
-                "Exec" => has_exec = true,
-                "NoDisplay" => no_display = value.trim() == "true",
-                "Hidden" => hidden = value.trim() == "true",
-                _ => {}
+    for (key, value) in desktop_entry_lines(text) {
+        match key {
+            "Type" => kind = Some(value),
+            "Exec" => has_exec = true,
+            "NoDisplay" => no_display = value == "true",
+            "Hidden" => hidden = value == "true",
+            "Icon" => icon = value,
+            "Name" => default_name = Some(value),
+            other => {
+                if let Some(loc) = other
+                    .strip_prefix("Name[")
+                    .and_then(|k| k.strip_suffix(']'))
+                    && let Some(rank) = wanted.iter().position(|w| w == loc)
+                    && best_name.is_none_or(|(best, _)| rank < best)
+                {
+                    best_name = Some((rank, value));
+                }
             }
         }
     }
-    kind.as_deref().map_or(has_exec, |k| k == "Application") && has_exec && !no_display && !hidden
+
+    if !(kind.map_or(has_exec, |k| k == "Application") && has_exec && !no_display && !hidden) {
+        return None;
+    }
+    let name = best_name
+        .map(|(_, v)| v)
+        .or(default_name)
+        .map(decode_escapes)
+        .unwrap_or_default();
+    Some((name, decode_escapes(icon)))
+}
+
+/// `StartupWMClass` from the main group.
+fn startup_wm_class(text: &str) -> Option<String> {
+    for (key, value) in desktop_entry_lines(text) {
+        if key == "StartupWMClass" {
+            return Some(decode_escapes(value));
+        }
+    }
+    None
 }
 
 /// One pass over the desktop files: where each id lives, which binaries
@@ -1039,24 +1026,7 @@ pub fn resolve(app_id: &str, env: &Env) -> Result<Resolved, Error> {
 /// `Hidden=true` removes an entry, including one of the same id further down
 /// the data directory list, so a lookup that finds one stops there.
 fn is_hidden(text: &str) -> bool {
-    let mut group = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            group = name.to_string();
-            continue;
-        }
-        if group != "Desktop Entry" {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=')
-            && key.trim() == "Hidden"
-            && value.trim() == "true"
-        {
-            return true;
-        }
-    }
-    false
+    desktop_entry_lines(text).any(|(key, value)| key == "Hidden" && value == "true")
 }
 
 /// [`resolve`] against an index that was built earlier.
@@ -1137,34 +1107,25 @@ pub fn resolve_in(index: &Index, app_id: &str, env: &Env) -> Result<Resolved, Er
 fn desktop_name(text: &str, locale: Option<&str>) -> String {
     let wanted = locale_keys(locale);
     let mut default = None;
-    let mut localized: HashMap<String, String> = HashMap::new();
-    let mut group = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            group = name.to_string();
-            continue;
-        }
-        if group != "Desktop Entry" {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "Name" => default = Some(value.trim().to_string()),
-            key => {
-                if let Some(loc) = key.strip_prefix("Name[").and_then(|k| k.strip_suffix(']')) {
-                    localized.insert(loc.to_string(), value.trim().to_string());
+    let mut best: Option<(usize, &str)> = None;
+    for (key, value) in desktop_entry_lines(text) {
+        match key {
+            "Name" => default = Some(value),
+            other => {
+                if let Some(loc) = other
+                    .strip_prefix("Name[")
+                    .and_then(|k| k.strip_suffix(']'))
+                    && let Some(rank) = wanted.iter().position(|w| w == loc)
+                    && best.is_none_or(|(best_rank, _)| rank < best_rank)
+                {
+                    best = Some((rank, value));
                 }
             }
         }
     }
-    wanted
-        .into_iter()
-        .find_map(|key| localized.get(&key).cloned())
-        .map(|v| decode_escapes(&v))
-        .or_else(|| default.map(|v| decode_escapes(&v)))
+    best.map(|(_, v)| v)
+        .or(default)
+        .map(decode_escapes)
         .unwrap_or_default()
 }
 
@@ -1186,7 +1147,7 @@ fn locale_keys(locale: Option<&str>) -> Vec<String> {
 
 /// All `Exec` values of the main group and the actions.
 fn exec_lines(text: &str) -> Vec<String> {
-    let mut group = String::new();
+    let mut group = "";
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1194,7 +1155,7 @@ fn exec_lines(text: &str) -> Vec<String> {
             continue;
         }
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            group = name.to_string();
+            group = name;
             continue;
         }
         if group != "Desktop Entry" && !group.starts_with("Desktop Action ") {
@@ -1212,6 +1173,9 @@ fn exec_lines(text: &str) -> Vec<String> {
 /// The general string escapes of the Desktop Entry spec, which apply to
 /// every value before any other rule.
 fn decode_escapes(value: &str) -> String {
+    if !value.contains('\\') {
+        return value.to_string();
+    }
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
@@ -1528,6 +1492,31 @@ enum Command {
 /// Find the executable behind the first argument of an Exec line. A Portable
 /// entry names the shared `portable` binary in `Exec`, but the sandbox starts
 /// the target from its configuration, so that target is what gets marked.
+fn resolve_command_cached(
+    all: &[String],
+    env: &Env,
+    portable: &PortableEntries,
+    command_cache: &mut HashMap<String, Option<PathBuf>>,
+) -> Command {
+    let args = skip_env(all);
+    let Some(command) = args.first() else {
+        return Command::Missing;
+    };
+    let file = match command_cache.get(command) {
+        Some(Some(path)) => path.clone(),
+        Some(None) => return Command::Missing,
+        None => {
+            let found = find_file(command, env);
+            command_cache.insert(command.clone(), found.clone());
+            match found {
+                Some(path) => path,
+                None => return Command::Missing,
+            }
+        }
+    };
+    finish_resolve_command(all, args, file, env, portable)
+}
+
 fn resolve_command(all: &[String], env: &Env, portable: &PortableEntries) -> Command {
     let args = skip_env(all);
     let Some(command) = args.first() else {
@@ -1536,6 +1525,16 @@ fn resolve_command(all: &[String], env: &Env, portable: &PortableEntries) -> Com
     let Some(file) = find_file(command, env) else {
         return Command::Missing;
     };
+    finish_resolve_command(all, args, file, env, portable)
+}
+
+fn finish_resolve_command(
+    all: &[String],
+    args: &[String],
+    file: PathBuf,
+    env: &Env,
+    portable: &PortableEntries,
+) -> Command {
     // `portable` starts the target named by `PORTABLE_CONF`.
     if file.file_name().is_some_and(|n| n == "portable")
         && let Some(conf) = portable_conf(all)
@@ -1630,6 +1629,8 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
     let mut packaged_handlers = HashSet::new();
     let mut generated_handlers = Vec::new();
     let mut portable = PortableEntries::default();
+    let mut command_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut inode_cache: HashMap<PathBuf, Inode> = HashMap::new();
     let mut seen = HashSet::new();
     let mut bytes = 0usize;
     for (id, path) in files {
@@ -1659,13 +1660,19 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
             if let Some(conf) = portable_conf(&all) {
                 portable.ensure(&conf, env);
             }
-            let file = match resolve_command(&all, env, &portable) {
+            let file = match resolve_command_cached(&all, env, &portable, &mut command_cache) {
                 Command::File(file) | Command::FlatpakEntryUnconfirmed(_, file) => file,
                 Command::Missing
                 | Command::FlatpakEntryMissing(_)
                 | Command::PortableEntryMissing(_) => continue,
             };
-            if let Ok(inode) = file_id(&file) {
+            let inode = match inode_cache.get(&file).copied() {
+                Some(id) => Ok(id),
+                None => file_id(&file).inspect(|&id| {
+                    inode_cache.insert(file.clone(), id);
+                }),
+            };
+            if let Ok(inode) = inode {
                 if let Some((name, main_exec, generated)) = &handler
                     && *main_exec == exec
                 {

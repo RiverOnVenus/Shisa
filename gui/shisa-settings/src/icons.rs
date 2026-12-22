@@ -35,6 +35,7 @@ impl IconResolver {
     pub fn prewarm(&self) {
         let _ = icon_roots();
         let _ = icon_themes();
+        let _ = icon_index();
     }
 
     pub fn resolve(&self, name: &str, px: u32) -> Option<ResolvedIcon> {
@@ -157,11 +158,108 @@ fn inherited_themes(text: &str) -> Vec<String> {
     chain
 }
 
-fn size_order(px: u32) -> Vec<u32> {
-    let (mut order, below): (Vec<u32>, Vec<u32>) =
-        RASTER_SIZES.iter().copied().partition(|size| *size >= px);
-    order.extend(below.into_iter().rev());
+fn size_order_indices(px: u32) -> [usize; RASTER_SIZES.len()] {
+    let mut order = [0usize; RASTER_SIZES.len()];
+    let mut out = 0;
+    for (idx, &size) in RASTER_SIZES.iter().enumerate() {
+        if size >= px {
+            order[out] = idx;
+            out += 1;
+        }
+    }
+    for (idx, &size) in RASTER_SIZES.iter().enumerate().rev() {
+        if size < px {
+            order[out] = idx;
+            out += 1;
+        }
+    }
     order
+}
+
+#[cfg(test)]
+fn size_order(px: u32) -> Vec<u32> {
+    size_order_indices(px)
+        .into_iter()
+        .map(|idx| RASTER_SIZES[idx])
+        .collect()
+}
+
+struct RootIndex {
+    root: PathBuf,
+    themes: Vec<ThemeIndex>,
+}
+
+struct ThemeIndex {
+    scalable: Vec<PathBuf>,
+    raster: [Vec<PathBuf>; RASTER_SIZES.len()],
+}
+
+struct IconIndex {
+    roots: Vec<RootIndex>,
+    pixmaps: Vec<PathBuf>,
+}
+
+fn icon_index() -> &'static IconIndex {
+    static INDEX: OnceLock<IconIndex> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let themes = icon_themes();
+        let mut roots = Vec::new();
+        for root in icon_roots() {
+            if !root.is_dir() {
+                continue;
+            }
+            let mut theme_entries = Vec::new();
+            for theme in themes {
+                let theme_dir = root.join(theme);
+                if !theme_dir.is_dir() {
+                    continue;
+                }
+                let mut scalable = Vec::new();
+                for candidate in [
+                    theme_dir.join("scalable").join("apps"),
+                    theme_dir.join("apps").join("scalable"),
+                ] {
+                    if candidate.is_dir() {
+                        scalable.push(candidate);
+                    }
+                }
+                let raster = std::array::from_fn(|idx| {
+                    let size = RASTER_SIZES[idx];
+                    let mut dirs = Vec::new();
+                    for candidate in [
+                        theme_dir.join("apps").join(size.to_string()),
+                        theme_dir.join(format!("{size}x{size}")).join("apps"),
+                    ] {
+                        if candidate.is_dir() {
+                            dirs.push(candidate);
+                        }
+                    }
+                    dirs
+                });
+                if !scalable.is_empty() || raster.iter().any(|dirs| !dirs.is_empty()) {
+                    theme_entries.push(ThemeIndex { scalable, raster });
+                }
+            }
+            roots.push(RootIndex {
+                root: root.clone(),
+                themes: theme_entries,
+            });
+        }
+
+        let mut pixmaps = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            let local = PathBuf::from(home).join(".local/share/pixmaps");
+            if local.is_dir() {
+                pixmaps.push(local);
+            }
+        }
+        let system = PathBuf::from("/usr/share/pixmaps");
+        if system.is_dir() {
+            pixmaps.push(system);
+        }
+
+        IconIndex { roots, pixmaps }
+    })
 }
 
 fn icon_themes() -> &'static [String] {
@@ -187,39 +285,35 @@ fn find_icon(name: &str, px: u32) -> Option<ResolvedIcon> {
         return read_icon(Path::new(name));
     }
 
-    let themes = icon_themes();
-    for root in icon_roots() {
-        if name.contains('/')
-            && let Some(found) = read_icon(&root.join(name))
-        {
+    let index = icon_index();
+    let order = size_order_indices(px);
+    let svg = format!("{name}.svg");
+    let png = format!("{name}.png");
+    let files = [svg.as_str(), png.as_str()];
+    let has_slash = name.contains('/');
+
+    for root_entry in &index.roots {
+        if has_slash && let Some(found) = read_icon(&root_entry.root.join(name)) {
             return Some(found);
         }
-        for theme in themes {
-            for ext in ["svg", "png"] {
-                let file = format!("{name}.{ext}");
-                for path in [
-                    root.join(theme).join("scalable").join("apps").join(&file),
-                    root.join(theme).join("apps").join("scalable").join(&file),
-                ] {
-                    if let Some(found) = read_icon(&path) {
-                        return Some(found);
+        for theme in &root_entry.themes {
+            if !theme.scalable.is_empty() {
+                for file in files {
+                    for dir in &theme.scalable {
+                        if let Some(found) = read_icon(&dir.join(file)) {
+                            return Some(found);
+                        }
                     }
                 }
             }
-            for size in size_order(px) {
-                for ext in ["svg", "png"] {
-                    let file = format!("{name}.{ext}");
-                    for path in [
-                        root.join(theme)
-                            .join("apps")
-                            .join(size.to_string())
-                            .join(&file),
-                        root.join(theme)
-                            .join(format!("{size}x{size}"))
-                            .join("apps")
-                            .join(&file),
-                    ] {
-                        if let Some(found) = read_icon(&path) {
+            for size_idx in order {
+                let dirs = &theme.raster[size_idx];
+                if dirs.is_empty() {
+                    continue;
+                }
+                for file in files {
+                    for dir in dirs {
+                        if let Some(found) = read_icon(&dir.join(file)) {
                             return Some(found);
                         }
                     }
@@ -228,14 +322,10 @@ fn find_icon(name: &str, px: u32) -> Option<ResolvedIcon> {
         }
     }
 
-    let mut pixmaps = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        pixmaps.push(PathBuf::from(home).join(".local/share/pixmaps"));
-    }
-    pixmaps.push(PathBuf::from("/usr/share/pixmaps"));
-    for dir in pixmaps {
-        for ext in ["svg", "png", "xpm"] {
-            if let Some(found) = read_icon(&dir.join(format!("{name}.{ext}"))) {
+    let xpm = format!("{name}.xpm");
+    for dir in &index.pixmaps {
+        for file in [svg.as_str(), png.as_str(), xpm.as_str()] {
+            if let Some(found) = read_icon(&dir.join(file)) {
                 return Some(found);
             }
         }
