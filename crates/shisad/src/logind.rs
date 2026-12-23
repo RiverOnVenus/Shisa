@@ -10,6 +10,7 @@
 //! unlock can pass between two sweeps, but it cannot observe such a cycle.
 
 use crate::bus::{self, Msg, SettingsClients, Shared};
+use crate::folders;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -42,24 +43,35 @@ struct SessionLock {
 /// only when every session in here is locked.
 type Sessions = HashMap<String, SessionLock>;
 
+struct Context {
+    state: Shared,
+    notify: Sender<Msg>,
+    commit: Arc<Mutex<()>>,
+    settings: Arc<Mutex<SettingsClients>>,
+    folders: folders::Client,
+}
+
 pub fn spawn(
     state: Shared,
     notify: Sender<Msg>,
     commit: Arc<Mutex<()>>,
     settings: Arc<Mutex<SettingsClients>>,
+    folders: folders::Client,
 ) -> io::Result<()> {
+    let ctx = Context {
+        state,
+        notify,
+        commit,
+        settings,
+        folders,
+    };
     thread::Builder::new()
         .name("logind".into())
-        .spawn(move || poll(state, notify, commit, settings))?;
+        .spawn(move || poll(ctx))?;
     Ok(())
 }
 
-fn poll(
-    state: Shared,
-    notify: Sender<Msg>,
-    commit: Arc<Mutex<()>>,
-    settings: Arc<Mutex<SettingsClients>>,
-) {
+fn poll(ctx: Context) {
     let conn = match Connection::system() {
         Ok(conn) => conn,
         Err(e) => {
@@ -90,7 +102,7 @@ fn poll(
     }
     let mut seen = Sessions::new();
     loop {
-        if let Err(e) = sweep(&conn, &state, &notify, &mut seen, &commit, &settings) {
+        if let Err(e) = sweep(&conn, &ctx, &mut seen) {
             debug!("logind: {e}");
         }
         match wake_rx.recv_timeout(POLL) {
@@ -118,14 +130,7 @@ fn signals(conn: &Connection) -> zbus::Result<MessageIterator> {
     MessageIterator::for_match_rule(rule, conn, None)
 }
 
-fn sweep(
-    conn: &Connection,
-    state: &Shared,
-    notify: &Sender<Msg>,
-    seen: &mut Sessions,
-    commit: &Mutex<()>,
-    settings: &Mutex<SettingsClients>,
-) -> zbus::Result<()> {
+fn sweep(conn: &Connection, ctx: &Context, seen: &mut Sessions) -> zbus::Result<()> {
     let manager = Proxy::new(
         conn,
         "org.freedesktop.login1",
@@ -137,11 +142,11 @@ fn sweep(
     let (current, unknown) = collect_sessions(
         seen,
         sessions.into_iter().map(|(_, uid, _, _, path)| {
-            let result = sweep_session(conn, state, uid, &path);
+            let result = sweep_session(conn, &ctx.state, uid, &path);
             (uid, path.to_string(), result)
         }),
     );
-    apply_lock_changes(state, notify, seen, &current, &unknown, commit, settings);
+    apply_lock_changes(ctx, seen, &current, &unknown);
     *seen = current;
     Ok(())
 }
@@ -250,20 +255,24 @@ fn lock_change(previous: &Sessions, current: &Sessions, uid: u32, unknown: bool)
 }
 
 fn apply_lock_changes(
-    state: &Shared,
-    notify: &Sender<Msg>,
+    ctx: &Context,
     previous: &Sessions,
     current: &Sessions,
     unknown: &HashSet<u32>,
-    commit: &Mutex<()>,
-    settings: &Mutex<SettingsClients>,
 ) {
     let mut uids: HashSet<u32> = previous.values().map(|session| session.uid).collect();
     uids.extend(current.values().map(|session| session.uid));
     uids.extend(unknown.iter().copied());
     for uid in uids {
         match lock_change(previous, current, uid, unknown.contains(&uid)) {
-            LockChange::Locked => bus::screen_locked(state, settings, commit, notify, uid),
+            LockChange::Locked => bus::screen_locked(
+                &ctx.state,
+                &ctx.settings,
+                &ctx.commit,
+                &ctx.notify,
+                &ctx.folders,
+                uid,
+            ),
             LockChange::Unlocked => {
                 // KWin drops the window changes the script made while the
                 // screen was locked, so the gate has to run again now that a
@@ -272,7 +281,7 @@ fn apply_lock_changes(
                     uid,
                     "a graphical session unlocked, the window layer has to reapply"
                 );
-                let _ = notify.send(Msg::SessionUnlocked { uid });
+                let _ = ctx.notify.send(Msg::SessionUnlocked { uid });
             }
             LockChange::None => {}
         }
@@ -539,18 +548,19 @@ mod tests {
             .unwrap()
             .build()
             .unwrap();
-        let state = Shared::default();
         let (notify, messages) = mpsc::channel();
+        let ctx = Context {
+            state: Shared::default(),
+            notify,
+            commit: Arc::new(Mutex::new(())),
+            settings: Arc::new(Mutex::new(SettingsClients::default())),
+            folders: folders::Client::new(
+                std::env::temp_dir().join(format!("shisad-logind-{}", std::process::id())),
+                std::env::temp_dir().join(format!("shisad-logind-{}.sock", std::process::id())),
+            ),
+        };
         let mut seen = Sessions::new();
-        sweep(
-            &connection,
-            &state,
-            &notify,
-            &mut seen,
-            &Mutex::new(()),
-            &Mutex::new(SettingsClients::default()),
-        )
-        .unwrap();
+        sweep(&connection, &ctx, &mut seen).unwrap();
         assert_eq!(all_locked(&seen, 2_000_000_001), Some(true));
         assert!(matches!(
             messages.try_recv(),

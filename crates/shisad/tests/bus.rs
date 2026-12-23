@@ -8,6 +8,7 @@ use shisad::activity;
 use shisad::bus::{self, Msg};
 use shisad::diag::Diag;
 use shisad::events::{Event, Events};
+use shisad::folders;
 use shisad::policy::Change;
 use shisad::policy::{AppPolicy, NotificationHidingMode, Policy, State, UserPolicy};
 use std::collections::HashMap;
@@ -65,6 +66,10 @@ impl PrivateBus {
         unsafe { std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &address) };
         wait_for(|| socket.exists());
         PrivateBus { dir, daemon }
+    }
+
+    fn folders(&self) -> folders::Client {
+        folders::Client::new(self.dir.join("folders"), self.dir.join("folders.sock"))
     }
 }
 
@@ -130,7 +135,7 @@ fn state() -> Arc<Mutex<State>> {
 fn interface_and_settings_changes() {
     // Kept alive for the whole test: dropping it kills the daemon.
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("iface");
+    let bus = PrivateBus::start("iface");
     let state = state();
     let events = Arc::new(Events::new().unwrap());
     let wall_clock_seconds = || UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
@@ -144,6 +149,7 @@ fn interface_and_settings_changes() {
         diag,
         Arc::new(Mutex::new(())),
         Arc::default(),
+        bus.folders(),
     )
     .unwrap();
     // Wait until shisad owns the name.
@@ -453,11 +459,12 @@ fn wait_unlock(events: &Events) -> (u64, u32, String) {
     }
 }
 
-fn start_daemon(state: Arc<Mutex<State>>) -> (Arc<Events>, mpsc::Sender<Msg>) {
-    start_daemon_with_settings(state, Arc::default(), Arc::default())
+fn start_daemon(bus: &PrivateBus, state: Arc<Mutex<State>>) -> (Arc<Events>, mpsc::Sender<Msg>) {
+    start_daemon_with_settings(bus, state, Arc::default(), Arc::default())
 }
 
 fn start_daemon_with_settings(
+    bus: &PrivateBus,
     state: Arc<Mutex<State>>,
     commit: Arc<Mutex<()>>,
     settings: Arc<Mutex<bus::SettingsClients>>,
@@ -471,6 +478,7 @@ fn start_daemon_with_settings(
         diag,
         commit,
         settings,
+        bus.folders(),
     )
     .unwrap();
     wait_for(|| {
@@ -483,7 +491,7 @@ fn start_daemon_with_settings(
 #[test]
 fn window_states_and_relock_seconds_follow_the_policy() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("states");
+    let bus = PrivateBus::start("states");
     let state = state();
     {
         let mut state = state.lock().unwrap();
@@ -492,7 +500,7 @@ fn window_states_and_relock_seconds_follow_the_policy() {
         state.set_policy(policy);
         state.allow_window(uid(), "app");
     }
-    let (_events, _tx) = start_daemon(state);
+    let (_events, _tx) = start_daemon(&bus, state);
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
     assert_eq!(manager.window_states().unwrap(), vec!["app"]);
@@ -520,9 +528,9 @@ fn window_states_and_relock_seconds_follow_the_policy() {
 #[test]
 fn notification_hiding_lists_each_mode() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("notifications");
+    let bus = PrivateBus::start("notifications");
     let state = state();
-    let (_events, _tx) = start_daemon(state.clone());
+    let (_events, _tx) = start_daemon(&bus, state.clone());
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
     assert!(manager.notification_hiding().unwrap().is_empty());
@@ -563,9 +571,9 @@ fn notification_hiding_lists_each_mode() {
 #[test]
 fn a_lock_starts_a_new_generation_and_a_single_app_lock_stays_scoped() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("revocation");
+    let bus = PrivateBus::start("revocation");
     let state = state();
-    let (_events, _tx) = start_daemon(state.clone());
+    let (_events, _tx) = start_daemon(&bus, state.clone());
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
 
@@ -600,10 +608,10 @@ fn a_lock_starts_a_new_generation_and_a_single_app_lock_stays_scoped() {
 #[test]
 fn hide_keeps_the_ticket_and_unhide_requires_it() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("hide");
+    let bus = PrivateBus::start("hide");
     let state = state();
     state.lock().unwrap().allow_window(uid(), "app");
-    let (_events, _tx) = start_daemon(state.clone());
+    let (_events, _tx) = start_daemon(&bus, state.clone());
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
 
@@ -642,10 +650,10 @@ fn hide_keeps_the_ticket_and_unhide_requires_it() {
 #[test]
 fn a_restore_pinned_before_a_lock_cannot_register_after_it() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("pinned");
+    let bus = PrivateBus::start("pinned");
     let state = state();
     state.lock().unwrap().allow_window(uid(), "app");
-    let (events, tx) = start_daemon(state);
+    let (events, tx) = start_daemon(&bus, state);
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
 
@@ -682,10 +690,10 @@ fn a_restore_pinned_before_a_lock_cannot_register_after_it() {
 #[test]
 fn hide_reports_the_ticket_it_keeps() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("hide-signal");
+    let bus = PrivateBus::start("hide-signal");
     let state = state();
     let control = state.clone();
-    let (_events, _tx) = start_daemon(state);
+    let (_events, _tx) = start_daemon(&bus, state);
 
     let observer = Connection::system().unwrap();
     ManagerProxyBlocking::new(&observer)
@@ -737,9 +745,9 @@ fn hide_reports_the_ticket_it_keeps() {
 #[test]
 fn only_a_global_lock_announces_clipboard_cleanup() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("global-lock-signal");
+    let bus = PrivateBus::start("global-lock-signal");
     let state = state();
-    let (_events, _tx) = start_daemon(state);
+    let (_events, _tx) = start_daemon(&bus, state);
 
     let observer = Connection::system().unwrap();
     ManagerProxyBlocking::new(&observer)
@@ -775,9 +783,9 @@ fn only_a_global_lock_announces_clipboard_cleanup() {
 #[test]
 fn a_refused_launch_reaches_the_agent() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("launch-refused");
+    let bus = PrivateBus::start("launch-refused");
     let state = state();
-    let (_events, tx) = start_daemon(state);
+    let (_events, tx) = start_daemon(&bus, state);
 
     let observer = Connection::system().unwrap();
     ManagerProxyBlocking::new(&observer)
@@ -821,9 +829,9 @@ fn folder_authentication_cannot_commit_after_a_lock() {
         return;
     }
     let _serial = ONE_BUS.lock().unwrap_or_else(|error| error.into_inner());
-    let _bus = PrivateBus::start("folder-authorization");
+    let bus = PrivateBus::start("folder-authorization");
     let state = state();
-    let (events, replies) = start_daemon(state.clone());
+    let (events, replies) = start_daemon(&bus, state.clone());
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
     assert!(manager.folder("unlock", "/home/user/../other").is_err());
@@ -851,9 +859,9 @@ fn folder_authentication_cannot_commit_after_a_lock() {
 #[test]
 fn unlock_waits_for_authentication_and_rejects_unknown_apps() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("unlock");
+    let bus = PrivateBus::start("unlock");
     let state = state();
-    let (events, tx) = start_daemon(state);
+    let (events, tx) = start_daemon(&bus, state);
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
 
@@ -883,11 +891,11 @@ fn unlock_waits_for_authentication_and_rejects_unknown_apps() {
 #[test]
 fn a_registered_agent_receives_state_changes() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("agent");
+    let bus = PrivateBus::start("agent");
     let state = state();
     let control = state.clone();
     state.lock().unwrap().allow_window(uid(), "app");
-    let (_events, _tx) = start_daemon(state);
+    let (_events, _tx) = start_daemon(&bus, state);
 
     let observer = Connection::system().unwrap();
     let register = ManagerProxyBlocking::new(&observer).unwrap();
@@ -928,12 +936,12 @@ fn a_registered_agent_receives_state_changes() {
 #[test]
 fn a_global_or_screen_lock_ends_registered_settings_windows() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("settings-lock");
+    let bus = PrivateBus::start("settings-lock");
     let state = state();
     let commit = Arc::new(Mutex::new(()));
     let settings = Arc::default();
     let (_events, tx) =
-        start_daemon_with_settings(state.clone(), commit.clone(), Arc::clone(&settings));
+        start_daemon_with_settings(&bus, state.clone(), commit.clone(), Arc::clone(&settings));
 
     let observer = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&observer).unwrap();
@@ -985,7 +993,7 @@ fn a_global_or_screen_lock_ends_registered_settings_windows() {
     // Hold delivery until after the next D-Bus method. A slow notification
     // thread cannot extend the window's retained settings authorization.
     let (deferred, messages) = mpsc::channel();
-    bus::screen_locked(&state, &settings, &commit, &deferred, uid());
+    bus::screen_locked(&state, &settings, &commit, &deferred, &bus.folders(), uid());
     assert!(
         manager
             .set_protected("app", false)
@@ -1009,7 +1017,7 @@ fn a_global_or_screen_lock_ends_registered_settings_windows() {
 #[test]
 fn refusals_since_lock_tracks_only_global_locks() {
     let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
-    let _bus = PrivateBus::start("refusals-since-lock");
+    let bus = PrivateBus::start("refusals-since-lock");
     let state = state();
     let events = Arc::new(Events::new().unwrap());
     let diag = Arc::new(Diag::new(PathBuf::from("/etc/shisa/users")));
@@ -1021,6 +1029,7 @@ fn refusals_since_lock_tracks_only_global_locks() {
         diag,
         Arc::new(Mutex::new(())),
         Arc::default(),
+        bus.folders(),
     )
     .unwrap();
     wait_for(|| {
@@ -1057,4 +1066,41 @@ fn refusals_since_lock_tracks_only_global_locks() {
     // Another global lock resets the summary for the next lending session.
     manager.lock("").unwrap();
     assert_eq!(manager.refusals_since_lock().unwrap(), (2, 0, vec![]));
+}
+
+#[test]
+fn global_lock_uses_isolated_folder_service_only_when_registered() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let _serial = ONE_BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let bus = PrivateBus::start("folder-lock");
+    let state = state();
+    let (_events, _tx) = start_daemon(&bus, state);
+    let conn = Connection::system().unwrap();
+    let manager = ManagerProxyBlocking::new(&conn).unwrap();
+
+    // Without a registration file in the isolated store, folder queries and
+    // global locks succeed without touching host /var/lib/shisa-folders or
+    // /run/shisa-folders/control.
+    assert!(!manager.has_folders().unwrap());
+    assert!(manager.list_folders().unwrap().is_empty());
+    manager.lock("").unwrap();
+
+    // Once registered, a global lock sends `lock-all` to the isolated helper socket.
+    let store = bus.dir.join("folders");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(uid().to_string()), "").unwrap();
+    let listener = UnixListener::bind(bus.dir.join("folders.sock")).unwrap();
+    let expected = format!("{}\tlock-all\t\n", uid());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        assert_eq!(line, expected);
+        writeln!(stream, "ok").unwrap();
+    });
+    assert!(manager.has_folders().unwrap());
+    manager.lock("").unwrap();
+    server.join().unwrap();
 }

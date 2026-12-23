@@ -19,7 +19,9 @@ use load::Marks;
 use policy::{Change, Policy, State, Why};
 use procfs::{Procs, RealProcs};
 use shisa_core::dbus::{POLKIT_CHANGE, POLKIT_LAUNCH};
-use shisad::{activity, bus, diag, events, gate, load, logind, notify, policy, polkit, procfs};
+use shisad::{
+    activity, bus, diag, events, folders, gate, load, logind, notify, policy, polkit, procfs,
+};
 use std::collections::HashMap;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -678,6 +680,7 @@ fn main() {
     // config file, so a change either lands before the lock or not at all.
     let commit = Arc::new(Mutex::new(()));
     let settings = Arc::default();
+    let folders = folders::Client::system();
     let bus_tx = bus::spawn(
         state.clone(),
         events.clone(),
@@ -685,9 +688,16 @@ fn main() {
         diag.clone(),
         commit.clone(),
         Arc::clone(&settings),
+        folders.clone(),
     )
     .unwrap_or_else(|e| die("system bus", e));
-    if let Err(e) = logind::spawn(state.clone(), bus_tx.clone(), commit.clone(), settings) {
+    if let Err(e) = logind::spawn(
+        state.clone(),
+        bus_tx.clone(),
+        commit.clone(),
+        settings,
+        folders,
+    ) {
         warn!("logind thread: {e}");
     }
 
