@@ -822,12 +822,25 @@ pub struct Index {
 impl Index {
     pub fn scan(env: &Env) -> Self {
         let files = all_desktop_files(env);
-        let (shared, portable) = shared_commands(&files, env);
+        let (shared, portable, _) = shared_commands(&files, env, false);
         Index {
             files,
             shared,
             portable,
         }
+    }
+
+    pub fn scan_with_installed(env: &Env) -> (Self, Vec<InstalledApp>) {
+        let files = all_desktop_files(env);
+        let (shared, portable, installed) = shared_commands(&files, env, true);
+        (
+            Index {
+                files,
+                shared,
+                portable,
+            },
+            installed,
+        )
     }
 }
 
@@ -1624,13 +1637,19 @@ fn file_id(path: &Path) -> io::Result<(u64, u64)> {
 /// the protected path (docs/subsystems/launch-gate.md), so every entry of one id counts as that
 /// one application. Electron apps pass different `app.asar` files and a
 /// launcher gets different `env` assignments, so those differ.
-fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, PortableEntries) {
+fn shared_commands(
+    files: &[(String, PathBuf)],
+    env: &Env,
+    collect_installed: bool,
+) -> (HashSet<Inode>, PortableEntries, Vec<InstalledApp>) {
     let mut targets: HashMap<Inode, HashMap<&str, HashSet<String>>> = HashMap::new();
     let mut packaged_handlers = HashSet::new();
     let mut generated_handlers = Vec::new();
     let mut portable = PortableEntries::default();
     let mut command_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut inode_cache: HashMap<PathBuf, Inode> = HashMap::new();
+    let wanted = collect_installed.then(|| locale_keys(env.locale.as_deref()));
+    let mut installed = Vec::new();
     let mut seen = HashSet::new();
     let mut bytes = 0usize;
     for (id, path) in files {
@@ -1644,6 +1663,15 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
         }
         if is_hidden(&text) {
             continue;
+        }
+        if let Some(wanted) = &wanted
+            && let Some((name, icon)) = parse_installed_entry(&text, wanted)
+        {
+            installed.push(InstalledApp {
+                name,
+                icon,
+                id: id.clone(),
+            });
         }
         let execs = exec_lines(&text);
         let handler = desktop_url_handler(id, &text, execs.len());
@@ -1712,7 +1740,10 @@ fn shared_commands(files: &[(String, PathBuf)], env: &Env) -> (HashSet<Inode>, P
         })
         .map(|(inode, _)| inode)
         .collect();
-    (shared, portable)
+    if collect_installed {
+        installed.sort_by_key(|a| a.name.to_lowercase());
+    }
+    (shared, portable, installed)
 }
 
 /// GIO can generate a hidden `userapp-` desktop entry when a packaged URL
