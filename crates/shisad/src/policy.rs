@@ -227,6 +227,8 @@ struct AppRef {
     app: usize,
 }
 
+type AppPaths = (Vec<String>, Vec<String>);
+
 #[derive(Clone, Default)]
 pub struct State {
     policy: Policy,
@@ -236,6 +238,8 @@ pub struct State {
     file_apps: HashMap<FileId, Vec<AppRef>>,
     /// App id to its position in `UserPolicy::apps`, per user.
     app_index: HashMap<u32, HashMap<String, usize>>,
+    /// Pre-formatted `(paths, effective)` strings aligned with `UserPolicy::apps`.
+    app_paths: HashMap<u32, Vec<AppPaths>>,
     tickets: HashMap<u32, HashMap<String, Ticket>>,
     instances: HashMap<u32, HashMap<String, Vec<ProcId>>>,
     /// Apps whose windows may stay visible. Unlike tickets, this survives the
@@ -306,15 +310,30 @@ impl State {
         revoked
     }
 
-    /// Build the file and app-id indexes from the installed policy.
+    /// Build the file, app-id and path-string indexes from the installed policy.
     fn rebuild_indexes(&mut self) {
         let mut file_apps: HashMap<FileId, Vec<AppRef>> = HashMap::new();
         let mut app_index: HashMap<u32, HashMap<String, usize>> =
             HashMap::with_capacity(self.policy.users.len());
+        let mut app_paths: HashMap<u32, Vec<AppPaths>> =
+            HashMap::with_capacity(self.policy.users.len());
         for (&uid, user) in &self.policy.users {
             let mut index = HashMap::with_capacity(user.apps.len());
+            let mut formatted = Vec::with_capacity(user.apps.len());
             for (app, entry) in user.apps.iter().enumerate() {
                 index.insert(entry.id.clone(), app);
+                formatted.push((
+                    entry
+                        .paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                    entry
+                        .effective
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                ));
                 for &file in &entry.files {
                     let refs = file_apps.entry(file).or_default();
                     // A path list can name the same inode twice. Keep one
@@ -326,9 +345,11 @@ impl State {
                 }
             }
             app_index.insert(uid, index);
+            app_paths.insert(uid, formatted);
         }
         self.file_apps = file_apps;
         self.app_index = app_index;
+        self.app_paths = app_paths;
     }
 
     /// The app entry an index value points at. The two are rebuilt together
@@ -403,18 +424,24 @@ impl State {
             return Vec::new();
         };
         let tickets = self.tickets.get(&uid);
+        let formatted = self.app_paths.get(&uid);
         user.apps
             .iter()
-            .map(|a| {
+            .enumerate()
+            .map(|(idx, a)| {
                 let unlocked = tickets
                     .and_then(|apps| apps.get(&a.id))
                     .is_some_and(|t| t.expires > now);
-                let paths = a.paths.iter().map(|p| p.display().to_string()).collect();
-                let effective = a
-                    .effective
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect();
+                let (paths, effective) = match formatted.and_then(|list| list.get(idx)) {
+                    Some((paths, effective)) => (paths.clone(), effective.clone()),
+                    None => (
+                        a.paths.iter().map(|p| p.display().to_string()).collect(),
+                        a.effective
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect(),
+                    ),
+                };
                 (a.id.clone(), unlocked, paths, effective)
             })
             .collect()

@@ -1,6 +1,6 @@
 //! The session bus API for the restore panel, CLI and KWin script.
 
-use super::kwin::{MAX_SNAPSHOT_BYTES, Ready, SNAPSHOT_FILE, from_kwin, parse_counts};
+use super::kwin::{KWinOwner, MAX_SNAPSHOT_BYTES, Ready, SNAPSHOT_FILE, parse_counts};
 use super::{WindowEvent, WindowEvents};
 use crate::{Action, ActionSender, media};
 use futures_channel::oneshot;
@@ -19,16 +19,21 @@ pub(super) fn start(
     actions: ActionSender,
     ready: Arc<Ready>,
 ) -> Option<Connection> {
+    let kwin_owner = Arc::new(KWinOwner::default());
     let service = WindowService {
         events,
         actions,
         ready,
+        kwin_owner: Arc::clone(&kwin_owner),
     };
     match Builder::session()
         .and_then(|builder| serve(builder, service))
         .and_then(|builder| builder.build())
     {
-        Ok(conn) => Some(conn),
+        Ok(conn) => {
+            kwin_owner.watch(&conn);
+            Some(conn)
+        }
         Err(error) => {
             warn!("window gate: session bus: {error}");
             None
@@ -46,6 +51,7 @@ struct WindowService {
     events: Arc<WindowEvents>,
     actions: ActionSender,
     ready: Arc<Ready>,
+    kwin_owner: Arc<KWinOwner>,
 }
 
 #[zbus::interface(name = "io.github.RiverOnVenus.Shisa.Window")]
@@ -100,7 +106,7 @@ impl WindowService {
         let (Ok(instance), Ok(revision)) = (instance.parse(), revision.parse()) else {
             return String::new();
         };
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return String::new();
         }
         self.ready.wait_for_state((instance, revision)).await
@@ -114,7 +120,7 @@ impl WindowService {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<()> {
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return Err(zbus::fdo::Error::Failed(
                 "only KWin may restore a hidden window".into(),
             ));
@@ -134,7 +140,7 @@ impl WindowService {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> bool {
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return false;
         }
         if snapshots.len() as u64 > MAX_SNAPSHOT_BYTES {
@@ -163,7 +169,7 @@ impl WindowService {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) {
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return;
         }
         if let (Ok(generation), Ok(matched), Ok(hidden)) =
@@ -182,7 +188,7 @@ impl WindowService {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> bool {
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return false;
         }
         let (Ok(generation), Ok(sequence)) = (generation.parse(), sequence.parse()) else {
@@ -200,7 +206,7 @@ impl WindowService {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> bool {
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return false;
         }
         let (Ok(generation), Ok(sequence)) = (generation.parse(), sequence.parse()) else {
@@ -225,7 +231,7 @@ impl WindowService {
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<bool> {
-        if !from_kwin(conn, &hdr).await {
+        if !self.kwin_owner.matches(conn, &hdr).await {
             return Ok(false);
         }
         let event = match event.as_str() {
@@ -293,12 +299,15 @@ mod tests {
                 .method_timeout(Duration::from_secs(3))
         };
         let (events, actions, requests) = super::super::tests::events_with_actions(Arc::default());
+        let kwin_owner = Arc::new(KWinOwner::default());
         let service = WindowService {
             events: Arc::new(events),
             actions,
             ready: Arc::default(),
+            kwin_owner: Arc::clone(&kwin_owner),
         };
         let _service = serve(connect(), service).unwrap().build().unwrap();
+        kwin_owner.watch(&_service);
         let kwin = connect().name("org.kde.KWin").unwrap().build().unwrap();
         let client = connect().build().unwrap();
         let window = Proxy::new(&client, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).unwrap();
@@ -342,12 +351,15 @@ mod tests {
                 .method_timeout(Duration::from_secs(3))
         };
         let (events, actions, requests) = super::super::tests::events_with_actions(Arc::default());
+        let kwin_owner = Arc::new(KWinOwner::default());
         let service = WindowService {
             events: Arc::new(events),
             actions,
             ready: Arc::default(),
+            kwin_owner: Arc::clone(&kwin_owner),
         };
         let _service = serve(connect(), service).unwrap().build().unwrap();
+        kwin_owner.watch(&_service);
         let caller = std::thread::spawn(move || {
             let connection = Builder::address(address.as_str())
                 .unwrap()

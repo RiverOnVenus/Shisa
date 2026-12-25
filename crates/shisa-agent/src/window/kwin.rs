@@ -205,30 +205,130 @@ impl Ready {
     }
 }
 
-/// The KWin script is the only sender allowed to report window state, focus,
-/// or a window activation. The session bus is shared by every process of
-/// the user, so compare the sender with the current owner of KWin's name. A
-/// live probe showed the script's calls arriving from that same unique name.
-pub(super) async fn from_kwin(conn: &AsyncConnection, hdr: &Header<'_>) -> bool {
-    let Some(sender) = hdr.sender() else {
-        return false;
-    };
-    let Ok(reply) = conn
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "GetNameOwner",
-            &("org.kde.KWin",),
-        )
-        .await
-    else {
-        return false;
-    };
-    let Ok(owner) = reply.body().deserialize::<String>() else {
-        return false;
-    };
-    owner == sender.to_string()
+/// Cached owner of `org.kde.KWin` on the session bus, kept current by a
+/// `NameOwnerChanged` watcher. Falls back to `GetNameOwner` whenever no
+/// watcher is active or the current owner has not been queried yet.
+#[derive(Default)]
+pub(super) struct KWinOwner {
+    state: Mutex<KWinOwnerState>,
+}
+
+#[derive(Default)]
+struct KWinOwnerState {
+    watching: bool,
+    known: bool,
+    version: u64,
+    owner: Option<String>,
+}
+
+impl KWinOwner {
+    pub(super) fn watch(self: &Arc<Self>, conn: &Connection) {
+        let Ok(rule) = zbus::MatchRule::builder()
+            .msg_type(zbus::message::Type::Signal)
+            .sender("org.freedesktop.DBus")
+            .and_then(|b| b.interface("org.freedesktop.DBus"))
+            .and_then(|b| b.member("NameOwnerChanged"))
+            .and_then(|b| b.arg(0, "org.kde.KWin"))
+            .map(|b| b.build())
+        else {
+            return;
+        };
+        let Ok(stream) = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None) else {
+            return;
+        };
+        {
+            let mut state = self.state.lock().unwrap();
+            state.watching = true;
+            state.known = false;
+            state.version += 1;
+            state.owner = None;
+        }
+        let target = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("kwin-owner".into())
+            .spawn(move || {
+                for message in stream {
+                    let Ok(message) = message else {
+                        break;
+                    };
+                    let Some(signal) = zbus::fdo::NameOwnerChanged::from_message(message) else {
+                        continue;
+                    };
+                    let Ok(args) = signal.args() else {
+                        continue;
+                    };
+                    let next = args.new_owner().as_ref().map(|name| name.to_string());
+                    let mut state = target.state.lock().unwrap();
+                    state.version += 1;
+                    state.owner = next;
+                    state.known = true;
+                }
+                let mut state = target.state.lock().unwrap();
+                state.watching = false;
+                state.known = false;
+                state.version += 1;
+                state.owner = None;
+            })
+            .is_err()
+        {
+            let mut state = self.state.lock().unwrap();
+            state.watching = false;
+            state.known = false;
+            state.version += 1;
+            state.owner = None;
+        }
+    }
+
+    /// The KWin script is the only sender allowed to report window state, focus,
+    /// or a window activation. The session bus is shared by every process of
+    /// the user, so compare the sender with the current owner of KWin's name. A
+    /// live probe showed the script's calls arriving from that same unique name.
+    pub(super) async fn matches(&self, conn: &AsyncConnection, hdr: &Header<'_>) -> bool {
+        let Some(sender) = hdr.sender() else {
+            return false;
+        };
+        let sender = sender.as_str();
+        let ver = {
+            let state = self.state.lock().unwrap();
+            if state.watching && state.known {
+                return state.owner.as_deref() == Some(sender);
+            }
+            state.version
+        };
+        let Ok(reply) = conn
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetNameOwner",
+                &("org.kde.KWin",),
+            )
+            .await
+        else {
+            let mut state = self.state.lock().unwrap();
+            if state.watching && state.version == ver {
+                state.owner = None;
+                state.known = true;
+            }
+            return false;
+        };
+        let Ok(owner) = reply.body().deserialize::<String>() else {
+            return false;
+        };
+        let mut state = self.state.lock().unwrap();
+        if state.version == ver {
+            let matches = owner == sender;
+            if state.watching {
+                state.owner = Some(owner);
+                state.known = true;
+            }
+            matches
+        } else if state.watching && state.known {
+            state.owner.as_deref() == Some(sender)
+        } else {
+            owner == sender
+        }
+    }
 }
 
 /// The script reports one app per line as `<count>\t<app id>`. A malformed

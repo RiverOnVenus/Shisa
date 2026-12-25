@@ -21,8 +21,8 @@ use shisa_core::dbus::{
     OBJECT_PATH, POLKIT_FOLDER_PROTECT, POLKIT_FOLDER_REMOVE, POLKIT_FOLDER_UNLOCK, POLKIT_LAUNCH,
     UnhideReply, WindowSnapshot,
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, mpsc};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info};
@@ -206,6 +206,94 @@ struct Limits {
     per_uid: HashMap<u32, usize>,
 }
 
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+#[derive(Default)]
+struct PoolState {
+    queue: VecDeque<Job>,
+    threads: usize,
+    idle: usize,
+    closed: bool,
+}
+
+/// Reusable worker pool bounded by `MAX_WORKERS`. Workers are spawned on
+/// demand and park on a condition variable between tasks.
+struct WorkerPool {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+}
+
+impl Default for WorkerPool {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(PoolState::default()),
+            wake: Condvar::new(),
+        }
+    }
+}
+
+impl WorkerPool {
+    fn run(self: &Arc<Self>, job: Job) -> Result<(), String> {
+        let spawn = {
+            let mut state = self.state.lock().unwrap();
+            if state.closed {
+                return Err("worker pool closed".into());
+            }
+            state.queue.push_back(job);
+            if state.queue.len() > state.idle && state.threads < MAX_WORKERS {
+                state.threads += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn {
+            let pool = Arc::clone(self);
+            if let Err(e) = thread::Builder::new()
+                .name("dbus-work".into())
+                .spawn(move || {
+                    loop {
+                        let next = {
+                            let mut state = pool.state.lock().unwrap();
+                            loop {
+                                if let Some(task) = state.queue.pop_front() {
+                                    break Some(task);
+                                }
+                                if state.closed {
+                                    state.threads -= 1;
+                                    break None;
+                                }
+                                state.idle += 1;
+                                state = pool.wake.wait(state).unwrap();
+                                state.idle -= 1;
+                            }
+                        };
+                        match next {
+                            Some(task) => task(),
+                            None => return,
+                        }
+                    }
+                })
+            {
+                let mut state = self.state.lock().unwrap();
+                state.threads -= 1;
+                state.queue.pop_back();
+                return Err(format!("worker: {e}"));
+            }
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        self.wake.notify_all();
+    }
+}
+
 /// One occupied worker slot, released on drop.
 struct Slot {
     limits: Arc<Mutex<Limits>>,
@@ -269,6 +357,7 @@ pub fn spawn(
         events: events.clone(),
         waiting: waiting.clone(),
         limits: Arc::default(),
+        workers: Arc::default(),
         commit,
     };
     let conn = (|| {
@@ -426,6 +515,7 @@ struct ManagerIface {
     events: Arc<Events>,
     waiting: Waiting,
     limits: Arc<Mutex<Limits>>,
+    workers: Arc<WorkerPool>,
     /// Serializes a lock with the commit of an authenticated settings
     /// change. Both sides take this before the state lock.
     commit: Arc<Mutex<()>>,
@@ -806,9 +896,10 @@ impl ManagerIface {
             }
             return Ok(hit.value.as_ref().clone());
         }
-        let cache = self.installed.clone();
+        let installed = self.installed.clone();
+        let resolved = self.resolved.clone();
         let rows = self
-            .blocking(uid, move || fill_installed(&cache, uid))
+            .blocking(uid, move || fill_installed(&installed, &resolved, uid))
             .await?;
         let rows = rows.map_err(zbus::fdo::Error::Failed)?;
         Ok(rows.as_ref().clone())
@@ -828,10 +919,13 @@ impl ManagerIface {
             }
             return Ok(hit.value);
         }
-        let cache = self.resolved.clone();
+        let installed = self.installed.clone();
+        let resolved = self.resolved.clone();
         let app_id = app_id.to_string();
         let (result, refresh) = self
-            .blocking(uid, move || resolve_row(&cache, uid, &app_id))
+            .blocking(uid, move || {
+                resolve_row(&installed, &resolved, uid, &app_id)
+            })
             .await?;
         if let Some(app) = refresh {
             self.refresh_resolved(uid, app);
@@ -1092,15 +1186,12 @@ impl ManagerIface {
         let slot = Slot::acquire(self.limits.clone(), uid)
             .ok_or_else(|| zbus::fdo::Error::Failed("too many requests".into()))?;
         let (tx, rx) = oneshot::channel();
-        let spawned = thread::Builder::new()
-            .name("dbus-work".into())
-            .spawn(move || {
+        self.workers
+            .run(Box::new(move || {
                 let _slot = slot;
                 let _ = tx.send(work());
-            });
-        if let Err(e) = spawned {
-            return Err(zbus::fdo::Error::Failed(format!("worker: {e}")));
-        }
+            }))
+            .map_err(zbus::fdo::Error::Failed)?;
         rx.await
             .map_err(|_| zbus::fdo::Error::Failed("worker exited".into()))
     }
@@ -1110,13 +1201,14 @@ impl ManagerIface {
             clear_installed_refresh(&self.installed, uid);
             return;
         };
-        let cache = self.installed.clone();
-        if thread::Builder::new()
-            .name("desktop-refresh".into())
-            .spawn(move || {
+        let installed = self.installed.clone();
+        let resolved = self.resolved.clone();
+        if self
+            .workers
+            .run(Box::new(move || {
                 let _slot = slot;
-                let _ = rebuild_installed(&cache, uid);
-            })
+                let _ = rebuild_installed(&installed, &resolved, uid);
+            }))
             .is_err()
         {
             clear_installed_refresh(&self.installed, uid);
@@ -1128,13 +1220,14 @@ impl ManagerIface {
             clear_resolved_refresh(&self.resolved, uid);
             return;
         };
-        let cache = self.resolved.clone();
-        if thread::Builder::new()
-            .name("desktop-refresh".into())
-            .spawn(move || {
+        let installed = self.installed.clone();
+        let resolved = self.resolved.clone();
+        if self
+            .workers
+            .run(Box::new(move || {
                 let _slot = slot;
-                let _ = rebuild_resolved(&cache, uid, &app_id);
-            })
+                let _ = rebuild_resolved(&installed, &resolved, uid, &app_id);
+            }))
             .is_err()
         {
             clear_resolved_refresh(&self.resolved, uid);
@@ -1306,53 +1399,129 @@ fn clear_installed_refresh(cache: &InstalledCache, uid: u32) {
     }
 }
 
-fn rebuild_installed(cache: &InstalledCache, uid: u32) -> Result<Arc<Vec<InstalledRow>>, String> {
-    let result = (|| {
-        let Some(env) = shisa_core::desktop::Env::for_user(uid) else {
-            cache.lock().unwrap().remove(&uid);
-            return Err("no home directory".to_string());
-        };
-        // Capture before scanning: a change during the scan leaves an old
-        // stamp, so the next request rebuilds instead of keeping stale rows.
-        let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
-        let rows: Vec<InstalledRow> = shisa_core::desktop::installed(&env)
-            .into_iter()
-            .map(|app| (app.id, app.name, app.icon))
-            .collect();
-        let rows = Arc::new(rows);
-        let mut cache = cache.lock().unwrap();
-        if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
-            cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
-            if cache.len() >= CACHE_USERS {
-                cache.clear();
-            }
+fn store_installed(
+    cache: &InstalledCache,
+    uid: u32,
+    stamp: shisa_core::desktop::DesktopStamp,
+    rows: Arc<Vec<InstalledRow>>,
+    now: Instant,
+) {
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
+        cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
+        if cache.len() >= CACHE_USERS {
+            cache.clear();
         }
-        let now = Instant::now();
-        cache.insert(
-            uid,
-            InstalledSnapshot {
-                stamp,
-                built: now,
-                checked: now,
-                refreshing: false,
-                rows: rows.clone(),
-            },
-        );
-        Ok(rows)
-    })();
-    if result.is_err() {
-        clear_installed_refresh(cache, uid);
     }
-    result
+    cache.insert(
+        uid,
+        InstalledSnapshot {
+            stamp,
+            built: now,
+            checked: now,
+            refreshing: false,
+            rows,
+        },
+    );
 }
 
-fn fill_installed(cache: &InstalledCache, uid: u32) -> Result<Arc<Vec<InstalledRow>>, String> {
-    if let Some(hit) = lookup_installed(cache, uid)
+fn store_resolved(
+    cache: &ResolvedCache,
+    uid: u32,
+    stamp: shisa_core::desktop::DesktopStamp,
+    env: Arc<shisa_core::desktop::Env>,
+    index: Arc<shisa_core::desktop::Index>,
+    apps: HashMap<String, ResolvedRow>,
+    now: Instant,
+) {
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
+        cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
+        if cache.len() >= CACHE_USERS {
+            cache.clear();
+        }
+    }
+    cache.insert(
+        uid,
+        ResolvedSnapshot {
+            stamp,
+            built: now,
+            checked: now,
+            refreshing: false,
+            env,
+            index,
+            apps,
+        },
+    );
+}
+
+struct DesktopSnapshot {
+    stamp: shisa_core::desktop::DesktopStamp,
+    rows: Arc<Vec<InstalledRow>>,
+    env: Arc<shisa_core::desktop::Env>,
+    index: Arc<shisa_core::desktop::Index>,
+}
+
+fn scan_desktop_snapshot(uid: u32) -> Option<DesktopSnapshot> {
+    let env = shisa_core::desktop::Env::for_user(uid)?;
+    // Capture before scanning: a change during the scan leaves an old stamp,
+    // so the next request rebuilds instead of keeping stale rows.
+    let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
+    let (index, apps) = shisa_core::desktop::Index::scan_with_installed(&env);
+    let rows = Arc::new(
+        apps.into_iter()
+            .map(|app| (app.id, app.name, app.icon))
+            .collect(),
+    );
+    Some(DesktopSnapshot {
+        stamp,
+        rows,
+        env: Arc::new(env),
+        index: Arc::new(index),
+    })
+}
+
+fn rebuild_installed(
+    installed: &InstalledCache,
+    resolved: &ResolvedCache,
+    uid: u32,
+) -> Result<Arc<Vec<InstalledRow>>, String> {
+    let Some(snapshot) = scan_desktop_snapshot(uid) else {
+        installed.lock().unwrap().remove(&uid);
+        resolved.lock().unwrap().remove(&uid);
+        return Err("no home directory".to_string());
+    };
+    let now = Instant::now();
+    store_installed(
+        installed,
+        uid,
+        snapshot.stamp.clone(),
+        snapshot.rows.clone(),
+        now,
+    );
+    store_resolved(
+        resolved,
+        uid,
+        snapshot.stamp,
+        snapshot.env,
+        snapshot.index,
+        HashMap::new(),
+        now,
+    );
+    Ok(snapshot.rows)
+}
+
+fn fill_installed(
+    installed: &InstalledCache,
+    resolved: &ResolvedCache,
+    uid: u32,
+) -> Result<Arc<Vec<InstalledRow>>, String> {
+    if let Some(hit) = lookup_installed(installed, uid)
         && !hit.refresh
     {
         return Ok(hit.value);
     }
-    rebuild_installed(cache, uid)
+    rebuild_installed(installed, resolved, uid)
 }
 
 fn lookup_resolved(cache: &ResolvedCache, uid: u32, app_id: &str) -> Option<Lookup<ResolvedRow>> {
@@ -1376,6 +1545,7 @@ fn clear_resolved_refresh(cache: &ResolvedCache, uid: u32) {
 }
 
 fn resolve_row(
+    installed: &InstalledCache,
     cache: &ResolvedCache,
     uid: u32,
     app_id: &str,
@@ -1429,39 +1599,28 @@ fn resolve_row(
         }
         return (Ok(row), refresh.then(|| app_id.to_string()));
     }
-    let env = match shisa_core::desktop::Env::for_user(uid) {
-        Some(env) => env,
-        None => return (Err("no home directory".to_string()), None),
+    let Some(snapshot) = scan_desktop_snapshot(uid) else {
+        installed.lock().unwrap().remove(&uid);
+        cache.lock().unwrap().remove(&uid);
+        return (Err("no home directory".to_string()), None);
     };
-    let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
-    let index = Arc::new(shisa_core::desktop::Index::scan(&env));
-    let row = match resolved_row(&index, &env, app_id) {
-        Ok(row) => row,
-        Err(error) => return (Err(error), None),
-    };
-    let mut cache = cache.lock().unwrap();
-    if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
-        cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
-        if cache.len() >= CACHE_USERS {
-            cache.clear();
-        }
-    }
+    let resolved = resolved_row(&snapshot.index, &snapshot.env, app_id);
     let now = Instant::now();
+    store_installed(installed, uid, snapshot.stamp.clone(), snapshot.rows, now);
     let mut apps = HashMap::new();
-    apps.insert(app_id.to_string(), row.clone());
-    cache.insert(
+    if let Ok(row) = &resolved {
+        apps.insert(app_id.to_string(), row.clone());
+    }
+    store_resolved(
+        cache,
         uid,
-        ResolvedSnapshot {
-            stamp,
-            built: now,
-            checked: now,
-            refreshing: false,
-            env: Arc::new(env),
-            index,
-            apps,
-        },
+        snapshot.stamp,
+        snapshot.env,
+        snapshot.index,
+        apps,
+        now,
     );
-    (Ok(row), None)
+    (resolved, None)
 }
 
 fn resolved_row(
@@ -1486,39 +1645,34 @@ fn resolved_row(
     ))
 }
 
-fn rebuild_resolved(cache: &ResolvedCache, uid: u32, app_id: &str) -> Result<(), String> {
-    let Some(env) = shisa_core::desktop::Env::for_user(uid) else {
+fn rebuild_resolved(
+    installed: &InstalledCache,
+    cache: &ResolvedCache,
+    uid: u32,
+    app_id: &str,
+) -> Result<(), String> {
+    let Some(snapshot) = scan_desktop_snapshot(uid) else {
+        installed.lock().unwrap().remove(&uid);
         cache.lock().unwrap().remove(&uid);
         return Err("no home directory".to_string());
     };
-    let stamp = shisa_core::desktop::DesktopStamp::capture(&env);
-    let index = Arc::new(shisa_core::desktop::Index::scan(&env));
-    let resolved = resolved_row(&index, &env, app_id);
-    let mut cache = cache.lock().unwrap();
-    if cache.len() >= CACHE_USERS && !cache.contains_key(&uid) {
-        cache.retain(|_, entry| entry.built.elapsed() < DESKTOP_CACHE_AGE);
-        if cache.len() >= CACHE_USERS {
-            cache.clear();
-        }
-    }
+    let resolved = resolved_row(&snapshot.index, &snapshot.env, app_id);
     let now = Instant::now();
+    store_installed(installed, uid, snapshot.stamp.clone(), snapshot.rows, now);
     let mut apps = HashMap::new();
     if let Ok(row) = &resolved {
         apps.insert(app_id.to_string(), row.clone());
     }
     // Store the fresh index even when the app itself is gone, so a later read
     // does not keep serving the stale row and retrying the same refresh.
-    cache.insert(
+    store_resolved(
+        cache,
         uid,
-        ResolvedSnapshot {
-            stamp,
-            built: now,
-            checked: now,
-            refreshing: false,
-            env: Arc::new(env),
-            index,
-            apps,
-        },
+        snapshot.stamp,
+        snapshot.env,
+        snapshot.index,
+        apps,
+        now,
     );
     resolved.map(|_| ())
 }
