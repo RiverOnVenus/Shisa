@@ -31,6 +31,29 @@ Each slot has its own root-owned, mode-000 directory. The helper bind mounts it 
 
 At startup the helper attempts to lock every registration, including folders previously unlocked. It logs failures and continues serving requests. A clean stop runs `--release` with `SERVICE_RESULT=success` and releases covers while retaining registrations. After a failure, the stop hook leaves existing mounts in place for recovery. A service restart can briefly expose paths between release and relock.
 
+## Manual recovery
+
+When a failed stop or broken registration leaves a folder covered, an unprivileged account cannot detach the bind mount. Recover as root:
+
+1. Stop the daemon and helper so mounts are not reapplied while cleaning up (a clean stop of `shisad.service` may already release healthy covers through `PartOf=`):
+   ```sh
+   sudo systemctl stop shisad.service shisa-folders.service
+   ```
+2. Find any remaining cover mounts. Each cover directory lives under `/var/lib/shisa-folders/cover-<uid>-<slot>`, so field 4 (the mount root) in `/proc/self/mountinfo` ends with `/cover-<uid>-<slot>`, or `/cover-<uid>-<slot>//deleted` if the cover directory was removed before unmounting:
+   ```sh
+   sudo awk '$4 ~ /\/cover-[0-9]+-[0-9]+(\/\/deleted)?$/' /proc/self/mountinfo
+   ```
+3. Detach each confirmed Shisa cover mount at its target path (field 5 of `mountinfo`, decoding `\040`, `\011`, `\012`, and `\134` escapes if present). If a process still holds a reference inside the cover mount, use `umount -l` only after verifying the path is a Shisa cover, then re-run step 2 to confirm no cover mounts remain:
+   ```sh
+   sudo umount "<mount-target-path>"
+   ```
+4. Remove the affected user's registration file and empty cover directories only after step 2 reports no remaining cover mounts for that UID:
+   ```sh
+   sudo rm -f "/var/lib/shisa-folders/<uid>"
+   sudo find /var/lib/shisa-folders -maxdepth 1 -type d -name 'cover-<uid>-*' -empty -delete
+   ```
+   When uninstalling permanently and step 2 reports no remaining cover mounts for any user, remove `/var/lib/shisa-folders` completely with `sudo rm -rf /var/lib/shisa-folders`.
+
 ## Protection limits
 
 File contents remain unencrypted. Existing file or directory descriptors, alternate paths and cached previews can still expose data. A process in an already private mount namespace can retain the old view and open new files through it. A lock depends on the mount reaching the process that opens the path.

@@ -33,9 +33,9 @@ use zbus::message::Header;
 pub type Shared = Arc<Mutex<State>>;
 static FOLDER_COMMIT: Mutex<()> = Mutex::new(());
 
-fn lock_folders(uid: u32) -> Result<(), String> {
+fn lock_folders(folders: &folders::Client, uid: u32) -> Result<(), String> {
     let _commit = FOLDER_COMMIT.lock().unwrap();
-    folders::request(uid, "lock-all", "").map(|_| ())
+    folders.request(uid, "lock-all", "").map(|_| ())
 }
 
 pub enum Msg {
@@ -165,6 +165,7 @@ pub fn screen_locked(
     settings: &Mutex<SettingsClients>,
     commit: &Mutex<()>,
     notify: &mpsc::Sender<Msg>,
+    folders: &folders::Client,
     uid: u32,
 ) {
     let (cleared, destinations, lock_directories) = {
@@ -189,7 +190,7 @@ pub fn screen_locked(
         });
     }
     let _ = notify.send(Msg::SettingsLocked { destinations });
-    if lock_directories && let Err(error) = lock_folders(uid) {
+    if lock_directories && let Err(error) = lock_folders(folders, uid) {
         error!(uid, %error, "could not lock folders on screen lock");
     }
 }
@@ -340,12 +341,14 @@ pub fn spawn(
     diag: Arc<Diag>,
     commit: Arc<Mutex<()>>,
     settings: Arc<Mutex<SettingsClients>>,
+    folders: folders::Client,
 ) -> Result<mpsc::Sender<Msg>, String> {
     let (tx, rx) = mpsc::channel::<Msg>();
     let agents: Arc<Mutex<HashMap<u32, String>>> = Arc::default();
     let waiting: Waiting = Arc::default();
     let iface = ManagerIface {
         folder_versions: Arc::default(),
+        folders,
         installed: Arc::default(),
         resolved: Arc::default(),
         uids: Arc::default(),
@@ -504,6 +507,7 @@ type ResolvedCache = Arc<Mutex<HashMap<u32, ResolvedSnapshot>>>;
 
 struct ManagerIface {
     folder_versions: Arc<Mutex<HashMap<u32, u64>>>,
+    folders: folders::Client,
     installed: InstalledCache,
     resolved: ResolvedCache,
     uids: Arc<Mutex<HashMap<String, u32>>>,
@@ -529,7 +533,9 @@ impl ManagerIface {
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<bool> {
         let uid = self.caller_uid(conn, &hdr).await?;
-        folders::registered(uid).map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+        self.folders
+            .registered(uid)
+            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
     }
 
     async fn list_folders(
@@ -538,10 +544,11 @@ impl ManagerIface {
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> zbus::fdo::Result<Vec<FolderRow>> {
         let uid = self.caller_uid(conn, &hdr).await?;
-        if matches!(folders::registered(uid), Ok(false)) {
+        if matches!(self.folders.registered(uid), Ok(false)) {
             return Ok(Vec::new());
         }
-        self.blocking(uid, move || folders::request(uid, "list", ""))
+        let folders = self.folders.clone();
+        self.blocking(uid, move || folders.request(uid, "list", ""))
             .await?
             .map_err(zbus::fdo::Error::Failed)
     }
@@ -587,6 +594,7 @@ impl ManagerIface {
         }
         let state = self.state.clone();
         let versions = self.folder_versions.clone();
+        let folders = self.folders.clone();
         let action = action.to_owned();
         let path = path.to_owned();
         let result = self
@@ -603,7 +611,7 @@ impl ManagerIface {
                     }
                     *current += 1;
                 }
-                folders::request(uid, &action, &path).map(|_| ())
+                folders.request(uid, &action, &path).map(|_| ())
             })
             .await?;
         let agent = self.agents.lock().unwrap().get(&uid).cloned();
@@ -768,8 +776,9 @@ impl ManagerIface {
                 debug!("SettingsLocked: {e}");
             }
         }
-        if global && !matches!(folders::registered(uid), Ok(false)) {
-            self.blocking(uid, move || lock_folders(uid))
+        if global && !matches!(self.folders.registered(uid), Ok(false)) {
+            let folders = self.folders.clone();
+            self.blocking(uid, move || lock_folders(&folders, uid))
                 .await?
                 .map_err(zbus::fdo::Error::Failed)?;
         }

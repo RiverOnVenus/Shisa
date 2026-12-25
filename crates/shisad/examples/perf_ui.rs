@@ -9,6 +9,7 @@ use shisad::activity;
 use shisad::bus;
 use shisad::diag::Diag;
 use shisad::events::Events;
+use shisad::folders;
 use shisad::policy::{Policy, State};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -112,7 +113,7 @@ fn main() -> std::process::ExitCode {
         "{:<40} {:>7} {:>10} {:>10} {:>10}",
         "benchmark", "calls", "p50_us", "p99_us", "max_us"
     );
-    let _bus = PrivateBus::start();
+    let bus = PrivateBus::start();
     let state = Arc::new(Mutex::new(State::default()));
     state.lock().unwrap().set_policy(Policy {
         users: HashMap::new(),
@@ -126,6 +127,7 @@ fn main() -> std::process::ExitCode {
         diag,
         Arc::new(Mutex::new(())),
         Arc::default(),
+        folders::Client::new(bus.dir.join("folders"), bus.dir.join("folders.sock")),
     )
     .expect("serve the daemon interface");
     let (_connection, manager) = loop {

@@ -81,6 +81,10 @@ Off by default. With **Hide when focus is lost** on, a protected window hides wh
 
 Off by default. Each app's **Notification hiding** control has three modes: **Off**, **With windows**, and **Always**. With windows hides the app's popups, history entries, and task manager unread badges while its windows are hidden and restores them when the windows return. Always keeps them hidden even while the window is visible. It uses Plasma's per-app notification settings and needs the optional `kconfig` package on Arch (`kf6-kconfig` on Fedora, `libkf6config-bin` on Debian). Only notifications Plasma can match to the app are covered.
 
+### Playback muting
+
+On by default. When a protected app's windows are locked, the session agent mutes its playback streams on PipeWire (including `pipewire-pulse`) and restores their previous mute state when the windows return. On native PulseAudio it falls back to `pactl` unless `module-stream-restore` is loaded. Set `SHISA_PAUSE_MEDIA=1` in the agent's environment before starting it to also pause matching MPRIS players (which stay paused after restore). See [Hiding playback](docs/subsystems/window-management.md#hiding-playback) for matching and state details.
+
 ### Tray states
 
 The tray icon is a keyhole inside a ring, and the ring carries the state:
@@ -155,6 +159,7 @@ Shisa leaves desktop entries, app binaries, processes, and app data untouched. I
 - Clipboard cleanup covers Klipper only. Other clipboard managers are left alone.
 - **Recent files and locations** stops new KDE and GTK records only. Existing records, application-private lists, and same-account config edits are outside it.
 - Notifications stay visible unless an app's **Notification hiding** is set to **With windows** or **Always**. Notifications that arrive during Do Not Disturb still enter the history.
+- Playback muting applies after a stream is matched, so a short sound can play before mute takes effect. Native PulseAudio servers running `module-stream-restore` and missing `pw-dump`/`pw-cli`/`pactl` tools leave playback unchanged. The Plasma volume panel can still list muted stream names.
 
 See the [threat model](docs/architecture.md#threat-model) for the full list.
 
@@ -178,16 +183,17 @@ sudo dnf remove shisa
 sudo apt purge shisa
 ```
 
-The package leaves `/etc/shisa`, the `shisa-lock` account, and user state behind. To remove them too:
+The package leaves `/etc/shisa`, `/var/lib/shisa-folders`, the `shisa-lock` account, and user state behind. Remove `/var/lib/shisa-folders` only after stopping the services and verifying no folder cover mounts remain (see [Manual recovery](docs/subsystems/folder-protection.md#manual-recovery) if a failed stop left mounts in place):
 
 ```sh
 sudo rm -rf /etc/shisa
+sudo rm -rf /var/lib/shisa-folders
 sudo userdel shisa-lock
 rm -rf ~/.config/shisa
 rm -rf ~/.local/state/shisa
 ```
 
-`/etc/shisa` holds the root-owned policy, and `shisa-lock` is the polkit account. Both are created at runtime, so the package manager does not own or remove them.
+`/etc/shisa` holds the root-owned policy, `/var/lib/shisa-folders` holds folder-protection registrations and cover directories, and `shisa-lock` is the polkit account. All three are created at runtime, so the package manager does not own or remove them.
 
 ## Development
 

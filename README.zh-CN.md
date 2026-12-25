@@ -81,6 +81,10 @@ systemctl --user enable --now shisa-agent.service
 
 默认关闭。每个应用的「隐藏通知」有三档：不隐藏、随窗口、始终。随窗口会在窗口被隐藏时隐藏该应用的通知弹窗、通知历史和任务管理器图标上的未读角标，窗口恢复后再显示。始终会在窗口可见时也保持隐藏。这个功能使用 Plasma 的按应用通知设置，Arch 上需要可选的 `kconfig` 包（Fedora 为 `kf6-kconfig`，Debian 为 `libkf6config-bin`），只对 Plasma 能识别出来源应用的通知生效。
 
+### 播放静音
+
+默认开启。受保护应用的窗口被锁定时，会话代理会在 PipeWire（含 `pipewire-pulse`）上静音该应用的播放流，窗口恢复后还原原有静音状态。原生 PulseAudio 下会回退到 `pactl`，但加载了 `module-stream-restore` 时跳过。启动代理前设置环境变量 `SHISA_PAUSE_MEDIA=1` 还可同时暂停匹配的 MPRIS 播放器（恢复窗口后保持暂停）。匹配规则和状态细节见[播放静音说明](docs/subsystems/window-management.md#hiding-playback)。
+
 ### 托盘状态
 
 托盘图标是圆环包着锁孔，圆环表示状态：
@@ -155,6 +159,7 @@ Shisa 不修改桌面入口、应用二进制、进程和应用数据。它的�
 - 剪贴板清理只覆盖 Klipper，其他剪贴板管理器不会处理。
 - 「最近文件和最近位置」只停止 KDE 和 GTK 记录新的最近项。已有记录、应用私有列表和同账号修改配置文件不在覆盖范围内。
 - 应用的「隐藏通知」为不隐藏时，通知照常弹出，通知历史也照常能打开。设为随窗口或始终后，勿扰期间收到的通知仍会进入通知历史。
+- 播放静音在匹配到音频流后生效，短促提示音可能先响一下。原生 PulseAudio 加载了 `module-stream-restore` 或缺少 `pw-dump`、`pw-cli`、`pactl` 工具时不会改动播放流。Plasma 音量面板仍可能显示被静音的流名称。
 
 完整清单见[威胁模型](docs/architecture.md#threat-model)。
 
@@ -178,16 +183,17 @@ sudo dnf remove shisa
 sudo apt purge shisa
 ```
 
-包会留下 `/etc/shisa`、`shisa-lock` 账号和用户状态。需要彻底清理时再执行：
+包会留下 `/etc/shisa`、`/var/lib/shisa-folders`、`shisa-lock` 账号和用户状态。请仅在停止服务且确认已无覆盖挂载后删除 `/var/lib/shisa-folders`（异常停止后仍有残留挂载时，见[手动恢复](docs/subsystems/folder-protection.md#manual-recovery)）：
 
 ```sh
 sudo rm -rf /etc/shisa
+sudo rm -rf /var/lib/shisa-folders
 sudo userdel shisa-lock
 rm -rf ~/.config/shisa
 rm -rf ~/.local/state/shisa
 ```
 
-`/etc/shisa` 是 shisad 的 root 策略目录，`shisa-lock` 是 polkit 认证账号。两者都在运行期创建，不归包管理器管，所以卸载后仍然存在。
+`/etc/shisa` 是 shisad 的 root 策略目录，`/var/lib/shisa-folders` 存放文件夹保护登记和覆盖目录，`shisa-lock` 是 polkit 认证账号。三者都在运行期创建，不归包管理器管，所以卸载后仍然存在。
 
 ## 开发
 
