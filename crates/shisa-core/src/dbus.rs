@@ -247,6 +247,10 @@ pub trait Manager {
     /// reused after the desktop changes hands.
     #[zbus(signal)]
     fn settings_locked(&self) -> zbus::Result<()>;
+
+    /// A folder changed state, including after a global or screen lock.
+    #[zbus(signal)]
+    fn folders_changed(&self) -> zbus::Result<()>;
 }
 
 #[cfg(test)]

@@ -881,3 +881,62 @@ test("a restore that KWin delays is retried", () => {
   env.retryTimer.fire();
   assert.equal(minimized, false);
 });
+
+test("Dolphin caption, open, and activation events report DolphinActivity", () => {
+  const captionListeners = [];
+  const classListeners = [];
+  const existing = makeWindow("org.kde.dolphin", "dolphin", 420);
+  existing.captionChanged = { connect: (fn) => captionListeners.push(fn) };
+  const other = makeWindow("org.kde.kate", "kate", 421);
+  const env = boot({ windows: [existing, other] });
+
+  // Existing windows connect captionChanged without firing on boot.
+  assert.equal(methodCalls(env, "DolphinActivity").length, 0);
+  assert.equal(captionListeners.length, 1);
+
+  captionListeners[0]();
+  assert.deepEqual(
+    methodCalls(env, "DolphinActivity").map((call) => call.slice(4, 6)),
+    [["420", "1"]],
+  );
+
+  // Non-Dolphin activation does not report DolphinActivity.
+  for (const handler of env.handlers.activated) handler(other);
+  assert.equal(methodCalls(env, "DolphinActivity").length, 1);
+
+  // A new window that acquires Dolphin's desktopFileName after windowAdded
+  // reports once and starts watching captionChanged.
+  const late = makeWindow("", "", 422);
+  late.desktopFileNameChanged = { connect: (fn) => classListeners.push(fn) };
+  late.captionChanged = { connect: (fn) => captionListeners.push(fn) };
+  env.windows.push(late);
+  for (const handler of env.handlers.added) handler(late);
+  assert.equal(methodCalls(env, "DolphinActivity").length, 1);
+
+  late.desktopFileName = "org.kde.dolphin";
+  for (const fn of classListeners) fn();
+  assert.equal(captionListeners.length, 2);
+  assert.deepEqual(
+    methodCalls(env, "DolphinActivity").map((call) => call.slice(4, 6)),
+    [
+      ["420", "1"],
+      ["422", "2"],
+    ],
+  );
+
+  captionListeners[1]();
+  assert.equal(methodCalls(env, "DolphinActivity").length, 3);
+});
+
+test("a locked Dolphin window does not report DolphinActivity", () => {
+  const captionListeners = [];
+  const dolphin = makeWindow("org.kde.dolphin", "dolphin", 430);
+  dolphin.captionChanged = { connect: (fn) => captionListeners.push(fn) };
+  const env = boot({
+    locked: ["org.kde.dolphin"],
+    windows: [dolphin],
+    journal: { value: "[]" },
+  });
+  captionListeners[0]();
+  assert.equal(methodCalls(env, "DolphinActivity").length, 0);
+});

@@ -113,7 +113,7 @@ shisa folder lock "$HOME/Videos/Private"
 shisa folder unprotect "$HOME/Videos/Private"
 ```
 
-Protecting a folder locks it immediately. Protect, unlock and unprotect each require the app-lock password. Unlock keeps the registration. Unprotect removes it and leaves the files in place. `shisa lock` locks all registered folders. A screen lock also locks them when **Revoke authorization on screen lock** is enabled. An app's grace period has no effect on folders.
+Protecting a folder locks it immediately. Protect, unlock and unprotect each require the app-lock password. Unlock keeps the registration. Unprotect removes it and leaves the files in place. Opening a locked folder directly in Dolphin (such as double-clicking it) prompts for authentication and refreshes the view once unlocked, in addition to the right-click **Shisa** menu, Shisa Settings, and the CLI. `shisa lock` locks all registered folders. A screen lock also locks them when **Revoke authorization on screen lock** is enabled. An app's grace period has no effect on folders.
 
 Shisa covers the path with a bind mount without reading or encrypting the files. Open files, cached previews and apps in an existing private mount namespace may retain access. Check **Folder protection** or `shisa folder list` before handing over the desktop. The tray ring reports app and window state only. If a path is unavailable, restore the original folder and retry the lock, or remove its registration before protecting a replacement.
 

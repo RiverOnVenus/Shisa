@@ -1,6 +1,6 @@
 use super::{
-    TrayCell, TrayState, daemon_reads, lock_report, media, notifications, publish_ticket_state,
-    read_refusals, resolve_app_names, sync_refusals, ticketed_counts, window,
+    TrayCell, TrayState, daemon_reads, folders, lock_report, media, notifications,
+    publish_ticket_state, read_refusals, resolve_app_names, sync_refusals, ticketed_counts, window,
 };
 use crate::window::{NoReport, SharedBackend, WindowReport};
 use ksni::blocking::Handle;
@@ -48,6 +48,7 @@ impl RefreshQueue {
                     |read, protected, allowed| {
                         media::publish(read, protected, allowed);
                         notifications::sync(read, protected, allowed, &manager);
+                        folders::sync_folders();
                     },
                 );
             }
