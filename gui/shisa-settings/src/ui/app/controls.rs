@@ -2,6 +2,15 @@ use super::*;
 
 pub(super) fn label(text: String, color: Hsla) -> Div {
     div()
+        .font_weight(FontWeight::NORMAL)
+        .text_color(color)
+        .child(text)
+}
+
+pub(super) fn strong_label(text: String, color: Hsla) -> Div {
+    div()
+        .text_size(TEXT_LG)
+        .line_height(px(20.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(text)
@@ -9,7 +18,7 @@ pub(super) fn label(text: String, color: Hsla) -> Div {
 
 pub(super) fn sub(text: String, color: Hsla) -> Div {
     div()
-        .mt(px(1.0))
+        .mt(px(3.0))
         .text_size(TEXT_SM)
         .line_height(px(17.0))
         .text_color(color)
@@ -183,6 +192,7 @@ impl SettingsView {
     ) -> Div {
         let colors = palette(cx);
         group(false)
+            .font_features(tabular_nums())
             .child(shisa_input(state, TEXT_SM, false, colors, window, cx).w(px(76.0)))
             .child(
                 div()
@@ -235,6 +245,7 @@ impl SettingsView {
                 Some((!custom).then_some(seconds)),
                 pending_option,
                 self.busy,
+                false,
                 false,
                 false,
                 colors,

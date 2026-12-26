@@ -3,14 +3,134 @@
 //! Mirrors the exact light and dark tokens from the original `app.css`.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, BoxShadow, Global, Hsla, Pixels, Rgba, Window, hsla, point, px, rgb};
+use gpui_kit::{
+    App, BoxShadow, Font, FontFallbacks, FontFeatures, Global, Hsla, Pixels, Rgba, SharedString,
+    Window, font, hsla, point, px, rgb,
+};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const TEXT_XS: Pixels = px(11.0);
 pub const TEXT_SM: Pixels = px(12.0);
 pub const TEXT_MD: Pixels = px(13.0);
 pub const TEXT_LG: Pixels = px(14.0);
+pub const TEXT_XL: Pixels = px(16.0);
+pub const LINE_XL: Pixels = px(22.0);
+pub const TEXT_TITLE: Pixels = px(18.0);
+pub const LINE_TITLE: Pixels = px(24.0);
 
 pub const MONO_FONT: &str = "Noto Sans Mono CJK SC";
+const DEFAULT_SANS_FONT: &str = "Noto Sans CJK SC";
+const MISSING_FONT_SENTINEL: &str = "shisa-font-that-does-not-exist";
+
+const SANS_CANDIDATES: &[&str] = &[
+    "Inter",
+    "Adwaita Sans",
+    "Noto Sans",
+    "Liberation Sans",
+    "DejaVu Sans",
+];
+
+const MONO_CANDIDATES: &[&str] = &[
+    "JetBrains Mono",
+    "JetBrainsMono Nerd Font",
+    "Adwaita Mono",
+    "Noto Sans Mono",
+    "Noto Sans Mono CJK SC",
+    "Liberation Mono",
+    "DejaVu Sans Mono",
+];
+
+#[derive(Debug, Clone)]
+pub struct ShisaFonts {
+    pub sans: SharedString,
+    pub mono: SharedString,
+    pub sans_fallbacks: FontFallbacks,
+    pub mono_fallbacks: FontFallbacks,
+}
+
+impl Global for ShisaFonts {}
+
+impl Default for ShisaFonts {
+    fn default() -> Self {
+        Self {
+            sans: DEFAULT_SANS_FONT.into(),
+            mono: MONO_FONT.into(),
+            sans_fallbacks: sans_fallbacks(),
+            mono_fallbacks: mono_fallbacks(),
+        }
+    }
+}
+
+fn sans_fallbacks() -> FontFallbacks {
+    static FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
+        FontFallbacks::from_fonts(vec![
+            "Noto Sans CJK SC".into(),
+            "Noto Sans CJK TC".into(),
+            "Source Han Sans SC".into(),
+            "WenQuanYi Micro Hei".into(),
+            "Noto Sans".into(),
+        ])
+    });
+    FALLBACKS.clone()
+}
+
+fn mono_fallbacks() -> FontFallbacks {
+    static FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
+        FontFallbacks::from_fonts(vec![
+            "Noto Sans Mono CJK SC".into(),
+            "Noto Sans CJK SC".into(),
+            "Noto Sans Mono".into(),
+        ])
+    });
+    FALLBACKS.clone()
+}
+
+fn pick_installed(cx: &App, candidates: &[&'static str], default: &'static str) -> SharedString {
+    let text_system = cx.text_system();
+    let missing = text_system.resolve_font(&font(MISSING_FONT_SENTINEL));
+    for &candidate in candidates {
+        if text_system.resolve_font(&font(candidate)) != missing {
+            return candidate.into();
+        }
+    }
+    default.into()
+}
+
+fn resolve_fonts(cx: &App) -> ShisaFonts {
+    static RESOLVED: OnceLock<ShisaFonts> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| ShisaFonts {
+            sans: pick_installed(cx, SANS_CANDIDATES, DEFAULT_SANS_FONT),
+            mono: pick_installed(cx, MONO_CANDIDATES, MONO_FONT),
+            sans_fallbacks: sans_fallbacks(),
+            mono_fallbacks: mono_fallbacks(),
+        })
+        .clone()
+}
+
+pub fn fonts(cx: &App) -> ShisaFonts {
+    cx.try_global::<ShisaFonts>().cloned().unwrap_or_default()
+}
+
+pub fn ui_font(cx: &App) -> Font {
+    let f = fonts(cx);
+    let mut base = font(f.sans);
+    base.fallbacks = Some(f.sans_fallbacks);
+    base
+}
+
+pub fn mono_font(cx: &App) -> Font {
+    let f = fonts(cx);
+    let mut base = font(f.mono);
+    base.fallbacks = Some(f.mono_fallbacks);
+    base
+}
+
+pub fn tabular_nums() -> FontFeatures {
+    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
+        LazyLock::new(|| Arc::new(vec![("tnum".into(), 1)]));
+    FontFeatures(TNUM.clone())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShisaPalette {
@@ -275,7 +395,9 @@ pub fn palette(cx: &App) -> ShisaPalette {
 /// built-in `Theme` so `Input`, `Tooltip`, and `WindowBorder` match seamlessly.
 pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     let p = ShisaPalette::for_mode(dark);
+    let resolved_fonts = resolve_fonts(cx);
     cx.set_global(p);
+    cx.set_global(resolved_fonts.clone());
 
     let mode = if dark {
         ThemeMode::Dark
@@ -285,7 +407,8 @@ pub fn apply_theme(dark: bool, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(mode, window, cx);
 
     let theme = Theme::global_mut(cx);
-    theme.font_family = "Noto Sans CJK SC".into();
+    theme.font_family = resolved_fonts.sans;
+    theme.mono_font_family = resolved_fonts.mono;
     theme.radius = px(0.0);
     theme.window_radius = px(0.0);
     theme.colors.background = p.bg;

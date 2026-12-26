@@ -205,6 +205,8 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         }
 
         "general.grace.name" => "默认免密时长",
+        "general.section.auth" => "认证策略",
+        "extensions.section.privacy" => "隐私清理",
         "general.clear.name" => "锁屏时收回认证",
         "general.clear.note" => "同时隐藏受保护窗口并锁定已登记的文件夹。",
         "general.clipboard.name" => "锁定时清理剪贴板",
@@ -273,6 +275,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "app.unlockNow" => "现在认证",
         "app.failure" => "最近一次启动失败",
         "app.protect.name" => "启动时要求认证",
+        "app.section.policy" => "保护策略",
         "app.protect.nopath" => "没有可拦截的启动入口，无法开启保护。",
         "app.inactive.count" => "{count} 条保护路径未生效，启动拦截不完整。",
         "app.grace.name" => "免密时长",
@@ -516,6 +519,8 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         }
 
         "general.grace.name" => "Default grace period",
+        "general.section.auth" => "Authentication",
+        "extensions.section.privacy" => "Privacy",
         "general.clear.name" => "Revoke authorization on screen lock",
         "general.clear.note" => "Also hide protected windows and lock registered folders.",
         "general.clipboard.name" => "Clear clipboard on lock",
@@ -592,6 +597,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "app.unlockNow" => "Authenticate now",
         "app.failure" => "Last launch failed",
         "app.protect.name" => "Require authentication before launch",
+        "app.section.policy" => "Protection policy",
         "app.protect.nopath" => "No launch entry can be gated, so protection cannot be turned on.",
         "app.inactive.count" => {
             "{count} protected path does not take effect, so launch gating is incomplete.|{count} protected paths do not take effect, so launch gating is incomplete."

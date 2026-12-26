@@ -1,4 +1,4 @@
-use super::controls::{column, group, label, sub};
+use super::controls::{column, group, label, strong_label, sub};
 use super::*;
 
 impl SettingsView {
@@ -42,21 +42,17 @@ impl SettingsView {
         }
     }
 
-    fn protection_rows(
-        &self,
-        mut card: Div,
-        narrow: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn protection_section(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
         let config = &self.config;
-        card = card.child(
-            prefrow(true, narrow || self.custom_grace, colors)
-                .child(column().child(label(t(lang, "app.grace.name"), colors.fg)))
-                .child(self.grace_picker(false, narrow, window, cx)),
-        );
+        let mut section = section_block(false, colors)
+            .child(section_heading(t(lang, "app.section.policy"), colors))
+            .child(
+                setting_row(narrow || self.custom_grace)
+                    .child(column().child(label(t(lang, "app.grace.name"), colors.fg)))
+                    .child(self.grace_picker(false, narrow, window, cx)),
+            );
         let relock_keys: &[&str] = if config.grace == 0 {
             &["app.relock.authOnly"]
         } else {
@@ -75,43 +71,46 @@ impl SettingsView {
                 PendingControl::Relock(value) => Some((value, pending)),
                 _ => None,
             });
-        card = card.child(
-            prefrow(true, narrow, colors)
-                .child(column().child(relock))
-                .child(
-                    group(narrow)
-                        .child(segmented_control(
-                            "relock",
-                            relock_presets(lang),
-                            Some(config.relock),
-                            relock_pending.map(|(value, _)| value),
-                            self.busy,
-                            false,
-                            false,
-                            colors,
-                            cx.listener(|view, value, window, cx| {
-                                if *value != view.config.relock {
-                                    view.change(Change::Relock(*value), window, cx)
-                                }
-                            }),
-                        ))
-                        .when(!is_relock_preset(config.relock), |row| {
-                            row.child(sub(
+        section = section.child(
+            setting_row(narrow).child(column().child(relock)).child(
+                group(narrow)
+                    .child(segmented_control(
+                        "relock",
+                        relock_presets(lang),
+                        Some(config.relock),
+                        relock_pending.map(|(value, _)| value),
+                        self.busy,
+                        false,
+                        false,
+                        false,
+                        colors,
+                        cx.listener(|view, value, window, cx| {
+                            if *value != view.config.relock {
+                                view.change(Change::Relock(*value), window, cx)
+                            }
+                        }),
+                    ))
+                    .when(!is_relock_preset(config.relock), |row| {
+                        row.child(
+                            sub(
                                 format!("{} {}", config.relock, t(lang, "common.seconds")),
                                 colors.muted,
-                            ))
-                        })
-                        .when_some(relock_pending, |row, (_, pending)| {
-                            row.child(inline_progress(
-                                "saving-indicator",
-                                self.pending_status(pending),
-                                colors,
-                            ))
-                        }),
-                ),
+                            )
+                            .mt(px(0.0))
+                            .font_features(tabular_nums()),
+                        )
+                    })
+                    .when_some(relock_pending, |row, (_, pending)| {
+                        row.child(inline_progress(
+                            "saving-indicator",
+                            self.pending_status(pending),
+                            colors,
+                        ))
+                    }),
+            ),
         );
         let Some(settings) = &config.notifications else {
-            return card;
+            return section;
         };
         let mode = settings.mode;
         let note = if mode == NotificationMode::Always {
@@ -145,8 +144,8 @@ impl SettingsView {
                 t(lang, "app.notifications.mode.always"),
             ),
         ];
-        card = card.child(
-            prefrow(true, narrow, colors)
+        section.child(
+            setting_row(narrow)
                 .child(column().child(name).when(!settings.recognized, |col| {
                     col.child(sub(t(lang, "app.notifications.unconfirmed"), colors.amber))
                 }))
@@ -158,6 +157,7 @@ impl SettingsView {
                             Some(mode),
                             notifications_pending.map(|(value, _)| value),
                             self.busy,
+                            false,
                             false,
                             false,
                             colors,
@@ -175,25 +175,25 @@ impl SettingsView {
                             ))
                         }),
                 ),
-        );
-        card
+        )
     }
 
     fn coverage(&self, app: &AppEntry, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
         let protected = self.config.protected;
-        let mut rows = div().flex().flex_col();
+        let mono = mono_font(cx);
+        let mut rows = disclosure_body(colors);
         rows = rows.child(
-            prefrow(true, narrow, colors).child(
+            setting_row(narrow).child(
                 column()
                     .child(label(t(lang, "app.id.name"), colors.fg))
                     .child(
                         div()
                             .id("coverage-app-id")
                             .test_support()
-                            .mt(px(1.0))
-                            .font_family(MONO_FONT)
+                            .mt(px(3.0))
+                            .font(mono.clone())
                             .text_size(TEXT_XS)
                             .text_color(colors.muted)
                             .child(app.id.clone()),
@@ -210,12 +210,12 @@ impl SettingsView {
                     });
             rows = rows
                 .child(
-                    prefrow(true, narrow, colors)
-                        .child(t(lang, "app.customRelock"))
+                    setting_row(narrow)
+                        .child(column().child(label(t(lang, "app.customRelock"), colors.fg)))
                         .child(self.number(&self.relock, "common.seconds", window, cx)),
                 )
                 .child(
-                    prefrow(true, narrow, colors)
+                    setting_row(narrow)
                         .child(
                             column().child(
                                 div()
@@ -236,6 +236,7 @@ impl SettingsView {
                                     Some(self.config.autostart),
                                     autostart_pending.map(|(value, _)| value),
                                     self.busy,
+                                    false,
                                     false,
                                     false,
                                     colors,
@@ -266,7 +267,7 @@ impl SettingsView {
             for path in resolved {
                 paths = paths.child(
                     sub(path.clone(), colors.muted)
-                        .font_family(MONO_FONT)
+                        .font(mono.clone())
                         .text_size(TEXT_XS),
                 )
             }
@@ -274,7 +275,7 @@ impl SettingsView {
         for note in &self.notes {
             paths = paths.child(sub(note.clone(), colors.red))
         }
-        rows = rows.child(prefrow(true, narrow, colors).child(paths).when_some(
+        rows = rows.child(setting_row(narrow).child(paths).when_some(
             paths_pending,
             |row, pending| {
                 row.child(inline_progress(
@@ -292,13 +293,16 @@ impl SettingsView {
             let keep = app.paths.len() <= 1;
             let remove = path.clone();
             rows = rows.child(
-                prefrow(true, false, colors)
+                setting_row(false)
+                    .min_h(px(36.0))
+                    .py(px(5.0))
                     .child(
                         column()
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(TEXT_SM)
+                                    .font(mono.clone())
+                                    .text_size(TEXT_XS)
+                                    .line_height(px(16.0))
                                     .child(path.clone()),
                             )
                             .when(inactive, |col| {
@@ -328,7 +332,7 @@ impl SettingsView {
             );
         }
         rows.child(
-            prefrow(true, false, colors)
+            setting_row(false)
                 .child(
                     column()
                         .when(app.paths.is_empty(), |col| {
@@ -349,16 +353,25 @@ impl SettingsView {
     pub(super) fn detail_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let lang = self.lang;
         let colors = palette(cx);
-        let mut page = self.critical_notices(div().flex().flex_col().pt(px(4.0)).gap(px(14.0)), cx);
+        let mut page = self.critical_notices(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(if narrow { 12.0 } else { 20.0 })),
+            cx,
+        );
         if self.apps_ready && !self.apps.is_empty() && !self.has_protected_apps() {
             page = page.child(
-                card_list(colors).child(
+                master_box(colors).child(
                     prefrow(false, narrow, colors)
                         .id("onboarding-card")
                         .test_support()
                         .child(
                             column()
-                                .child(label(t(lang, "onboarding.noProtected.title"), colors.fg))
+                                .child(strong_label(
+                                    t(lang, "onboarding.noProtected.title"),
+                                    colors.fg,
+                                ))
                                 .child(sub(t(lang, "onboarding.noProtected.sub"), colors.muted)),
                         )
                         .child(
@@ -401,11 +414,14 @@ impl SettingsView {
                 reason_text(&row.kind, lang)
             );
             page = page.child(
-                card_list(colors).child(
+                master_box(colors).child(
                     prefrow(false, narrow, colors).child(
                         column()
-                            .child(label(t(lang, "app.failure"), colors.fg))
-                            .child(sub(detail, colors.muted)),
+                            .child(
+                                label(t(lang, "app.failure"), colors.fg)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
+                            .child(sub(detail, colors.muted).font_features(tabular_nums())),
                     ),
                 ),
             );
@@ -418,11 +434,14 @@ impl SettingsView {
         let protect_pending = self
             .pending_for_app()
             .filter(|pending| matches!(pending.control, PendingControl::Protect(_)));
-        let mut card = card_list(colors).child(
+        let master = master_box(colors).child(
             prefrow(false, narrow, colors)
+                .min_h(px(if narrow { 42.0 } else { 48.0 }))
+                .py(px(if narrow { 8.0 } else { 12.0 }))
+                .px(px(16.0))
                 .child(
                     column()
-                        .child(label(t(lang, "app.protect.name"), colors.fg))
+                        .child(strong_label(t(lang, "app.protect.name"), colors.fg))
                         .when(blocked, |col| {
                             col.child(sub(t(lang, "app.protect.nopath"), colors.amber))
                         }),
@@ -449,12 +468,15 @@ impl SettingsView {
                         )),
                 ),
         );
+        page = page.child(master);
         if protected {
-            card = self.protection_rows(card, narrow, window, cx);
+            page = page.child(self.protection_section(narrow, window, cx));
         }
-        let toggle = prefrow(true, false, colors)
+        let toggle = setting_row(false)
             .id("advanced")
             .test_support()
+            .px(px(8.0))
+            .mx(px(-8.0))
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
@@ -465,17 +487,20 @@ impl SettingsView {
                 view.reveal_advanced = view.advanced;
                 cx.notify();
             }))
-            .child(label(
-                t(
-                    lang,
-                    if protected {
-                        "app.advanced"
-                    } else {
-                        "app.coverage.name"
-                    },
-                ),
-                colors.fg,
-            ))
+            .child(
+                label(
+                    t(
+                        lang,
+                        if protected {
+                            "app.advanced"
+                        } else {
+                            "app.coverage.name"
+                        },
+                    ),
+                    colors.fg,
+                )
+                .font_weight(FontWeight::MEDIUM),
+            )
             .child(
                 svg()
                     .path(ICON_CHEVRON_DOWN)
@@ -487,29 +512,36 @@ impl SettingsView {
                     }),
             );
         let weak = cx.entity().downgrade();
-        page.child(card.child(toggle).when(self.advanced, |card| {
-            card.child(
-                self.coverage(app, narrow, window, cx)
-                    .on_children_prepainted(
-                        move |bounds: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
-                            let _ = weak.update(cx, |view, cx| {
-                                if !view.reveal_advanced {
-                                    return;
-                                }
-                                view.reveal_advanced = false;
-                                if let Some(first) = bounds.first() {
-                                    let visible_bottom = window.viewport_size().height - px(16.0);
-                                    if first.bottom() > visible_bottom {
-                                        let mut offset = view.scroll.offset();
-                                        offset.y -= first.bottom() - visible_bottom;
-                                        view.scroll.set_offset(offset);
-                                        cx.notify();
+        let advanced_section = section_block(protected, colors)
+            .when(protected, |s| s.pt(px(12.0)))
+            .child(toggle)
+            .when(self.advanced, |section| {
+                section.child(
+                    self.coverage(app, narrow, window, cx)
+                        .on_children_prepainted(
+                            move |bounds: Vec<Bounds<Pixels>>,
+                                  window: &mut Window,
+                                  cx: &mut App| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    if !view.reveal_advanced {
+                                        return;
                                     }
-                                }
-                            });
-                        },
-                    ),
-            )
-        }))
+                                    view.reveal_advanced = false;
+                                    if let Some(first) = bounds.first() {
+                                        let visible_bottom =
+                                            window.viewport_size().height - px(16.0);
+                                        if first.bottom() > visible_bottom {
+                                            let mut offset = view.scroll.offset();
+                                            offset.y -= first.bottom() - visible_bottom;
+                                            view.scroll.set_offset(offset);
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            },
+                        ),
+                )
+            });
+        page.child(advanced_section)
     }
 }
