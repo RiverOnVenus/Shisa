@@ -5,13 +5,8 @@ MimeType=inode/directory;
 X-KDE-Submenu=Shisa
 X-KDE-RequiredNumberOfUrls=1
 X-KDE-Protocol=file
-Icon=shisa
-Actions=protect;lock;unlock;unprotect;
-
-[Desktop Action protect]
-Name=Protect and lock folder
-Name[zh_CN]=保护并锁定文件夹
-Exec=shisa folder --notify protect %f
+Icon=io.github.RiverOnVenus.Shisa
+Actions=lock;unlock;unprotect;
 
 [Desktop Action lock]
 Name=Lock folder

@@ -33,7 +33,7 @@ When the user opens a locked folder in Dolphin (for example by double-clicking i
 - **Cancelled or refused:** if Dolphin is still displaying the locked folder and its `go_back` action is enabled, the watcher navigates back to the previous directory. Otherwise the open view stays suppressed until Dolphin navigates away, preventing repeated prompts.
 - **Already open on lock:** folders that were already open in a Dolphin window when locked or when `shisa-agent` started are marked seen and do not prompt until Dolphin leaves and re-enters the folder.
 
-The Dolphin context menu (`shisa-folder.servicemenu`), Shisa Settings, and `shisa folder unlock` remain available for explicit unlocking or for file dialogs outside Dolphin.
+The Dolphin context menu (`shisa-folder.servicemenu`, with Lock folder, Unlock folder, and Remove folder protection), Shisa Settings, and `shisa folder unlock` remain available for explicit unlocking or for file dialogs outside Dolphin. `shisa folder lock` protects an unregistered folder first.
 
 ## Service lifetime
 

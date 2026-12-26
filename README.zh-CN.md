@@ -113,7 +113,7 @@ shisa folder lock "$HOME/Videos/Private"
 shisa folder unprotect "$HOME/Videos/Private"
 ```
 
-添加后立即锁定。添加、解锁和取消保护每次都需要应用锁密码。解锁会保留登记，取消保护会移除登记并保留原文件。除右键「Shisa」菜单、设置窗口和命令行外，在 Dolphin 中直接打开（如双击）已锁定的文件夹也会弹出认证框，认证通过后自动刷新显示内容。`shisa lock` 会锁定全部已登记的文件夹。开启「锁屏时收回认证」后，锁屏也会锁定这些文件夹。应用的免密时长对文件夹无效。
+添加后立即锁定。添加、解锁和取消保护每次都需要应用锁密码。锁定尚未保护的文件夹会先用同样的认证完成添加。解锁会保留登记，取消保护会移除登记并保留原文件。除右键「Shisa」菜单（锁定文件夹、解锁文件夹、取消文件夹保护）、设置窗口和命令行外，在 Dolphin 中直接打开（如双击）已锁定的文件夹也会弹出认证框，认证通过后自动刷新显示内容。`shisa lock` 会锁定全部已登记的文件夹。开启「锁屏时收回认证」后，锁屏也会锁定这些文件夹。应用的免密时长对文件夹无效。
 
 Shisa 通过绑定挂载覆盖原路径，锁定时无需读取或加密文件。已打开的文件和缓存的预览仍可能可见，使用独立私有挂载命名空间的应用也可能保留访问权限。托盘圆环只显示应用和窗口状态。借出桌面前，可在「文件夹保护」或 `shisa folder list` 中检查锁定状态。路径不可用时，恢复原目录后重试锁定。若要保护替换后的目录，先取消原登记，再重新添加。
 
@@ -144,7 +144,7 @@ Shisa 通过绑定挂载覆盖原路径，锁定时无需读取或加密文件�
   shisa unprotect <app-id> 取消保护
   shisa resolve <app-id>   查看 desktop 文件解析出的启动入口
   shisa folder list        查看文件夹保护状态
-  shisa folder protect|lock|unlock|unprotect <路径>  保护、锁定、解锁或取消保护
+  shisa folder protect|lock|unlock|unprotect <路径>  保护、锁定、解锁或取消保护，锁定未登记的文件夹会先保护
 
 app-id 是 desktop 文件名去掉 .desktop，例如 org.kde.dolphin。
 用 shisa status 或设置窗口查看受保护的应用。
