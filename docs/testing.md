@@ -57,6 +57,14 @@ notify-send -h string:desktop-entry:com.tencent.wechat -a WeChat -t 0 "标题" "
 
 The log keeps the results that the matrix cannot show, grouped by the build that produced them. Each run's details live here, and the subsystem references carry only the resulting state.
 
+### 2026-12-26 — 0.1.17 release
+
+- Tag `v0.1.17` points to `f77fcd1`. [Packages workflow run 51961676228](https://github.com/RiverOnVenus/Shisa/actions/runs/51961676228) passed all five jobs: kwin, arch, fedora, debian, and upload.
+- The release attached `shisa-0.1.17-1-x86_64.pkg.tar.zst` (sha256 `2b664150171ddabb6f8f36c6efdd24be9d18e9f285e14ea1cea856a4a48386a6`), `shisa-0.1.17-1.x86_64.rpm` (`e7d97fad5f756a04ab624e9789e5bd7cf8393821c00a165ce61b7be77ba9a42f`), `shisa_0.1.17-1_amd64.deb` (`61e92be8c4c6cd4c989a095122426fa780a0f7a7b659225a073eadfc187a68d3`), `SHA256SUMS` (`c7f337783921418e00691c965da02de2a63736d2823eeaa631723b225922294d`), and `shisa-0.1.17.tar.gz` (`948be5d7d5599dd4cea568e1a2f47b98626e0a5cf7a32151841d24b76343ac56`).
+- All three packages passed `sha256sum -c SHA256SUMS`, and the downloaded source archive matched the PKGBUILD checksum and the local copy byte for byte.
+- The generated notes list pull requests #124 to #127 and exclude release pull request #128.
+- Not run: a local `makepkg` build or install of 0.1.17, live KDE window, tray, and settings checks on 0.1.17, the Fedora and Debian live package checks, `tests/auth.sh`, `tests/settings.sh`, and `tests/gate.sh`. The AUR update was skipped and remains at 0.1.16-1.
+
 ### 2026-12-25 — Live Plasma 6.8.4 Wayland checks on the `0.1.16-1.1` worktree package
 
 - Installed the local worktree Arch package `shisa-0.1.16-1.1-x86_64.pkg.tar.zst` (sha256 `53839d1c910fc049f3b7eb2eb1f8891982646c35d952eb2fa14c29fef635c35c`) over `0.1.15-1.1` on Arch Linux (`kwin 6.8.4`, `plasma-workspace 6.8.4-1`, `pipewire 1:1.6.12-1`). `pacman -Qkk shisa` reported 83 total files and 0 altered files. `shisad.service`, `shisa-folders.service`, and `shisa-agent.service` all ran active both immediately after restart and after a full host reboot (`uptime -s` 2026-12-25 23:29:52), and `shisa doctor` reported `shisad 0.1.16` with 4 protected apps, 4 effective paths, app-lock password set, `shisa-agent` running, and `kwriteconfig6` available.
