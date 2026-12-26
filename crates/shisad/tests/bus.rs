@@ -1101,6 +1101,22 @@ fn global_lock_uses_isolated_folder_service_only_when_registered() {
         writeln!(stream, "ok").unwrap();
     });
     assert!(manager.has_folders().unwrap());
+    manager.register_agent().unwrap();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let watch_conn = conn.clone();
+    let watcher = std::thread::spawn(move || {
+        let manager = ManagerProxyBlocking::new(&watch_conn).unwrap();
+        let mut signals = manager.receive_folders_changed().unwrap();
+        let _ = seen_tx.send(signals.next().is_some());
+    });
+    // Give the match rule time to reach the bus before the single lock.
+    std::thread::sleep(Duration::from_millis(200));
     manager.lock("").unwrap();
     server.join().unwrap();
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(3)),
+        Ok(true),
+        "global lock must notify the registered agent after locking folders"
+    );
+    watcher.join().unwrap();
 }

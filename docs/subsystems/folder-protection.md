@@ -21,9 +21,19 @@ Each slot has its own root-owned, mode-000 directory. The helper bind mounts it 
 
 ## Lock triggers and failures
 
-`Lock("")` revokes app access and requests a lock of every registered folder for the caller. A screen lock triggers folder locking when all graphical sessions for the user are locked and `clear_on_lock` is enabled. An app-specific lock, focus loss or ticket expiry leaves folders alone. Unlocking the screen leaves the folders locked.
+`Lock("")` revokes app access and requests a lock of every registered folder for the caller. A screen lock triggers folder locking when all graphical sessions for the user are locked and `clear_on_lock` is enabled. Both bulk locks emit `FoldersChanged` to the user's session agent after running the helper. An app-specific lock, focus loss or ticket expiry leaves folders alone. Unlocking the screen leaves the folders locked.
 
 `ListFolders` reports the observed state of each path. A registered folder can be `unlocked` if the initial mount failed. `unavailable` means the helper could not verify the path, identity or mount. A batch lock continues after an individual failure and reports an error without rolling back successful locks. Inspect `shisa folder list` before handing over the desktop.
+
+## Opening a locked folder in Dolphin
+
+When the user opens a locked folder in Dolphin (for example by double-clicking it in a directory view, activating it in Places, or opening it from Plasma Desktop Folder View), the [session agent folder watcher](../../crates/shisa-agent/src/folders.rs) observes the navigation through Dolphin's session D-Bus interface (`org.kde.dolphin.MainWindow.isUrlOpen`) and wakes immediately on KWin Dolphin window events (`DolphinActivity` in [`gate-script.js`](../../crates/shisa-agent/src/gate-script.js)). It calls `Folder("unlock", path)` on `shisad`, which presents the desktop polkit prompt for `folder-unlock`.
+
+- **Approved:** `shisad` detaches the cover mount and the watcher focuses the folder's view with `openDirectories` and reloads it with `actions/view_redisplay`.
+- **Cancelled or refused:** if Dolphin is still displaying the locked folder and its `go_back` action is enabled, the watcher navigates back to the previous directory. Otherwise the open view stays suppressed until Dolphin navigates away, preventing repeated prompts.
+- **Already open on lock:** folders that were already open in a Dolphin window when locked or when `shisa-agent` started are marked seen and do not prompt until Dolphin leaves and re-enters the folder.
+
+The Dolphin context menu (`shisa-folder.servicemenu`, with Lock folder, Unlock folder, and Remove folder protection), Shisa Settings, and `shisa folder unlock` remain available for explicit unlocking or for file dialogs outside Dolphin. `shisa folder lock` protects an unregistered folder first.
 
 ## Service lifetime
 
@@ -60,4 +70,4 @@ File contents remain unencrypted. Existing file or directory descriptors, altern
 
 ## Verification
 
-[Registry tests](../../crates/shisad/src/folders/registry/tests.rs) cover overlaps, replacement, restart and partial failures. `folder_authentication_cannot_commit_after_a_lock` checks revocation on a private D-Bus. `folder_controls_refresh_after_each_change` uses a mock settings backend. The [isolated mount test](../testing.md#isolated-folder-mounts) exercises the helper with the real kernel. See the [verification log](../testing.md#verification-log) for integration gaps.
+[Registry tests](../../crates/shisad/src/folders/registry/tests.rs) cover overlaps, replacement, restart and partial failures. `folder_authentication_cannot_commit_after_a_lock` and `global_lock_uses_isolated_folder_service_only_when_registered` check revocation and `FoldersChanged` delivery on a private D-Bus. [Dolphin watcher tests](../../crates/shisa-agent/src/folders.rs) and [KWin script tests](../../crates/shisa-agent/tests/gate_script.test.mjs) cover double-click prompting, refresh, back-navigation on cancel, and suppression of folders already open at lock time. `folder_controls_refresh_after_each_change` uses a mock settings backend. The [isolated mount test](../testing.md#isolated-folder-mounts) exercises the helper with the real kernel. See the [verification log](../testing.md#verification-log) for integration gaps.

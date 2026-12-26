@@ -34,6 +34,7 @@ use zbus::message::Type;
 
 mod actions;
 mod clipboard;
+mod folders;
 mod media;
 mod notifications;
 mod portable;
@@ -739,6 +740,7 @@ fn main() -> std::process::ExitCode {
     let session = window::start(&backend, tracker.clone(), bus_actions, trusted_actions);
     if session.is_some() {
         media::start();
+        folders::start(faillock_notifier.clone());
         thread::Builder::new()
             .name("settings-prewarm".into())
             .spawn(prewarm_settings)
@@ -935,10 +937,12 @@ fn signal_loop(
             continue;
         };
         if member == "FoldersChanged" {
+            folders::sync_folders();
             refresh.request(false);
         }
         if member == "GlobalLocked" {
             queued.lock().unwrap().invalidate_restores();
+            folders::sync_folders();
             refresh.request(false);
             let Ok(manager) = ManagerProxyBlocking::new(conn) else {
                 continue;

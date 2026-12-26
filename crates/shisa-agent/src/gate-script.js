@@ -469,13 +469,57 @@ function reconcile(foreground) {
   reportHiddenWindows();
   reportMediaWindows(windows);
 }
+const dolphinWatched = new Set();
+let dolphinSequence = 0;
+
+function isDolphin(w) {
+  return Boolean(
+    w &&
+      (w.desktopFileName === "org.kde.dolphin" ||
+        w.resourceClass === "org.kde.dolphin" ||
+        w.resourceClass === "dolphin"),
+  );
+}
+
+function reportDolphin(w) {
+  if (!isDolphin(w) || !Number.isSafeInteger(w.pid) || w.pid <= 0) return;
+  if (locked(w)) return;
+  callDBus(
+    SERVICE,
+    PATH,
+    IFACE,
+    "DolphinActivity",
+    String(w.pid),
+    String(++dolphinSequence),
+    function () {},
+  );
+}
+
+function watchDolphinCaption(w) {
+  if (!isDolphin(w)) return;
+  const id = String(w.internalId);
+  if (dolphinWatched.has(id)) return;
+  dolphinWatched.add(id);
+  const signal = w.captionChanged;
+  try {
+    if (signal && typeof signal.connect === "function")
+      signal.connect(() => reportDolphin(w));
+  } catch (error) {
+    // KWin may expose caption without a connectable change signal.
+  }
+}
+
 function watchIdentity(w) {
   // A dialog can acquire its parent or app id after windowAdded. Its own
   // children inherit that change as well. KWin exposes these as properties
   // whose changed signal may be absent or not connectable, so check the
   // signal before using it. `hiddenChanged` also covers a window that the
   // app hides without destroying it, which the close report needs to see.
+  watchDolphinCaption(w);
   const changed = () => {
+    const wasWatched = dolphinWatched.has(String(w.internalId));
+    watchDolphinCaption(w);
+    if (!wasWatched && isDolphin(w)) reportDolphin(w);
     armRetry();
     reconcile("");
   };
@@ -499,9 +543,13 @@ for (const w of workspace.windowList()) watchIdentity(w);
 workspace.windowAdded.connect(function (w) {
   watchIdentity(w);
   reconcile("");
+  reportDolphin(w);
 });
 if (workspace.windowRemoved)
-  workspace.windowRemoved.connect(() => reconcile(""));
+  workspace.windowRemoved.connect((w) => {
+    if (w) dolphinWatched.delete(String(w.internalId));
+    reconcile("");
+  });
 
 // The app that had focus before the current one. Losing focus starts its
 // relock clock. Gaining it again cancels the clock, so switching back before
@@ -572,8 +620,10 @@ workspace.windowActivated.connect(function (w) {
     }
     return;
   }
-  if (w) syncFocus(w);
-  else armRetry();
+  if (w) {
+    syncFocus(w);
+    reportDolphin(w);
+  } else armRetry();
 });
 
 const retryTimer = new QTimer();

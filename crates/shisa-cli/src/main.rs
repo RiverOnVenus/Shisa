@@ -34,7 +34,7 @@ fn help_lines(language: Language) -> Vec<String> {
             "  shisa unprotect <app-id> 取消保护".into(),
             "  shisa resolve <app-id>   查看 desktop 文件解析出的启动入口".into(),
             "  shisa folder list        查看文件夹保护状态".into(),
-            "  shisa folder protect|lock|unlock|unprotect <路径>  保护、锁定、解锁或取消保护".into(),
+            "  shisa folder protect|lock|unlock|unprotect <路径>  保护、锁定、解锁或取消保护，锁定未登记的文件夹会先保护".into(),
             "".into(),
             "app-id 是 desktop 文件名去掉 .desktop，例如 org.kde.dolphin。".into(),
             "用 shisa status 或设置窗口查看受保护的应用。".into(),
@@ -50,7 +50,7 @@ fn help_lines(language: Language) -> Vec<String> {
             "  shisa unprotect <app-id> stop protecting an app".into(),
             "  shisa resolve <app-id>   show the launch entries a desktop file resolves to".into(),
             "  shisa folder list        show protected folders and their current state".into(),
-            "  shisa folder protect|lock|unlock|unprotect <path>  manage a folder in your home directory or on an owned mount".into(),
+            "  shisa folder protect|lock|unlock|unprotect <path>  protect, lock, unlock, or unprotect; locking a new folder protects it first".into(),
             "".into(),
             "app-id is the desktop file name without .desktop, for example org.kde.dolphin.".into(),
             "Use shisa status or Shisa Settings to see protected apps.".into(),
@@ -602,6 +602,14 @@ fn resolve(app: String, language: Language) -> i32 {
     }
 }
 
+fn folder_action(action: &str, registered: bool) -> &str {
+    if action == "lock" && !registered {
+        "protect"
+    } else {
+        action
+    }
+}
+
 fn folder(action: &str, path: &str, notify: bool, language: Language) -> i32 {
     let result = (|| -> Result<(), String> {
         let manager = manager(language)?;
@@ -630,6 +638,11 @@ fn folder(action: &str, path: &str, notify: bool, language: Language) -> i32 {
             .to_str()
             .ok_or("invalid folder path")?
             .trim_end_matches('/');
+        let rows = manager
+            .list_folders()
+            .map_err(|error| shown(error, language))?;
+        let registered = rows.iter().any(|(entry, _)| entry == path);
+        let action = folder_action(action, registered);
         let _agent = (!notify && action != "lock").then(PtyAgent::start);
         manager
             .folder(action, path)
@@ -824,6 +837,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn locking_an_unregistered_folder_protects_it_first() {
+        assert_eq!(folder_action("lock", false), "protect");
+        assert_eq!(folder_action("lock", true), "lock");
+        assert_eq!(folder_action("protect", true), "protect");
+        assert_eq!(folder_action("unlock", false), "unlock");
+        assert_eq!(folder_action("unprotect", true), "unprotect");
     }
 
     #[test]

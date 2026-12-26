@@ -242,6 +242,26 @@ impl WindowService {
         };
         Ok(self.events.apply(&app_id, event))
     }
+
+    /// KWin observed a Dolphin window open, activate, or change caption.
+    /// The folder watcher checks whether Dolphin navigated into a locked
+    /// folder and prompts to unlock it.
+    async fn dolphin_activity(
+        &self,
+        pid: &str,
+        _sequence: &str,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) {
+        if !self.kwin_owner.matches(conn, &hdr).await {
+            return;
+        }
+        if let Ok(pid) = pid.parse::<u32>()
+            && pid > 0
+        {
+            crate::folders::notify_dolphin(pid);
+        }
+    }
 }
 
 fn action_error(error: &str) -> zbus::fdo::Error {

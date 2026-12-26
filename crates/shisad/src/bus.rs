@@ -57,6 +57,9 @@ pub enum Msg {
     /// windows have to exit so their retained polkit decision expires with
     /// the process (docs/subsystems/authentication.md).
     SettingsLocked { destinations: Vec<String> },
+    /// A bulk folder lock ran (for example on screen lock), so the session
+    /// agent should refresh its locked folder snapshot.
+    FoldersChanged { uid: u32 },
 }
 
 struct Waiter {
@@ -190,8 +193,11 @@ pub fn screen_locked(
         });
     }
     let _ = notify.send(Msg::SettingsLocked { destinations });
-    if lock_directories && let Err(error) = lock_folders(folders, uid) {
-        error!(uid, %error, "could not lock folders on screen lock");
+    if lock_directories && !matches!(folders.registered(uid), Ok(false)) {
+        if let Err(error) = lock_folders(folders, uid) {
+            error!(uid, %error, "could not lock folders on screen lock");
+        }
+        let _ = notify.send(Msg::FoldersChanged { uid });
     }
 }
 
@@ -460,6 +466,20 @@ fn run(
                     ) {
                         debug!("SettingsLocked: {e}");
                     }
+                }
+            }
+            Msg::FoldersChanged { uid } => {
+                let Some(dest) = agents.lock().unwrap().get(&uid).cloned() else {
+                    continue;
+                };
+                if let Err(e) = conn.emit_signal(
+                    Some(dest.as_str()),
+                    OBJECT_PATH,
+                    INTERFACE,
+                    "FoldersChanged",
+                    &(),
+                ) {
+                    debug!("FoldersChanged: {e}");
                 }
             }
         }
@@ -757,9 +777,9 @@ impl ManagerIface {
         {
             debug!("GlobalLocked: {e}");
         }
-        if let Some(agent) = agent {
+        if let Some(agent) = agent.as_deref() {
             for app in cleared {
-                state_changed(conn, &agent, app, false).await;
+                state_changed(conn, agent, app, false).await;
             }
         }
         for dest in destinations {
@@ -778,9 +798,17 @@ impl ManagerIface {
         }
         if global && !matches!(self.folders.registered(uid), Ok(false)) {
             let folders = self.folders.clone();
-            self.blocking(uid, move || lock_folders(&folders, uid))
-                .await?
-                .map_err(zbus::fdo::Error::Failed)?;
+            let result = self
+                .blocking(uid, move || lock_folders(&folders, uid))
+                .await?;
+            if let Some(agent) = agent.as_deref()
+                && let Err(e) = conn
+                    .emit_signal(Some(agent), OBJECT_PATH, INTERFACE, "FoldersChanged", &())
+                    .await
+            {
+                debug!("FoldersChanged: {e}");
+            }
+            result.map_err(zbus::fdo::Error::Failed)?;
         }
         Ok(())
     }
