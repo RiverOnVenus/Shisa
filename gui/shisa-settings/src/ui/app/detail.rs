@@ -96,10 +96,14 @@ impl SettingsView {
                             }),
                         ))
                         .when(!is_relock_preset(config.relock), |row| {
-                            row.child(sub(
-                                format!("{} {}", config.relock, t(lang, "common.seconds")),
-                                colors.muted,
-                            ))
+                            row.child(
+                                sub(
+                                    format!("{} {}", config.relock, t(lang, "common.seconds")),
+                                    colors.muted,
+                                )
+                                .mt(px(0.0))
+                                .font_features(tabular_nums()),
+                            )
                         })
                         .when_some(relock_pending, |row, (_, pending)| {
                             row.child(inline_progress(
@@ -192,7 +196,7 @@ impl SettingsView {
                         div()
                             .id("coverage-app-id")
                             .test_support()
-                            .mt(px(1.0))
+                            .mt(px(3.0))
                             .font_family(MONO_FONT)
                             .text_size(TEXT_XS)
                             .text_color(colors.muted)
@@ -211,7 +215,7 @@ impl SettingsView {
             rows = rows
                 .child(
                     prefrow(true, narrow, colors)
-                        .child(t(lang, "app.customRelock"))
+                        .child(column().child(label(t(lang, "app.customRelock"), colors.fg)))
                         .child(self.number(&self.relock, "common.seconds", window, cx)),
                 )
                 .child(
@@ -298,7 +302,8 @@ impl SettingsView {
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
-                                    .text_size(TEXT_SM)
+                                    .text_size(TEXT_XS)
+                                    .line_height(px(16.0))
                                     .child(path.clone()),
                             )
                             .when(inactive, |col| {
@@ -452,7 +457,7 @@ impl SettingsView {
         if protected {
             card = self.protection_rows(card, narrow, window, cx);
         }
-        let toggle = prefrow(true, false, colors)
+        let toggle = prefrow(false, false, colors)
             .id("advanced")
             .test_support()
             .cursor_pointer()
@@ -487,7 +492,7 @@ impl SettingsView {
                     }),
             );
         let weak = cx.entity().downgrade();
-        page.child(card.child(toggle).when(self.advanced, |card| {
+        let advanced_card = card_list(colors).child(toggle).when(self.advanced, |card| {
             card.child(
                 self.coverage(app, narrow, window, cx)
                     .on_children_prepainted(
@@ -510,6 +515,7 @@ impl SettingsView {
                         },
                     ),
             )
-        }))
+        });
+        page.child(card).child(advanced_card)
     }
 }

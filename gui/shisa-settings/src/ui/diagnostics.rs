@@ -4,7 +4,7 @@ use crate::assets::ICON_CHEVRON_DOWN;
 use crate::format::{ago, duration, format_faillock_remaining};
 use crate::i18n::{plural, t, t_args};
 use crate::state::{DiagInfo, FaillockStatus, now_unix_ms};
-use crate::theme::{MONO_FONT, ShisaPalette, TEXT_SM, TEXT_XS};
+use crate::theme::{MONO_FONT, ShisaPalette, TEXT_SM, TEXT_XS, tabular_nums};
 use crate::ui::components::{action_button, card_list, prefrow};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -117,8 +117,9 @@ pub fn render_diagnostics_card(
             let ago_str = ago(d.config_failed, now, lang);
             summary_who = summary_who.child(
                 div()
-                    .mt(px(1.0))
+                    .mt(px(3.0))
                     .text_size(TEXT_SM)
+                    .font_features(tabular_nums())
                     .text_color(p.red)
                     .child(t_args(lang, "diag.configFailed.sub", &[("ago", &ago_str)])),
             );
@@ -127,8 +128,9 @@ pub fn render_diagnostics_card(
             let ago_str = ago(d.failed, now, lang);
             summary_who = summary_who.child(
                 div()
-                    .mt(px(1.0))
+                    .mt(px(3.0))
                     .text_size(TEXT_SM)
+                    .font_features(tabular_nums())
                     .text_color(p.red)
                     .child(t_args(lang, "diag.last.failed", &[("ago", &ago_str)])),
             );
@@ -179,13 +181,15 @@ pub fn render_diagnostics_card(
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
+                                .font_features(tabular_nums())
                                 .text_color(p.fg)
                                 .child(format!("shisad {}", d.version)),
                         )
                         .child(
                             div()
-                                .mt(px(1.0))
+                                .mt(px(3.0))
                                 .text_size(TEXT_SM)
+                                .font_features(tabular_nums())
                                 .text_color(p.muted)
                                 .child(uptime(d, now, lang)),
                         ),
@@ -207,8 +211,9 @@ pub fn render_diagnostics_card(
                         )
                         .child(
                             div()
-                                .mt(px(1.0))
+                                .mt(px(3.0))
                                 .text_size(TEXT_SM)
+                                .font_features(tabular_nums())
                                 .text_color(p.muted)
                                 .child(coverage(d, lang)),
                         ),
@@ -231,7 +236,7 @@ pub fn render_diagnostics_card(
                             )
                             .child(
                                 div()
-                                    .mt(px(1.0))
+                                    .mt(px(3.0))
                                     .font_family(MONO_FONT)
                                     .text_size(TEXT_XS)
                                     .text_color(p.muted)
@@ -258,8 +263,9 @@ pub fn render_diagnostics_card(
                             )
                             .child(
                                 div()
-                                    .mt(px(1.0))
+                                    .mt(px(3.0))
                                     .text_size(TEXT_SM)
+                                    .font_features(tabular_nums())
                                     .text_color(p.red)
                                     .child(t_args(
                                         lang,

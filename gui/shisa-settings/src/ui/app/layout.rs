@@ -187,15 +187,15 @@ impl SettingsView {
                     }),
                 )
                 .mt(px(12.0))
-                .mb(px(10.0)),
+                .mb(px(14.0)),
             )
             .child(
                 div()
                     .flex_none()
-                    .pl(px(8.0))
-                    .mt(px(4.0))
-                    .h(px(20.0))
+                    .pl(px(7.0))
+                    .mb(px(4.0))
                     .text_size(TEXT_XS)
+                    .line_height(px(15.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors.muted)
                     .child(t(lang, "sidebar.apps")),
@@ -435,7 +435,8 @@ impl SettingsView {
                             )
                             .child(
                                 div()
-                                    .text_size(TEXT_LG)
+                                    .text_size(TEXT_XL)
+                                    .line_height(LINE_XL)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.fg)
                                     .truncate()
@@ -529,7 +530,8 @@ impl SettingsView {
                         .flex_1()
                         .h_full()
                         .min_w_0()
-                        .text_size(TEXT_LG)
+                        .text_size(TEXT_XL)
+                        .line_height(LINE_XL)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.fg)
                         .on_mouse_down(MouseButton::Left, title_drag)
@@ -552,7 +554,8 @@ impl SettingsView {
                         .h_full()
                         .min_w_0()
                         .gap(px(6.5))
-                        .text_size(TEXT_LG)
+                        .text_size(TEXT_XL)
+                        .line_height(LINE_XL)
                         .text_color(colors.muted)
                         .on_mouse_down(MouseButton::Left, title_drag)
                         .child(t(lang, "crumb.settings"))
@@ -668,7 +671,13 @@ impl SettingsView {
             .mx(px(2.0))
             .mt(px(2.0))
             .mb(px(10.0))
-            .child(div().flex_1().text_color(colors.muted).child(summary))
+            .child(
+                div()
+                    .flex_1()
+                    .font_features(tabular_nums())
+                    .text_color(colors.muted)
+                    .child(summary),
+            )
             .child(segmented_control(
                 "activity",
                 vec![
@@ -732,7 +741,12 @@ impl SettingsView {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(label(name, colors.fg).truncate())
-                                    .child(sub(ago(row.at, now, lang), colors.muted).flex_none()),
+                                    .child(
+                                        sub(ago(row.at, now, lang), colors.muted)
+                                            .mt(px(0.0))
+                                            .font_features(tabular_nums())
+                                            .flex_none(),
+                                    ),
                             )
                             .child(sub(detail(row, now, lang), colors.muted)),
                     )
@@ -800,7 +814,7 @@ impl Render for SettingsView {
                     .pt(px(10.0))
                     .px(px(16.0))
                     .pb(px(16.0))
-                    .child(page.w_full().max_w(px(1200.0)).mx_auto()),
+                    .child(page.w_full().max_w(px(720.0)).mx_auto()),
             );
         let error = !self.error.is_empty();
         let retry: Option<BannerAction> = (error && self.failed_change.is_some()).then(|| {

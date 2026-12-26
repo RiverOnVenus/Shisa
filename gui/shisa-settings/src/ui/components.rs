@@ -1,5 +1,5 @@
 use crate::assets::{ICON_HELP_CIRCLE, ICON_SHISA_KEYHOLE, ICON_SHISA_RING};
-use crate::theme::{ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XS};
+use crate::theme::{ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XS, tabular_nums};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -268,6 +268,7 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
                 .justify_center()
                 .whitespace_nowrap()
                 .text_size(TEXT_XS)
+                .font_features(tabular_nums())
                 .when(!disabled, |this| {
                     this.focusable()
                         .tab_stop(true)
@@ -507,9 +508,10 @@ pub fn help_popover(
                 .shadow(p.popover_shadow())
                 .text_color(p.fg_2)
                 .text_size(TEXT_SM)
+                .line_height(px(18.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(8.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for line in lines {
                 pop = pop.child(div().child(line));

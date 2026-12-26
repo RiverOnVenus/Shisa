@@ -4,7 +4,7 @@ use crate::assets::ICON_CHEVRON_DOWN;
 use crate::backend::SettingsBackend;
 use crate::i18n::{t, t_args};
 use crate::state::{NotificationStatus, RecentFilesStatus};
-use crate::theme::{MONO_FONT, TEXT_SM, TEXT_XS, palette};
+use crate::theme::{MONO_FONT, TEXT_SM, TEXT_XS, palette, tabular_nums};
 use crate::ui::components::{card_list, prefrow};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -430,6 +430,7 @@ impl Render for FileChangesCard {
                                 div()
                                     .truncate()
                                     .text_size(TEXT_SM)
+                                    .font_features(tabular_nums())
                                     .text_color(p.muted)
                                     .child(text),
                             )
@@ -465,7 +466,7 @@ impl Render for FileChangesCard {
                             )
                             .child(
                                 div()
-                                    .mt(px(1.0))
+                                    .mt(px(3.0))
                                     .font_family(MONO_FONT)
                                     .text_size(TEXT_XS)
                                     .text_color(p.muted)
@@ -479,6 +480,7 @@ impl Render for FileChangesCard {
                                 .ml_auto()
                                 .whitespace_nowrap()
                                 .text_size(TEXT_SM)
+                                .font_features(tabular_nums())
                                 .text_color(p.muted)
                                 .child(t_args(
                                     lang,
@@ -511,7 +513,7 @@ impl Render for FileChangesCard {
                                 .when(recent.files.is_empty() && !recent.gsettings, |this| {
                                     this.child(
                                         div()
-                                            .mt(px(1.0))
+                                            .mt(px(3.0))
                                             .text_size(TEXT_SM)
                                             .text_color(p.muted)
                                             .child(t(lang, "fileChanges.recent.none")),
@@ -519,7 +521,7 @@ impl Render for FileChangesCard {
                                 })
                                 .children(recent.files.iter().map(|path| {
                                     div()
-                                        .mt(px(1.0))
+                                        .mt(px(3.0))
                                         .font_family(MONO_FONT)
                                         .text_size(TEXT_XS)
                                         .text_color(p.muted)
@@ -528,7 +530,7 @@ impl Render for FileChangesCard {
                                 .when(recent.gsettings, |this| {
                                     this.child(
                                         div()
-                                            .mt(px(1.0))
+                                            .mt(px(3.0))
                                             .font_family(MONO_FONT)
                                             .text_size(TEXT_XS)
                                             .text_color(p.muted)
@@ -542,6 +544,7 @@ impl Render for FileChangesCard {
                                     .ml_auto()
                                     .whitespace_nowrap()
                                     .text_size(TEXT_SM)
+                                    .font_features(tabular_nums())
                                     .text_color(p.muted)
                                     .child(t_args(
                                         lang,
@@ -606,6 +609,7 @@ impl Render for FileChangesCard {
                         div()
                             .mb(px(12.0))
                             .text_size(TEXT_SM)
+                            .line_height(px(18.0))
                             .text_color(p.fg_2)
                             .child(t(lang, "fileChanges.effects")),
                     )

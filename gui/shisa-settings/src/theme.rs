@@ -3,14 +3,25 @@
 //! Mirrors the exact light and dark tokens from the original `app.css`.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, BoxShadow, Global, Hsla, Pixels, Rgba, Window, hsla, point, px, rgb};
+use gpui_kit::{
+    App, BoxShadow, FontFeatures, Global, Hsla, Pixels, Rgba, Window, hsla, point, px, rgb,
+};
+use std::sync::{Arc, LazyLock};
 
 pub const TEXT_XS: Pixels = px(11.0);
 pub const TEXT_SM: Pixels = px(12.0);
 pub const TEXT_MD: Pixels = px(13.0);
 pub const TEXT_LG: Pixels = px(14.0);
+pub const TEXT_XL: Pixels = px(15.0);
+pub const LINE_XL: Pixels = px(21.0);
 
 pub const MONO_FONT: &str = "Noto Sans Mono CJK SC";
+
+pub fn tabular_nums() -> FontFeatures {
+    static TNUM: LazyLock<Arc<Vec<(String, u32)>>> =
+        LazyLock::new(|| Arc::new(vec![("tnum".into(), 1)]));
+    FontFeatures(TNUM.clone())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShisaPalette {

@@ -6,7 +6,9 @@ use crate::format::{format_faillock_banner, format_lock_refusals, icon_pixels};
 use crate::i18n::{t, t_args};
 use crate::icons::ResolvedIcon;
 use crate::state::{ADMIN_USER, InstalledApp, LockRefusalSummary};
-use crate::theme::{MONO_FONT, ShisaPalette, TEXT_LG, TEXT_MD, TEXT_SM, TEXT_XS, palette};
+use crate::theme::{
+    LINE_XL, MONO_FONT, ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XL, TEXT_XS, palette, tabular_nums,
+};
 use crate::ui::components::{
     action_button, card_list, floating_banner, icon_button, prefrow, text_button, window_frame,
 };
@@ -636,7 +638,8 @@ impl RestoreView {
                         }
                     })
                     .min_w_0()
-                    .text_size(TEXT_LG)
+                    .text_size(TEXT_XL)
+                    .line_height(LINE_XL)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.fg)
                     .truncate()
@@ -698,7 +701,7 @@ impl RestoreView {
                                 .pb(px(6.0))
                                 .px(px(2.0))
                                 .text_size(TEXT_XS)
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.muted)
                                 .child(t(lang, "restore.loading")),
                         )
@@ -724,7 +727,8 @@ impl RestoreView {
                     .py(px(16.0))
                     .child(
                         div()
-                            .text_size(TEXT_LG)
+                            .text_size(TEXT_XL)
+                            .line_height(LINE_XL)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
                             .text_center()
@@ -839,7 +843,8 @@ impl RestoreView {
                 if self.notice == restored_label {
                     blank = blank.child(
                         div()
-                            .text_size(TEXT_LG)
+                            .text_size(TEXT_XL)
+                            .line_height(LINE_XL)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.fg)
                             .text_center()
@@ -849,7 +854,8 @@ impl RestoreView {
                     blank = blank
                         .child(
                             div()
-                                .text_size(TEXT_LG)
+                                .text_size(TEXT_XL)
+                                .line_height(LINE_XL)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.fg)
                                 .text_center()
@@ -940,7 +946,8 @@ impl RestoreView {
                     .pb(px(6.0))
                     .px(px(2.0))
                     .text_size(TEXT_XS)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_features(tabular_nums())
                     .text_color(p.muted)
                     .child(t_args(lang, "restore.windows", &[("count", &count_str)])),
             );
@@ -1024,11 +1031,12 @@ impl RestoreView {
                         })
                         .child(
                             div()
-                                .mt(px(1.0))
+                                .mt(px(3.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
                                 .text_size(TEXT_SM)
+                                .font_features(tabular_nums())
                                 .text_color(p.muted)
                                 .when(is_opening, |this| this.child(Spinner::new().color(p.fg_2)))
                                 .child(state_text),

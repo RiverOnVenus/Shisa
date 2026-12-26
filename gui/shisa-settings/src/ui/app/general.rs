@@ -447,7 +447,6 @@ impl SettingsView {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.0))
                 .rounded(px(3.0))
                 .cursor_pointer()
                 .focusable()
