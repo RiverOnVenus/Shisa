@@ -102,11 +102,14 @@ assert entry["MimeType"] == "inode/directory;"
 assert entry["X-KDE-RequiredNumberOfUrls"] == "1"
 assert entry["X-KDE-Protocol"] == "file"
 actions = entry["Actions"].rstrip(";").split(";")
-assert sorted(actions) == ["lock", "protect", "unlock", "unprotect"]
-for action in actions:
+assert actions == ["_SEPARATOR_", "lock", "unlock", "unprotect"]
+separator = menu["Desktop Action _SEPARATOR_"]
+assert separator["Icon"] == "io.github.RiverOnVenus.Shisa"
+for action in actions[1:]:
     item = menu[f"Desktop Action {action}"]
     assert item["Exec"] == f"shisa folder --notify {action} %f"
     assert item["Name"] and item["Name[zh_CN]"]
+    assert "Icon" not in item
 PY
 
 # Systemd unit syntax. systemd-analyze reports a malformed line as a warning
