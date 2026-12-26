@@ -1,4 +1,4 @@
-use super::controls::{column, group, label, sub};
+use super::controls::{column, group, label, strong_label, sub};
 use super::*;
 use crate::ui::diagnostics::{diagnostics_searchable_text, render_diagnostics_card};
 
@@ -101,7 +101,7 @@ impl SettingsView {
         let lang = self.lang;
         let notice = |name: &str, text: String| {
             column()
-                .child(label(t(lang, name), colors.amber))
+                .child(label(t(lang, name), colors.amber).font_weight(FontWeight::MEDIUM))
                 .child(sub(text, colors.fg_2))
         };
         if self.missing_password() {
@@ -197,7 +197,7 @@ impl SettingsView {
                                 .child(
                                     div()
                                         .mt(px(4.0))
-                                        .font_family(MONO_FONT)
+                                        .font(mono_font(cx))
                                         .text_size(TEXT_XS)
                                         .text_color(colors.fg)
                                         .child(reset_cmd),
@@ -229,7 +229,10 @@ impl SettingsView {
                 notice_card(colors).child(
                     prefrow(false, false, colors).child(
                         column()
-                            .child(label(t(lang, "version.name"), colors.amber))
+                            .child(
+                                label(t(lang, "version.name"), colors.amber)
+                                    .font_weight(FontWeight::MEDIUM),
+                            )
                             .child(sub(text, colors.fg_2)),
                     ),
                 ),
@@ -238,27 +241,30 @@ impl SettingsView {
         page
     }
 
-    fn global_card(
+    fn global_section(
         &self,
         global: &GlobalConfigState,
+        bordered: bool,
         narrow: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
-        let mut card = card_list(colors).child(
-            prefrow(false, narrow || self.custom_default, colors)
-                .child(column().child(label(t(lang, "general.grace.name"), colors.fg)))
-                .child(self.grace_picker(true, narrow, window, cx)),
-        );
+        let mut section = section_block(bordered, colors)
+            .child(section_heading(t(lang, "general.section.auth"), colors))
+            .child(
+                setting_row(narrow || self.custom_default)
+                    .child(column().child(label(t(lang, "general.grace.name"), colors.fg)))
+                    .child(self.grace_picker(true, narrow, window, cx)),
+            );
         let clear = global.clear_on_lock;
         let clear_keys: &[&str] = &["general.clear.note"];
         let clear_pending = self
             .pending_global()
             .filter(|pending| matches!(pending.control, PendingControl::Clear(_)));
-        card = card.child(
-            prefrow(true, narrow, colors)
+        section = section.child(
+            setting_row(narrow)
                 .child(
                     column().child(
                         div()
@@ -294,8 +300,8 @@ impl SettingsView {
         let timeout_pending = self
             .pending_global()
             .filter(|pending| matches!(pending.control, PendingControl::Timeout(_)));
-        card = card.child(
-            prefrow(true, narrow, colors)
+        section.child(
+            setting_row(narrow)
                 .child(
                     column().child(
                         div()
@@ -316,8 +322,7 @@ impl SettingsView {
                             ))
                         }),
                 ),
-        );
-        card
+        )
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -360,13 +365,13 @@ impl SettingsView {
         let retry_read = t(lang, "folder.retryRead");
         let loading = t(lang, "folder.loading");
         let error_matches = show_all || contains(&read_error) || contains(&retry_read);
-        let header = prefrow(false, narrow, colors)
+        let header = setting_row(narrow)
             .child(
                 column().child(
                     div()
                         .flex()
                         .items_center()
-                        .child(label(t(lang, "folder.title"), colors.fg))
+                        .child(strong_label(t(lang, "folder.title"), colors.fg))
                         .child(self.help("folder", folder_keys, cx)),
                 ),
             )
@@ -380,7 +385,7 @@ impl SettingsView {
                 )
                 .test_support(),
             );
-        let mut card = card_list(colors).child(header);
+        let mut section = section_block(false, colors).child(header);
         let rows = match &self.folders {
             Some(Ok(rows)) => rows,
             Some(Err(_)) => {
@@ -388,8 +393,8 @@ impl SettingsView {
                     return None;
                 }
                 return Some(
-                    card.child(
-                        prefrow(true, narrow, colors)
+                    section.child(
+                        setting_row(narrow)
                             .child(column().child(sub(read_error, colors.muted)))
                             .child(
                                 text_button(
@@ -408,9 +413,7 @@ impl SettingsView {
                 if !show_all && !contains(&loading) {
                     return None;
                 }
-                return Some(
-                    card.child(prefrow(true, narrow, colors).child(sub(loading, colors.muted))),
-                );
+                return Some(section.child(setting_row(narrow).child(sub(loading, colors.muted))));
             }
         };
         let mut any = show_all;
@@ -447,7 +450,6 @@ impl SettingsView {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .rounded(px(3.0))
                 .cursor_pointer()
                 .focusable()
                 .tab_stop(true)
@@ -538,9 +540,9 @@ impl SettingsView {
                     )
                     .test_support(),
                 );
-            card = card.child(prefrow(true, narrow, colors).child(path_el).child(buttons));
+            section = section.child(setting_row(narrow).child(path_el).child(buttons));
         }
-        any.then_some(card)
+        any.then_some(section)
     }
 
     pub(super) fn general_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
@@ -550,28 +552,27 @@ impl SettingsView {
         let contains = |text: &str| text.to_lowercase().contains(&needle);
         let language = contains(&t(lang, "general.language.name"))
             || LANGUAGES.iter().any(|(_, name)| contains(name));
-        let mut page = self.notices(div().flex().flex_col().pt(px(4.0)).gap(px(14.0)), cx);
+        let mut page = self.notices(div().flex().flex_col().gap(px(20.0)), cx);
         if language {
             let options = LANGUAGES
                 .iter()
                 .map(|&(lang, name)| (lang, name.to_owned()))
                 .collect();
             page = page.child(
-                card_list(colors).child(
-                    prefrow(false, narrow, colors)
-                        .child(column().child(label(t(lang, "general.language.name"), colors.fg)))
-                        .child(group(narrow).child(segmented_control(
-                            "language",
-                            options,
-                            Some(lang),
-                            None,
-                            false,
-                            true,
-                            false,
-                            colors,
-                            cx.listener(|view, lang, window, cx| view.language(*lang, window, cx)),
-                        ))),
-                ),
+                setting_row(narrow)
+                    .child(column().child(label(t(lang, "general.language.name"), colors.fg)))
+                    .child(group(narrow).child(segmented_control(
+                        "language",
+                        options,
+                        Some(lang),
+                        None,
+                        false,
+                        true,
+                        false,
+                        false,
+                        colors,
+                        cx.listener(|view, lang, window, cx| view.language(*lang, window, cx)),
+                    ))),
             );
         }
         let mut found = language;
@@ -590,8 +591,8 @@ impl SettingsView {
                 || grace_presets(lang).iter().any(|(_, name)| contains(name))
                 || (self.custom_default && contains(&t(lang, "common.seconds")));
             if hit {
+                page = page.child(self.global_section(global, found, narrow, window, cx));
                 found = true;
-                page = page.child(self.global_card(global, narrow, window, cx));
             }
         } else if self.error.is_empty() {
             page = page.child(skeleton_card(colors));
@@ -599,13 +600,14 @@ impl SettingsView {
         let (header, body) =
             diagnostics_searchable_text(lang, self.diag.as_ref(), self.faillock.as_ref());
         if self.global.is_some() && (header.contains(&needle) || body.contains(&needle)) {
-            found = true;
             page = page.child(render_diagnostics_card(
                 lang,
                 self.diag.as_ref(),
                 self.faillock.as_ref(),
                 self.diag_open,
+                found,
                 colors,
+                mono_font(cx),
                 cx.listener(|view, _, _, cx| {
                     view.diag_open = !view.diag_open;
                     cx.notify();
@@ -614,6 +616,7 @@ impl SettingsView {
                     view.navigate(SettingsPage::Activity, window, cx)
                 }),
             ));
+            found = true;
         }
         if !found {
             page = page.child(self.search_empty(cx));
@@ -644,7 +647,13 @@ impl SettingsView {
             ))
     }
 
-    fn integrations_card(&self, narrow: bool, needle: &str, cx: &Context<Self>) -> Option<Div> {
+    fn integrations_section(
+        &self,
+        bordered: bool,
+        narrow: bool,
+        needle: &str,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let colors = palette(cx);
         let lang = self.lang;
         let contains = |text: &str| text.to_lowercase().contains(needle);
@@ -667,15 +676,17 @@ impl SettingsView {
         if recent.is_none() && clipboard.is_none() {
             return None;
         }
-        let mut card = card_list(colors);
-        let mut has_rows = false;
+        let mut section = section_block(bordered, colors).child(section_heading(
+            t(lang, "extensions.section.privacy"),
+            colors,
+        ));
         if let Some(disabled) = recent {
             let recent_keys: &[&str] = &["recent.note"];
             let recent_pending = self
                 .pending_global()
                 .filter(|pending| matches!(pending.control, PendingControl::RecentFiles(_)));
-            card = card.child(
-                prefrow(has_rows, narrow, colors)
+            section = section.child(
+                setting_row(narrow)
                     .child(
                         column().child(
                             div()
@@ -707,15 +718,14 @@ impl SettingsView {
                             )),
                     ),
             );
-            has_rows = true;
         }
         if let Some(clipboard) = clipboard {
             let clipboard_keys: &[&str] = &["general.clipboard.note"];
             let clipboard_pending = self
                 .pending_global()
                 .filter(|pending| matches!(pending.control, PendingControl::Clipboard(_)));
-            card = card.child(
-                prefrow(has_rows, narrow, colors)
+            section = section.child(
+                setting_row(narrow)
                     .child(
                         column().child(
                             div()
@@ -748,28 +758,31 @@ impl SettingsView {
                     ),
             );
         }
-        Some(card)
+        Some(section)
     }
 
     pub(super) fn extensions_page(&self, narrow: bool, cx: &Context<Self>) -> Div {
+        let colors = palette(cx);
         let needle = self.settings_search.read(cx).value().trim().to_lowercase();
-        let mut page = div().flex().flex_col().pt(px(4.0)).gap(px(14.0));
+        let mut page = div().flex().flex_col().gap(px(20.0));
         let mut any = false;
-        for card in [
-            self.folder_card(narrow, &needle, cx),
-            self.integrations_card(narrow, &needle, cx),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(folders) = self.folder_card(narrow, &needle, cx) {
             any = true;
-            page = page.child(card);
+            page = page.child(folders);
+        }
+        if let Some(integrations) = self.integrations_section(any, narrow, &needle, cx) {
+            any = true;
+            page = page.child(integrations);
         }
         if let Some(files) = &self.files
             && files.read(cx).matches_query(&needle)
         {
+            page = page.child(
+                section_block(any, colors)
+                    .when(any, |s| s.pt(px(12.0)))
+                    .child(files.clone()),
+            );
             any = true;
-            page = page.child(files.clone());
         }
         if any {
             page

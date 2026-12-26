@@ -2,6 +2,15 @@ use super::*;
 
 pub(super) fn label(text: String, color: Hsla) -> Div {
     div()
+        .font_weight(FontWeight::NORMAL)
+        .text_color(color)
+        .child(text)
+}
+
+pub(super) fn strong_label(text: String, color: Hsla) -> Div {
+    div()
+        .text_size(TEXT_LG)
+        .line_height(px(20.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(text)
@@ -236,6 +245,7 @@ impl SettingsView {
                 Some((!custom).then_some(seconds)),
                 pending_option,
                 self.busy,
+                false,
                 false,
                 false,
                 colors,

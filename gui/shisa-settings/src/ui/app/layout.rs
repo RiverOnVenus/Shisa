@@ -145,10 +145,10 @@ impl SettingsView {
         let header = div()
             .flex()
             .flex_none()
-            .h(px(46.0))
+            .h(px(48.0))
             .items_center()
-            .pl(px(15.0))
-            .gap(px(6.0))
+            .pl(px(16.0))
+            .gap(px(7.0))
             .text_size(TEXT_LG)
             .font_weight(FontWeight::SEMIBOLD)
             .on_mouse_down(MouseButton::Left, title_drag)
@@ -165,7 +165,7 @@ impl SettingsView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .px(px(11.0))
+            .px(px(12.0))
             .pb(px(10.0))
             .overflow_y_scroll()
             .track_scroll(&self.sidebar_scroll)
@@ -178,6 +178,7 @@ impl SettingsView {
                     None,
                     false,
                     false,
+                    false,
                     true,
                     colors,
                     cx.listener(|view, filter, _, cx| {
@@ -186,8 +187,8 @@ impl SettingsView {
                         cx.notify();
                     }),
                 )
-                .mt(px(12.0))
-                .mb(px(14.0)),
+                .mt(px(10.0))
+                .mb(px(12.0)),
             )
             .child(
                 div()
@@ -367,7 +368,8 @@ impl SettingsView {
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(213.0))
+            .w(px(220.0))
+            .bg(colors.bg)
             .border_r_1()
             .border_color(colors.line)
             .child(header)
@@ -375,7 +377,7 @@ impl SettingsView {
             .child(footer)
     }
 
-    fn top(&self, window: &Window, cx: &Context<Self>) -> Div {
+    fn top(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
         let colors = palette(cx);
         let lang = self.lang;
         let enabled = self.daemon
@@ -401,11 +403,13 @@ impl SettingsView {
         let mut bar = div()
             .flex()
             .flex_none()
-            .h(px(46.0))
+            .h(px(48.0))
             .items_center()
-            .gap(px(8.0))
-            .pl(px(16.0))
-            .pr(px(10.0));
+            .gap(px(if narrow { 8.0 } else { 10.0 }))
+            .pl(px(if narrow { 20.0 } else { 28.0 }))
+            .pr(px(12.0))
+            .border_b_1()
+            .border_color(colors.line_2);
         if self.page == SettingsPage::App {
             if let Some(app) = self.current() {
                 let duplicate = self.is_duplicate_name(&app.name);
@@ -427,16 +431,16 @@ impl SettingsView {
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .on_mouse_down(MouseButton::Left, title_drag)
                             .when(
                                 self.icons.get(&app.icon).is_some_and(Option::is_some),
-                                |el| el.child(self.icon(app, 20.0)),
+                                |el| el.child(self.icon(app, 24.0)),
                             )
                             .child(
                                 div()
-                                    .text_size(TEXT_XL)
-                                    .line_height(LINE_XL)
+                                    .text_size(if narrow { TEXT_XL } else { TEXT_TITLE })
+                                    .line_height(if narrow { LINE_XL } else { LINE_TITLE })
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors.fg)
                                     .truncate()
@@ -447,7 +451,7 @@ impl SettingsView {
                                     div()
                                         .id("header-app-id")
                                         .test_support()
-                                        .font_family(MONO_FONT)
+                                        .font(mono_font(cx))
                                         .text_size(TEXT_XS)
                                         .text_color(colors.muted)
                                         .truncate()
@@ -530,8 +534,8 @@ impl SettingsView {
                         .flex_1()
                         .h_full()
                         .min_w_0()
-                        .text_size(TEXT_XL)
-                        .line_height(LINE_XL)
+                        .text_size(TEXT_TITLE)
+                        .line_height(LINE_TITLE)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.fg)
                         .on_mouse_down(MouseButton::Left, title_drag)
@@ -553,15 +557,25 @@ impl SettingsView {
                         .flex_1()
                         .h_full()
                         .min_w_0()
-                        .gap(px(6.5))
-                        .text_size(TEXT_XL)
-                        .line_height(LINE_XL)
-                        .text_color(colors.muted)
+                        .gap(px(8.0))
                         .on_mouse_down(MouseButton::Left, title_drag)
-                        .child(t(lang, "crumb.settings"))
-                        .child(div().opacity(0.6).child("/"))
                         .child(
                             div()
+                                .text_size(TEXT_SM)
+                                .text_color(colors.muted)
+                                .child(t(lang, "crumb.settings")),
+                        )
+                        .child(
+                            div()
+                                .text_size(TEXT_SM)
+                                .text_color(colors.muted)
+                                .opacity(0.6)
+                                .child("/"),
+                        )
+                        .child(
+                            div()
+                                .text_size(TEXT_TITLE)
+                                .line_height(LINE_TITLE)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors.fg)
                                 .truncate()
@@ -689,13 +703,14 @@ impl SettingsView {
                 false,
                 false,
                 false,
+                false,
                 colors,
                 cx.listener(|view, filter, _, cx| {
                     view.activity_filter = *filter;
                     cx.notify()
                 }),
             ));
-        let mut list = card_list(colors);
+        let mut list = div().flex().flex_col();
         let now = now_unix_ms();
         let mut empty = true;
         for row in self.activity.iter().rev() {
@@ -715,7 +730,9 @@ impl SettingsView {
                 .unwrap_or_else(|| id.clone());
             let obvious = matches!(row.kind.as_str(), "granted" | "asked" | "denied");
             list = list.child(
-                prefrow(!empty, false, colors)
+                setting_row(false)
+                    .px(px(8.0))
+                    .mx(px(-8.0))
                     .id(("launch", row.id as usize))
                     .when(self.fresh.contains(&row.id), |item| {
                         item.bg(colors.accent_fresh)
@@ -740,7 +757,11 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(label(name, colors.fg).truncate())
+                                    .child(
+                                        label(name, colors.fg)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .truncate(),
+                                    )
                                     .child(
                                         sub(ago(row.at, now, lang), colors.muted)
                                             .mt(px(0.0))
@@ -768,7 +789,7 @@ impl SettingsView {
             empty = false;
         }
         if empty {
-            list = list.child(prefrow(false, false, colors).child(sub(
+            list = list.child(setting_row(false).child(sub(
                 t(
                     lang,
                     if self.activity.is_empty() {
@@ -803,7 +824,8 @@ impl Render for SettingsView {
             .flex_col()
             .min_w_0()
             .flex_1()
-            .child(self.top(window, cx))
+            .bg(colors.card)
+            .child(self.top(narrow, window, cx))
             .child(
                 div()
                     .id("content")
@@ -811,10 +833,10 @@ impl Render for SettingsView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .pt(px(10.0))
-                    .px(px(16.0))
-                    .pb(px(16.0))
-                    .child(page.w_full().max_w(px(720.0)).mx_auto()),
+                    .pt(px(if narrow { 12.0 } else { 20.0 }))
+                    .px(px(if narrow { 20.0 } else { 28.0 }))
+                    .pb(px(28.0))
+                    .child(page.w_full().max_w(px(680.0)).mx_auto()),
             );
         let error = !self.error.is_empty();
         let retry: Option<BannerAction> = (error && self.failed_change.is_some()).then(|| {
@@ -828,7 +850,7 @@ impl Render for SettingsView {
             .relative()
             .flex()
             .size_full()
-            .line_height(px(18.0))
+            .line_height(px(19.0))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
                     return;
@@ -860,7 +882,7 @@ impl Render for SettingsView {
                     error,
                     t(self.lang, "common.close"),
                     retry,
-                    px(228.0),
+                    px(236.0),
                     colors,
                     cx.listener(|view, _, _, cx| {
                         view.error.clear();
@@ -869,6 +891,6 @@ impl Render for SettingsView {
                     }),
                 ))
             });
-        window_frame(colors, window, root)
+        window_frame(colors, window, cx, root)
     }
 }

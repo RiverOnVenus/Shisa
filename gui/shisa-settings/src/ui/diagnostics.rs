@@ -4,8 +4,8 @@ use crate::assets::ICON_CHEVRON_DOWN;
 use crate::format::{ago, duration, format_faillock_remaining};
 use crate::i18n::{plural, t, t_args};
 use crate::state::{DiagInfo, FaillockStatus, now_unix_ms};
-use crate::theme::{MONO_FONT, ShisaPalette, TEXT_SM, TEXT_XS, tabular_nums};
-use crate::ui::components::{action_button, card_list, prefrow};
+use crate::theme::{ShisaPalette, TEXT_SM, TEXT_XS, tabular_nums};
+use crate::ui::components::{action_button, disclosure_body, section_block, setting_row};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shisa_core::i18n::Language;
@@ -92,12 +92,15 @@ pub fn diagnostics_searchable_text(
     (header.to_lowercase(), body.to_lowercase())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_diagnostics_card(
     lang: Language,
     diag: Option<&DiagInfo>,
     faillock: Option<&FaillockStatus>,
     open: bool,
+    bordered: bool,
     p: ShisaPalette,
+    mono: Font,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_view_activity: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -147,22 +150,26 @@ pub fn render_diagnostics_card(
             this.with_transformation(Transformation::rotate(percentage(0.5)))
         });
 
-    let mut list = card_list(p).child(
-        prefrow(false, narrow, p)
-            .id("diag-toggle")
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |style| style.bg(p.accent_ring))
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.pill))
-            .active(move |s| s.bg(p.pill_active))
-            .on_click(on_toggle)
-            .child(summary_who)
-            .child(chev),
-    );
+    let mut section = section_block(bordered, p)
+        .when(bordered, |s| s.pt(px(12.0)))
+        .child(
+            setting_row(narrow)
+                .id("diag-toggle")
+                .px(px(8.0))
+                .mx(px(-8.0))
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| style.bg(p.accent_ring))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.pill))
+                .active(move |s| s.bg(p.pill_active))
+                .on_click(on_toggle)
+                .child(summary_who)
+                .child(chev),
+        );
 
     if open {
-        list = list.child(prefrow(true, narrow, p).child(action_button(
+        let mut body = disclosure_body(p).child(setting_row(narrow).child(action_button(
             "diag-view-activity",
             t(lang, "diag.view"),
             false,
@@ -171,8 +178,8 @@ pub fn render_diagnostics_card(
         )));
 
         if let Some(d) = diag {
-            list = list.child(
-                prefrow(true, narrow, p).child(
+            body = body.child(
+                setting_row(narrow).child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -180,7 +187,6 @@ pub fn render_diagnostics_card(
                         .flex_col()
                         .child(
                             div()
-                                .font_weight(FontWeight::MEDIUM)
                                 .font_features(tabular_nums())
                                 .text_color(p.fg)
                                 .child(format!("shisad {}", d.version)),
@@ -196,19 +202,14 @@ pub fn render_diagnostics_card(
                 ),
             );
 
-            list = list.child(
-                prefrow(true, narrow, p).child(
+            body = body.child(
+                setting_row(narrow).child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.fg)
-                                .child(t(lang, "diag.apps.name")),
-                        )
+                        .child(div().text_color(p.fg).child(t(lang, "diag.apps.name")))
                         .child(
                             div()
                                 .mt(px(3.0))
@@ -221,23 +222,18 @@ pub fn render_diagnostics_card(
             );
 
             if !d.config.is_empty() {
-                list = list.child(
-                    prefrow(true, narrow, p).child(
+                body = body.child(
+                    setting_row(narrow).child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .child(t(lang, "diag.config")),
-                            )
+                            .child(div().text_color(p.fg).child(t(lang, "diag.config")))
                             .child(
                                 div()
                                     .mt(px(3.0))
-                                    .font_family(MONO_FONT)
+                                    .font(mono)
                                     .text_size(TEXT_XS)
                                     .text_color(p.muted)
                                     .child(d.config.clone()),
@@ -248,19 +244,14 @@ pub fn render_diagnostics_card(
 
             if faillock_locked && let Some(f) = faillock {
                 let remaining = format_faillock_remaining(f.remaining_seconds, lang);
-                list = list.child(
-                    prefrow(true, narrow, p).child(
+                body = body.child(
+                    setting_row(narrow).child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .child(t(lang, "diag.faillock.name")),
-                            )
+                            .child(div().text_color(p.fg).child(t(lang, "diag.faillock.name")))
                             .child(
                                 div()
                                     .mt(px(3.0))
@@ -277,8 +268,8 @@ pub fn render_diagnostics_card(
                 );
             }
         } else {
-            list = list.child(
-                prefrow(true, narrow, p).child(
+            body = body.child(
+                setting_row(narrow).child(
                     div()
                         .text_size(TEXT_SM)
                         .text_color(p.muted)
@@ -286,7 +277,8 @@ pub fn render_diagnostics_card(
                 ),
             );
         }
+        section = section.child(body);
     }
 
-    list
+    section
 }

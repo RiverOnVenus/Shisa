@@ -1,5 +1,5 @@
 use crate::assets::{ICON_HELP_CIRCLE, ICON_SHISA_KEYHOLE, ICON_SHISA_RING};
-use crate::theme::{ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XS, tabular_nums};
+use crate::theme::{ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XS, tabular_nums, ui_font};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -32,14 +32,20 @@ pub fn shisa_logo(p: ShisaPalette) -> impl IntoElement {
         )
 }
 
-pub fn window_frame(p: ShisaPalette, window: &Window, child: impl IntoElement) -> impl IntoElement {
+pub fn window_frame(
+    p: ShisaPalette,
+    window: &Window,
+    cx: &App,
+    child: impl IntoElement,
+) -> impl IntoElement {
     let server_decorated = matches!(window.window_decorations(), Decorations::Server);
     div()
         .size_full()
         .bg(p.bg)
+        .font(ui_font(cx))
         .text_color(p.fg)
         .text_size(TEXT_MD)
-        .line_height(px(18.0))
+        .line_height(px(19.0))
         .when(server_decorated, |this| {
             this.border_1().border_color(p.line)
         })
@@ -47,7 +53,7 @@ pub fn window_frame(p: ShisaPalette, window: &Window, child: impl IntoElement) -
         .child(child)
 }
 
-/// Square 26px Shisa-styled text input backed by `gpui-component`'s `Input`
+/// Square 28px Shisa-styled text input backed by `gpui-component`'s `Input`
 /// for full selection, clipboard, and Wayland IME support.
 pub fn shisa_input(
     state: &Entity<InputState>,
@@ -59,7 +65,7 @@ pub fn shisa_input(
 ) -> Div {
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
     div()
-        .h(px(26.0))
+        .h(px(28.0))
         .w_full()
         .bg(p.card)
         .border_1()
@@ -78,7 +84,7 @@ pub fn shisa_input(
         .child(
             Input::new(state)
                 .appearance(false)
-                .h(px(24.0))
+                .h(px(26.0))
                 .px(px(8.0))
                 .py_0()
                 .text_size(text_size)
@@ -122,7 +128,7 @@ pub fn icon_button(
         .child(svg().path(icon_path).size(icon_size).text_color(p.muted))
 }
 
-/// Bordered action button (`.text.action`, 26px tall).
+/// Bordered action button (`.text.action`, 28px tall).
 pub fn action_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -132,8 +138,8 @@ pub fn action_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(26.0))
-        .px(px(10.0))
+        .h(px(28.0))
+        .px(px(11.0))
         .flex()
         .flex_none()
         .items_center()
@@ -237,11 +243,18 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
     disabled: bool,
     wide: bool,
     wrap: bool,
+    stretch: bool,
     p: ShisaPalette,
     on_select: impl Fn(&T, &mut Window, &mut App) + 'static,
 ) -> impl Styled + IntoElement {
     let on_select = std::rc::Rc::new(on_select);
-    let pad_x = if wide { px(10.0) } else { px(6.0) };
+    let pad_x = if stretch {
+        px(6.0)
+    } else if wide {
+        px(12.0)
+    } else {
+        px(8.0)
+    };
     let mut track = div()
         .id(id_prefix)
         .test_support()
@@ -249,6 +262,7 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
         .flex_none()
         .p(px(2.0))
         .bg(p.pill)
+        .when(stretch, |this| this.w_full())
         .when(disabled && pending.is_none(), |this| this.opacity(0.6))
         .when(wrap, |this| this.flex_wrap().gap_y(px(2.0)));
 
@@ -260,14 +274,15 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
             div()
                 .id((id_prefix, idx))
                 .test_support()
-                .h(px(22.0))
+                .h(px(24.0))
                 .px(pad_x)
                 .flex()
-                .flex_none()
+                .when(stretch, |this| this.flex_auto())
+                .when(!stretch, |this| this.flex_none())
                 .items_center()
                 .justify_center()
                 .whitespace_nowrap()
-                .text_size(TEXT_XS)
+                .text_size(TEXT_SM)
                 .font_features(tabular_nums())
                 .when(!disabled, |this| {
                     this.focusable()
@@ -277,7 +292,10 @@ pub fn segmented_control<T: Copy + PartialEq + 'static>(
                         .on_click(move |_, window, cx| cb(&value, window, cx))
                 })
                 .when(is_on, |this| {
-                    this.bg(p.card).text_color(p.fg).shadow(p.seg_shadow())
+                    this.bg(p.card)
+                        .text_color(p.fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .shadow(p.seg_shadow())
                 })
                 .when(is_pending, |this| {
                     this.bg(p.accent_ring)
@@ -387,6 +405,63 @@ pub fn status_dot(size_px: f32, color: Hsla, halo: Option<Hsla>) -> Div {
     dot
 }
 
+/// Highlighted surface block for primary master gates and callouts.
+pub fn master_box(p: ShisaPalette) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .bg(p.bg)
+        .border_1()
+        .border_color(p.line_2)
+}
+
+/// Section heading placed with tight proximity to the rows below it.
+pub fn section_heading(title: String, p: ShisaPalette) -> Div {
+    div()
+        .flex_none()
+        .mb(px(6.0))
+        .text_size(TEXT_XS)
+        .line_height(px(16.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.muted)
+        .child(title)
+}
+
+/// Quiet top separator between major sections on the clean workspace surface.
+pub fn section_block(bordered: bool, p: ShisaPalette) -> Div {
+    div().flex_none().flex().flex_col().when(bordered, |this| {
+        this.border_t_1().border_color(p.line_2).pt(px(20.0))
+    })
+}
+
+/// Unboxed setting row relying on vertical rhythm rather than per-row dividers.
+pub fn setting_row(narrow: bool) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_x(px(16.0))
+        .gap_y(px(6.0))
+        .min_h(px(if narrow { 36.0 } else { 44.0 }))
+        .py(px(if narrow { 5.0 } else { 8.0 }))
+        .when(narrow, |this| this.flex_wrap())
+}
+
+/// Indented container with a crisp vertical guide rail for expanded disclosure details.
+pub fn disclosure_body(p: ShisaPalette) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .mt(px(4.0))
+        .ml(px(2.0))
+        .pl(px(14.0))
+        .border_l_2()
+        .border_color(p.line_2)
+}
+
 /// Card container matching `.set > .list`.
 pub fn card_list(p: ShisaPalette) -> Div {
     div()
@@ -416,17 +491,17 @@ pub fn prefrow(border_top: bool, narrow: bool, p: ShisaPalette) -> Div {
         .gap_x(px(12.0))
         .gap_y(px(8.0))
         .min_h(px(if border_top { 49.0 } else { 48.0 }))
-        .py(px(7.0))
+        .py(px(8.0))
         .pl(px(14.0))
-        .pr(px(12.0))
+        .pr(px(14.0))
         .when(narrow, |this| this.flex_wrap())
         .when(border_top, |this| this.border_t_1().border_color(p.line_2))
 }
 
-/// Skeleton loading card shown while initial daemon reads are in flight.
+/// Skeleton loading block shown while initial daemon reads are in flight.
 pub fn skeleton_card(p: ShisaPalette) -> Div {
-    let row = |border_top: bool| {
-        prefrow(border_top, false, p)
+    let row = || {
+        setting_row(false)
             .child(
                 div()
                     .flex_1()
@@ -434,12 +509,17 @@ pub fn skeleton_card(p: ShisaPalette) -> Div {
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
-                    .child(div().w(px(92.0)).h(px(10.0)).rounded(px(3.0)).bg(p.line_2))
-                    .child(div().w(px(160.0)).h(px(9.0)).rounded(px(3.0)).bg(p.line_2)),
+                    .child(div().w(px(92.0)).h(px(10.0)).bg(p.line_2))
+                    .child(div().w(px(160.0)).h(px(9.0)).bg(p.line_2)),
             )
-            .child(div().w(px(108.0)).h(px(22.0)).rounded(px(3.0)).bg(p.line_2))
+            .child(div().w(px(108.0)).h(px(24.0)).bg(p.line_2))
     };
-    card_list(p).child(row(false)).child(row(true))
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(row())
+        .child(row())
 }
 
 /// Help icon button with floating popover preferred above the button so it

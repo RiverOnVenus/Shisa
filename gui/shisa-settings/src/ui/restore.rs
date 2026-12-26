@@ -7,10 +7,10 @@ use crate::i18n::{t, t_args};
 use crate::icons::ResolvedIcon;
 use crate::state::{ADMIN_USER, InstalledApp, LockRefusalSummary};
 use crate::theme::{
-    LINE_XL, MONO_FONT, ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XL, TEXT_XS, palette, tabular_nums,
+    LINE_XL, ShisaPalette, TEXT_MD, TEXT_SM, TEXT_XL, TEXT_XS, mono_font, palette, tabular_nums,
 };
 use crate::ui::components::{
-    action_button, card_list, floating_banner, icon_button, prefrow, text_button, window_frame,
+    action_button, floating_banner, icon_button, setting_row, text_button, window_frame,
 };
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -619,13 +619,15 @@ impl RestoreView {
         let lang = self.lang;
         div()
             .id("restore-top")
-            .h(px(46.0))
+            .h(px(48.0))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(8.0))
             .pl(px(20.0))
             .pr(px(10.0))
+            .border_b_1()
+            .border_color(p.line_2)
             .child(
                 div()
                     .flex_1()
@@ -683,9 +685,9 @@ impl RestoreView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .pt(px(10.0))
-            .px(px(16.0))
-            .pb(px(16.0))
+            .pt(px(14.0))
+            .px(px(18.0))
+            .pb(px(18.0))
             .flex()
             .flex_col();
 
@@ -699,16 +701,18 @@ impl RestoreView {
                         .child(
                             div()
                                 .pb(px(6.0))
-                                .px(px(2.0))
                                 .text_size(TEXT_XS)
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.muted)
                                 .child(t(lang, "restore.loading")),
                         )
                         .child(
-                            card_list(p)
-                                .child(self.skeleton_row(false, p))
-                                .child(self.skeleton_row(true, p)),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(self.skeleton_row(p))
+                                .child(self.skeleton_row(p)),
                         ),
                 );
             }
@@ -954,9 +958,13 @@ impl RestoreView {
         }
 
         let busy = self.opening.is_some() || self.busy_lock;
-        let mut list = card_list(p)
+        let mono = mono_font(cx);
+        let mut list = div()
             .id("restore-list")
             .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
             .flex_shrink(1.0)
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle);
@@ -982,9 +990,10 @@ impl RestoreView {
                 .map(ResolvedIcon::into_image_source);
             let kbd_selected = self.keyboard_mode && idx == self.selected_index;
 
-            let row_el = prefrow(idx > 0, false, p)
+            let row_el = setting_row(false)
                 .id(SharedString::from(format!("restore-row-{}", row.id)))
                 .w_full()
+                .px(px(10.0))
                 .when(kbd_selected, |this| this.border_2().border_color(p.accent))
                 .when(!busy, |this| {
                     this.cursor_pointer()
@@ -1022,7 +1031,7 @@ impl RestoreView {
                                 div()
                                     .id(("restore-app-id", idx))
                                     .test_support()
-                                    .font_family(MONO_FONT)
+                                    .font(mono.clone())
                                     .text_size(TEXT_XS)
                                     .text_color(p.muted)
                                     .truncate()
@@ -1055,15 +1064,9 @@ impl RestoreView {
         container.child(section.child(list))
     }
 
-    fn skeleton_row(&self, border_top: bool, p: ShisaPalette) -> Div {
-        prefrow(border_top, false, p)
-            .child(
-                div()
-                    .size(px(22.0))
-                    .rounded(px(4.0))
-                    .bg(p.line_2)
-                    .flex_none(),
-            )
+    fn skeleton_row(&self, p: ShisaPalette) -> Div {
+        setting_row(false)
+            .child(div().size(px(22.0)).bg(p.line_2).flex_none())
             .child(
                 div()
                     .flex_1()
@@ -1071,8 +1074,8 @@ impl RestoreView {
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
-                    .child(div().w(px(92.0)).h(px(10.0)).rounded(px(3.0)).bg(p.line_2))
-                    .child(div().w(px(140.0)).h(px(9.0)).rounded(px(3.0)).bg(p.line_2)),
+                    .child(div().w(px(92.0)).h(px(10.0)).bg(p.line_2))
+                    .child(div().w(px(140.0)).h(px(9.0)).bg(p.line_2)),
             )
     }
 }
@@ -1087,33 +1090,30 @@ impl Render for RestoreView {
         let has_error = !self.error.is_empty();
         let error_text = self.error.clone();
 
-        window_frame(
-            p,
-            window,
-            div()
-                .relative()
-                .size_full()
-                .track_focus(&self.focus_handle)
-                .on_key_down(cx.listener(Self::on_key_down))
-                .flex()
-                .flex_col()
-                .bg(p.bg)
-                .child(self.render_top_bar(p, cx))
-                .child(self.render_body(p, cx))
-                .when(has_error, |this| {
-                    this.child(floating_banner(
-                        error_text,
-                        true,
-                        t(lang, "common.close"),
-                        None,
-                        px(16.0),
-                        p,
-                        cx.listener(|view, _, _, cx| {
-                            view.error.clear();
-                            cx.notify();
-                        }),
-                    ))
-                }),
-        )
+        let root = div()
+            .relative()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .flex()
+            .flex_col()
+            .bg(p.card)
+            .child(self.render_top_bar(p, cx))
+            .child(self.render_body(p, cx))
+            .when(has_error, |this| {
+                this.child(floating_banner(
+                    error_text,
+                    true,
+                    t(lang, "common.close"),
+                    None,
+                    px(16.0),
+                    p,
+                    cx.listener(|view, _, _, cx| {
+                        view.error.clear();
+                        cx.notify();
+                    }),
+                ))
+            });
+        window_frame(p, window, cx, root)
     }
 }

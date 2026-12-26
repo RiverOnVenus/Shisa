@@ -4,8 +4,8 @@ use crate::assets::ICON_CHEVRON_DOWN;
 use crate::backend::SettingsBackend;
 use crate::i18n::{t, t_args};
 use crate::state::{NotificationStatus, RecentFilesStatus};
-use crate::theme::{MONO_FONT, TEXT_SM, TEXT_XS, palette, tabular_nums};
-use crate::ui::components::{card_list, prefrow};
+use crate::theme::{TEXT_SM, TEXT_XS, mono_font, palette, tabular_nums};
+use crate::ui::components::{disclosure_body, setting_row};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -341,6 +341,7 @@ impl FileChangesCard {
 impl Render for FileChangesCard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let mono = mono_font(cx);
         let lang = self.lang;
         let can_undo = self.can_undo();
         let pending_apps = self.status.as_ref().map(|s| s.apps.len()).unwrap_or(0);
@@ -367,8 +368,8 @@ impl Render for FileChangesCard {
             .tab_stop(!header_btn_disabled)
             .focus_visible(move |style| style.border_color(p.accent))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .h(px(26.0))
-            .px(px(10.0))
+            .h(px(28.0))
+            .px(px(11.0))
             .flex()
             .flex_none()
             .items_center()
@@ -401,10 +402,12 @@ impl Render for FileChangesCard {
                 this.with_transformation(Transformation::rotate(percentage(0.5)))
             });
 
-        let mut panel = card_list(p).child(
-            prefrow(false, false, p)
+        let mut panel = div().flex_none().flex().flex_col().child(
+            setting_row(false)
                 .id("file-changes-toggle")
                 .test_support()
+                .px(px(8.0))
+                .mx(px(-8.0))
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(move |style| style.bg(p.accent_ring))
@@ -448,8 +451,8 @@ impl Render for FileChangesCard {
         );
 
         if self.open {
-            panel = panel.child(
-                prefrow(true, false, p)
+            let mut body = disclosure_body(p).child(
+                setting_row(false)
                     .id("file-changes-notifications-row")
                     .test_support()
                     .child(
@@ -460,14 +463,13 @@ impl Render for FileChangesCard {
                             .flex_col()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.fg)
                                     .child(t(lang, "fileChanges.notifications.name")),
                             )
                             .child(
                                 div()
                                     .mt(px(3.0))
-                                    .font_family(MONO_FONT)
+                                    .font(mono.clone())
                                     .text_size(TEXT_XS)
                                     .text_color(p.muted)
                                     .child(config_path),
@@ -494,8 +496,8 @@ impl Render for FileChangesCard {
             if let Some(recent) = &self.recent {
                 let recent_count = recent.files.len() + usize::from(recent.gsettings);
                 let count_str = recent_count.to_string();
-                panel = panel.child(
-                    prefrow(true, false, p)
+                body = body.child(
+                    setting_row(false)
                         .id("file-changes-recent-row")
                         .test_support()
                         .child(
@@ -506,7 +508,6 @@ impl Render for FileChangesCard {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.fg)
                                         .child(t(lang, "fileChanges.recent.name")),
                                 )
@@ -522,7 +523,7 @@ impl Render for FileChangesCard {
                                 .children(recent.files.iter().map(|path| {
                                     div()
                                         .mt(px(3.0))
-                                        .font_family(MONO_FONT)
+                                        .font(mono.clone())
                                         .text_size(TEXT_XS)
                                         .text_color(p.muted)
                                         .child(path.clone())
@@ -531,7 +532,7 @@ impl Render for FileChangesCard {
                                     this.child(
                                         div()
                                             .mt(px(3.0))
-                                            .font_family(MONO_FONT)
+                                            .font(mono.clone())
                                             .text_size(TEXT_XS)
                                             .text_color(p.muted)
                                             .child(t(lang, "fileChanges.recent.gsettings")),
@@ -555,15 +556,13 @@ impl Render for FileChangesCard {
                         }),
                 );
             }
+            panel = panel.child(body);
         }
 
         if show_restored {
             panel = panel.child(
                 div()
-                    .border_t_1()
-                    .border_color(p.line_2)
-                    .px(px(14.0))
-                    .py(px(7.0))
+                    .mt(px(6.0))
                     .text_size(TEXT_SM)
                     .text_color(p.muted)
                     .child(t(lang, "fileChanges.restored")),
@@ -575,10 +574,7 @@ impl Render for FileChangesCard {
             panel = panel.child(
                 div()
                     .id("file-changes-error")
-                    .border_t_1()
-                    .border_color(p.line_2)
-                    .px(px(14.0))
-                    .py(px(7.0))
+                    .mt(px(6.0))
                     .text_size(TEXT_SM)
                     .text_color(crate::theme::mix(p.red, 0.72, p.fg))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -589,7 +585,8 @@ impl Render for FileChangesCard {
         if self.confirming {
             panel = panel.child(
                 div()
-                    .border_t_1()
+                    .mt(px(10.0))
+                    .border_1()
                     .border_color(p.red_confirm_border)
                     .bg(p.red_confirm_bg)
                     .pt(px(12.0))
