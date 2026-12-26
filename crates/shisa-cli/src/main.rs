@@ -602,7 +602,7 @@ fn resolve(app: String, language: Language) -> i32 {
     }
 }
 
-fn folder_action<'a>(action: &'a str, registered: bool) -> &'a str {
+fn folder_action(action: &str, registered: bool) -> &str {
     if action == "lock" && !registered {
         "protect"
     } else {
