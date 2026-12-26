@@ -5,8 +5,12 @@ MimeType=inode/directory;
 X-KDE-Submenu=Shisa
 X-KDE-RequiredNumberOfUrls=1
 X-KDE-Protocol=file
+Actions=_SEPARATOR_;lock;unlock;unprotect;
+
+# KIO takes the submenu icon from the first action, so a hidden separator
+# carries the icon without showing one on the visible actions.
+[Desktop Action _SEPARATOR_]
 Icon=io.github.RiverOnVenus.Shisa
-Actions=lock;unlock;unprotect;
 
 [Desktop Action lock]
 Name=Lock folder
