@@ -252,40 +252,52 @@ impl SettingsBackend for Mock {
     fn notification_recognized(&self, _: String) -> BoxFuture<'_, bool> {
         ready(true)
     }
-    fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>> {
-        let pending = !self
+    fn file_changes_status(&self) -> BoxFuture<'_, R<Vec<shisa_core::privacy::ModuleFileStatus>>> {
+        let notifications_pending = !self
             .writes
             .lock()
             .unwrap()
             .iter()
             .any(|write| write == "undo");
+        let recent_pending = *self.recent_files.lock().unwrap();
         let gate = self.status_gate.lock().unwrap().take();
         Box::pin(async move {
             if let Some(receiver) = gate {
                 let _ = receiver.recv().await;
             }
-            Ok(NotificationStatus {
-                config_path: None,
-                undo_pending: pending,
-                apps: if pending { vec![CHAT.into()] } else { vec![] },
-                config_error: None,
-            })
+            Ok(vec![
+                shisa_core::privacy::ModuleFileStatus {
+                    module_id: "notifications".into(),
+                    name_en: "Notification hiding".into(),
+                    name_zh: "通知隐藏".into(),
+                    pending: notifications_pending,
+                    targets: vec!["$XDG_CONFIG_HOME/plasmanotifyrc".into()],
+                    item_count: u32::from(notifications_pending),
+                    item_unit: "apps".into(),
+                    snapshot_available: notifications_pending,
+                    error: String::new(),
+                },
+                shisa_core::privacy::ModuleFileStatus {
+                    module_id: "recent-files".into(),
+                    name_en: "Recent files and locations".into(),
+                    name_zh: "最近文件和位置".into(),
+                    pending: recent_pending,
+                    targets: if recent_pending {
+                        vec![
+                            "/home/user/.config/kdeglobals".into(),
+                            "/home/user/.config/krunnerrc".into(),
+                            "gsettings/remember-recent-files".into(),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    item_count: if recent_pending { 3 } else { 0 },
+                    item_unit: "settings".into(),
+                    snapshot_available: recent_pending,
+                    error: String::new(),
+                },
+            ])
         })
-    }
-    fn recent_files_status(&self) -> BoxFuture<'_, R<RecentFilesStatus>> {
-        let pending = *self.recent_files.lock().unwrap();
-        ready(Ok(RecentFilesStatus {
-            pending,
-            files: if pending {
-                vec![
-                    "/home/user/.config/kdeglobals".into(),
-                    "/home/user/.config/krunnerrc".into(),
-                ]
-            } else {
-                vec![]
-            },
-            gsettings: pending,
-        }))
     }
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         if let Some(error) = self.undo_error.lock().unwrap().take() {
@@ -834,17 +846,23 @@ fn file_changes_lists_recent_files_and_undo_clears_it(cx: &mut TestAppContext) {
     let card = cx.update(|cx| view.read(cx).files.clone().unwrap());
     cx.update(|cx| {
         let card = card.read(cx);
-        assert!(!card.can_undo() || card.recent.as_ref().is_some_and(|s| !s.pending));
-        assert_eq!(card.recent.as_ref().map(|s| s.pending), Some(false));
+        let recent = card.module("recent-files").unwrap();
+        assert!(!card.can_undo() || !recent.pending);
+        assert!(!recent.pending);
     });
     click(cx, handle, "recent-files");
     cx.update(|cx| {
         let card = card.read(cx);
-        let recent = card.recent.as_ref().unwrap();
+        let recent = card.module("recent-files").unwrap();
         assert!(card.can_undo());
         assert!(recent.pending);
-        assert_eq!(recent.files.len(), 2);
-        assert!(recent.gsettings);
+        assert_eq!(recent.targets.len(), 3);
+        assert!(
+            recent
+                .targets
+                .iter()
+                .any(|t| t == "gsettings/remember-recent-files")
+        );
     });
     update(cx, handle, &card, |card, window, cx| {
         card.start_confirm(window, cx);
@@ -854,7 +872,7 @@ fn file_changes_lists_recent_files_and_undo_clears_it(cx: &mut TestAppContext) {
         let card = card.read(cx);
         assert!(card.restored);
         assert!(!card.can_undo());
-        assert_eq!(card.recent.as_ref().map(|s| s.pending), Some(false));
+        assert!(!card.module("recent-files").unwrap().pending);
     });
     assert_eq!(*mock.writes.lock().unwrap(), ["recent-files true", "undo"]);
 }
@@ -873,7 +891,7 @@ fn file_changes_collapses_paths_by_default_and_reveals_on_toggle_or_search(
         window.render_frame(cx);
         assert!(!card.read(cx).open);
         assert!(window.try_find("file-changes-notifications-row").is_none());
-        assert!(window.try_find("file-changes-recent-row").is_none());
+        assert!(window.try_find("file-changes-recent-files-row").is_none());
     })
     .unwrap();
     click(cx, handle, "file-changes-undo");
@@ -889,7 +907,7 @@ fn file_changes_collapses_paths_by_default_and_reveals_on_toggle_or_search(
         window.render_frame(cx);
         assert!(card.read(cx).open);
         assert!(window.try_find("file-changes-notifications-row").is_some());
-        assert!(window.try_find("file-changes-recent-row").is_some());
+        assert!(window.try_find("file-changes-recent-files-row").is_some());
     })
     .unwrap();
     click(cx, handle, "file-changes-toggle");

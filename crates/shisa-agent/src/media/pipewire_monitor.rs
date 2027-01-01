@@ -1,6 +1,7 @@
-use super::{MAX_OUTPUT, STATE, StreamId, number, pipewire_server};
+use super::{MAX_OUTPUT, SharedMediaState, StreamId, number, pipewire_server};
 use serde::Deserialize;
 use serde_json::Value;
+use shisa_core::commands::{self, Tool};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read};
 use std::os::unix::process::CommandExt;
@@ -50,11 +51,11 @@ impl Graph {
     }
 }
 
-fn publish(graph: Option<Arc<Graph>>) {
-    let mut state = STATE.0.lock().unwrap();
+fn publish(shared: &SharedMediaState, graph: Option<Arc<Graph>>) {
+    let mut state = shared.0.lock().unwrap();
     state.graph = graph;
     state.graph_revision = state.graph_revision.wrapping_add(1);
-    STATE.1.notify_all();
+    shared.1.notify_all();
 }
 
 pub(super) fn read_changes(reader: &mut impl Read) -> serde_json::Result<Vec<Value>> {
@@ -63,14 +64,23 @@ pub(super) fn read_changes(reader: &mut impl Read) -> serde_json::Result<Vec<Val
     ))
 }
 
-fn monitor() -> io::Result<()> {
+fn monitor(shared: &SharedMediaState) -> io::Result<()> {
     let parent = std::process::id();
-    let mut command = Command::new("/usr/bin/stdbuf");
+    let stdbuf = commands::resolve(Tool::Stdbuf)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "stdbuf not found"))?;
+    let pw_dump = commands::resolve(Tool::PwDump)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "pw-dump not found"))?;
+    let mut command = Command::new(stdbuf);
     command
-        .args(["-oL", "/usr/bin/pw-dump", "--monitor", "--no-colors"])
+        .arg("-oL")
+        .arg(pw_dump)
+        .args(["--monitor", "--no-colors"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
+    // SAFETY: The closure runs in the forked child before `exec` and only
+    // invokes async-signal-safe syscalls (`prctl`, `getppid`) and non-allocating
+    // static error construction.
     unsafe {
         command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
@@ -90,18 +100,18 @@ fn monitor() -> io::Result<()> {
     let mut graph = Graph::default();
     while let Ok(changes) = read_changes(&mut reader) {
         if graph.update(changes) {
-            publish(Some(Arc::new(graph.clone())));
+            publish(shared, Some(Arc::new(graph.clone())));
         }
     }
-    publish(None);
+    publish(shared, None);
     let _ = child.kill();
     child.wait()?;
     Ok(())
 }
 
-pub(super) fn watch() {
+pub(super) fn watch(shared: &SharedMediaState) {
     loop {
-        let _ = monitor();
+        let _ = monitor(shared);
         thread::sleep(Duration::from_secs(5));
     }
 }

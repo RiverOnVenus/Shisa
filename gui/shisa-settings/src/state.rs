@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 use shisa_core::dbus::{
     AppConfigSnapshot, DaemonDiagnostics, FaillockInfo, GlobalConfigSnapshot, LOCK_UNCONFIRMED,
-    LockRefusalReport, NotificationFileStatus, RecentFilesFileStatus, WindowLockReport,
-    lock_status,
+    LockRefusalReport, WindowLockReport, lock_status,
 };
 use shisa_core::i18n::{self, Language};
 use std::path::PathBuf;
@@ -172,42 +171,6 @@ impl From<FaillockInfo> for FaillockStatus {
             failures: info.failures,
             deny: info.deny,
             remaining_seconds: info.remaining_seconds,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct NotificationStatus {
-    pub config_path: Option<String>,
-    pub undo_pending: bool,
-    pub apps: Vec<String>,
-    pub config_error: Option<String>,
-}
-
-impl From<NotificationFileStatus> for NotificationStatus {
-    fn from(status: NotificationFileStatus) -> Self {
-        Self {
-            config_path: (!status.config_path.is_empty()).then_some(status.config_path),
-            undo_pending: status.undo_pending,
-            apps: status.apps,
-            config_error: (!status.config_error.is_empty()).then_some(status.config_error),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
-pub struct RecentFilesStatus {
-    pub pending: bool,
-    pub files: Vec<String>,
-    pub gsettings: bool,
-}
-
-impl From<RecentFilesFileStatus> for RecentFilesStatus {
-    fn from(status: RecentFilesFileStatus) -> Self {
-        Self {
-            pending: status.pending,
-            files: status.files,
-            gsettings: status.gsettings,
         }
     }
 }

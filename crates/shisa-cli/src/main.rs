@@ -241,7 +241,9 @@ impl PtyAgent {
             return PtyAgent(None);
         }
         let fd = notify.as_raw_fd();
-        let mut command = process::Command::new("/usr/bin/pkttyagent");
+        let mut command = process::Command::new(shisa_core::commands::resolve_or_default(
+            shisa_core::commands::Tool::Pkttyagent,
+        ));
         command
             .arg("--process")
             .arg(process::id().to_string())

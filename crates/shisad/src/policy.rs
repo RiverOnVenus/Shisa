@@ -555,7 +555,7 @@ impl State {
     }
 
     /// Atomic snapshot for the session agent (`GetAgentSnapshot`).
-    pub fn agent_snapshot(&self, uid: u32) -> AgentSnapshot {
+    pub fn agent_snapshot(&self, uid: u32, now: Instant) -> AgentSnapshot {
         let protected_apps = self
             .policy
             .users
@@ -571,6 +571,27 @@ impl State {
             notification_hiding: self.notification_hiding(uid),
             clear_clipboard_on_lock: self.clear_clipboard_on_lock(uid),
             disable_recent_files: self.disable_recent_files(uid),
+            next_ticket_expiry_ms: self.next_ticket_expiry_ms(uid, now),
+        }
+    }
+
+    /// Milliseconds until the user's earliest timed ticket expires, or `-1`
+    /// when no timed ticket is valid at `now`.
+    pub fn next_ticket_expiry_ms(&self, uid: u32, now: Instant) -> i64 {
+        let earliest = self
+            .tickets
+            .get(&uid)
+            .into_iter()
+            .flat_map(|apps| apps.values())
+            .filter(|ticket| ticket.valid_at(now))
+            .filter_map(|ticket| ticket.expires)
+            .min();
+        match earliest {
+            Some(expires) => expires
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, i64::MAX as u128) as i64,
+            None => -1,
         }
     }
 
@@ -2340,6 +2361,46 @@ mod tests {
         assert!(s.has_ticket(UID, "twin-a", t1));
         // Already-unlocked timed sibling is extended without emitting a duplicate unlock event.
         assert!(s.has_ticket(UID, "twin-b", t0 + Duration::from_secs(350)));
+    }
+
+    #[test]
+    fn agent_snapshot_reports_earliest_timed_ticket_expiry() {
+        let mut s = state();
+        let mut policy = s.policy().clone();
+        policy.users.get_mut(&UID).unwrap().apps[0].grace = Grace::Timed(Duration::from_secs(300));
+        policy.users.get_mut(&UID).unwrap().apps[2].grace = Grace::Timed(Duration::from_secs(60));
+        policy.users.get_mut(&UID).unwrap().apps[3].grace = Grace::UntilLock;
+        s.set_policy(policy);
+
+        let t0 = Instant::now();
+        assert_eq!(s.agent_snapshot(UID, t0).next_ticket_expiry_ms, -1);
+
+        // Until-lock tickets do not have a timed expiry.
+        s.grant(UID, "twin-b", t0).unwrap();
+        assert_eq!(s.agent_snapshot(UID, t0).next_ticket_expiry_ms, -1);
+
+        // Timed tickets pick the earliest remaining expiry in milliseconds.
+        s.grant(UID, "app", t0).unwrap();
+        assert_eq!(s.agent_snapshot(UID, t0).next_ticket_expiry_ms, 300_000);
+        s.grant(UID, "twin-a", t0 + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            s.agent_snapshot(UID, t0 + Duration::from_secs(10))
+                .next_ticket_expiry_ms,
+            60_000
+        );
+        // Once the shorter ticket expires, the remaining timed ticket dominates.
+        assert_eq!(
+            s.agent_snapshot(UID, t0 + Duration::from_secs(70))
+                .next_ticket_expiry_ms,
+            230_000
+        );
+        // After all timed tickets expire, only UntilLock remains -> -1.
+        assert_eq!(
+            s.agent_snapshot(UID, t0 + Duration::from_secs(301))
+                .next_ticket_expiry_ms,
+            -1
+        );
     }
 }
 

@@ -7,12 +7,12 @@
 //! changes caption, and a slow fallback poll covers same-basename child
 //! directories and sessions without KWin.
 
-use crate::{FaillockNotifier, daemon_reads, maybe_notify_faillock};
+use crate::lock_ops::daemon_reads;
 use shisa_core::dbus::ManagerProxyBlocking;
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 use tracing::{debug, warn};
@@ -43,25 +43,39 @@ struct Inbox {
     dolphin_wake: bool,
 }
 
-static INBOX: LazyLock<(Mutex<Inbox>, Condvar)> =
-    LazyLock::new(|| (Mutex::new(Inbox::default()), Condvar::new()));
+type SharedInbox = Arc<(Mutex<Inbox>, Condvar)>;
 
-pub(super) fn start(faillock_notifier: Arc<Mutex<FaillockNotifier>>) {
-    sync_folders();
-    thread::Builder::new()
-        .name("folders".into())
-        .spawn(move || run_loop(faillock_notifier))
-        .expect("folders thread");
+/// Instance-owned Dolphin folder unlock watcher without process-global statics.
+pub(crate) struct FolderRuntime {
+    inbox: SharedInbox,
 }
 
-pub(super) fn sync_folders() {
-    INBOX.0.lock().unwrap().folders_dirty = true;
-    INBOX.1.notify_all();
-}
+impl FolderRuntime {
+    pub(crate) fn start(on_unlock_failed: impl Fn() + Send + 'static) -> Self {
+        let inbox: SharedInbox = Arc::new((
+            Mutex::new(Inbox {
+                folders_dirty: true,
+                dolphin_wake: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_inbox = Arc::clone(&inbox);
+        thread::Builder::new()
+            .name("folders".into())
+            .spawn(move || run_loop(&worker_inbox, on_unlock_failed))
+            .expect("folders thread");
+        Self { inbox }
+    }
 
-pub(super) fn notify_dolphin(_pid: u32) {
-    INBOX.0.lock().unwrap().dolphin_wake = true;
-    INBOX.1.notify_all();
+    pub(crate) fn sync_folders(&self) {
+        self.inbox.0.lock().unwrap().folders_dirty = true;
+        self.inbox.1.notify_all();
+    }
+
+    pub(crate) fn notify_dolphin(&self, _pid: u32) {
+        self.inbox.0.lock().unwrap().dolphin_wake = true;
+        self.inbox.1.notify_all();
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -471,7 +485,7 @@ fn read_locked_folders() -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-fn unlock_folder(path: &str, faillock_notifier: &Mutex<FaillockNotifier>) -> bool {
+fn unlock_folder(path: &str, on_unlock_failed: &impl Fn()) -> bool {
     let conn = match Connection::system() {
         Ok(conn) => conn,
         Err(error) => {
@@ -490,23 +504,23 @@ fn unlock_folder(path: &str, faillock_notifier: &Mutex<FaillockNotifier>) -> boo
         Ok(()) => true,
         Err(error) => {
             debug!("folder unlock ({path}): {error}");
-            maybe_notify_faillock(&manager, faillock_notifier, true);
+            on_unlock_failed();
             false
         }
     }
 }
 
-fn run_loop(faillock_notifier: Arc<Mutex<FaillockNotifier>>) -> ! {
+fn run_loop(shared_inbox: &SharedInbox, on_unlock_failed: impl Fn()) -> ! {
     let mut watcher = Watcher::default();
     let mut dolphin = SessionDolphin::new();
     let mut has_windows = false;
     let mut followup = false;
     loop {
         let (dirty, woke) = {
-            let mut inbox = INBOX.0.lock().unwrap();
+            let mut inbox = shared_inbox.0.lock().unwrap();
             while !inbox.folders_dirty && !inbox.dolphin_wake {
                 if !watcher.has_locked() {
-                    inbox = INBOX.1.wait(inbox).unwrap();
+                    inbox = shared_inbox.1.wait(inbox).unwrap();
                     continue;
                 }
                 let timeout = if followup {
@@ -516,7 +530,7 @@ fn run_loop(faillock_notifier: Arc<Mutex<FaillockNotifier>>) -> ! {
                 } else {
                     IDLE_POLL
                 };
-                let (guard, result) = INBOX.1.wait_timeout(inbox, timeout).unwrap();
+                let (guard, result) = shared_inbox.1.wait_timeout(inbox, timeout).unwrap();
                 inbox = guard;
                 if result.timed_out() {
                     break;
@@ -536,7 +550,7 @@ fn run_loop(faillock_notifier: Arc<Mutex<FaillockNotifier>>) -> ! {
         has_windows = windows_present;
         if let Some((window, path)) = trigger {
             followup = false;
-            let unlocked = unlock_folder(&path, &faillock_notifier);
+            let unlocked = unlock_folder(&path, &on_unlock_failed);
             watcher.handle_unlock_result(&window, &path, unlocked, &mut dolphin);
         } else {
             followup = woke && watcher.has_locked();
@@ -548,6 +562,7 @@ fn run_loop(faillock_notifier: Arc<Mutex<FaillockNotifier>>) -> ! {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[derive(Default)]
     struct FakeDolphin {

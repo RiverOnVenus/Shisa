@@ -182,6 +182,10 @@ pub struct AgentSnapshot {
     pub notification_hiding: Vec<(String, bool)>,
     pub clear_clipboard_on_lock: bool,
     pub disable_recent_files: bool,
+    /// Milliseconds until the caller's earliest timed ticket expires.
+    /// Negative means no timed ticket is active (no tickets or until-lock only).
+    /// Zero means unknown or expiring immediately.
+    pub next_ticket_expiry_ms: i64,
 }
 
 /// Caller's global settings snapshot, encoded as a D-Bus `a{sv}` dictionary so

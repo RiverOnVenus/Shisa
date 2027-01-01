@@ -1,13 +1,14 @@
-//! The session bus API for the restore panel, CLI and KWin script.
+//! The session bus API for the restore panel, settings UI, CLI, and KWin script.
 
 use super::kwin::{KWinOwner, MAX_SNAPSHOT_BYTES, Ready, SNAPSHOT_FILE, parse_counts};
-use super::{WindowEvent, WindowEvents};
-use crate::{Action, ActionSender, media};
+use super::{SessionPrivacyOps, WindowEvent, WindowEvents};
+use crate::actions::{Action, ActionSender};
 use futures_channel::oneshot;
 use shisa_core::dbus::{
     NotificationFileStatus, RecentFilesFileStatus, WINDOW_BUS_NAME, WINDOW_PATH, WindowLockReport,
 };
 use shisa_core::error::{ErrorCode, ShisaError};
+use shisa_core::privacy::{HealthCheckItem, ModuleFileStatus, ModuleStatusReport};
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
@@ -21,6 +22,7 @@ pub(super) fn start(
     events: Arc<WindowEvents>,
     actions: ActionSender,
     ready: Arc<Ready>,
+    privacy_ops: Arc<dyn SessionPrivacyOps>,
 ) -> Option<Connection> {
     let kwin_owner = Arc::new(KWinOwner::default());
     let service = WindowService {
@@ -28,6 +30,7 @@ pub(super) fn start(
         actions,
         ready,
         kwin_owner: Arc::clone(&kwin_owner),
+        privacy_ops,
     };
     match Builder::session()
         .and_then(|builder| serve(builder, service))
@@ -55,6 +58,7 @@ struct WindowService {
     actions: ActionSender,
     ready: Arc<Ready>,
     kwin_owner: Arc<KWinOwner>,
+    privacy_ops: Arc<dyn SessionPrivacyOps>,
 }
 
 #[zbus::interface(name = "io.github.RiverOnVenus.Shisa.Window")]
@@ -63,20 +67,60 @@ impl WindowService {
         self.events.hidden_apps()
     }
 
+    async fn privacy_modules_status(&self) -> Result<Vec<ModuleStatusReport>, ShisaError> {
+        self.privacy_ops
+            .privacy_modules_status()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
+    }
+
+    async fn file_changes_status(&self) -> Result<Vec<ModuleFileStatus>, ShisaError> {
+        self.privacy_ops
+            .file_changes_status()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
+    }
+
+    async fn undo_file_changes(&self, module_id: String) -> Result<(), ShisaError> {
+        self.privacy_ops
+            .undo_file_changes(module_id)
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
+    }
+
+    async fn privacy_health_checks(&self) -> Result<Vec<HealthCheckItem>, ShisaError> {
+        self.privacy_ops
+            .privacy_health_checks()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
+    }
+
     async fn notifications_status(&self) -> Result<NotificationFileStatus, ShisaError> {
-        run_off_executor(shisa_core::notifications::status).await
+        self.privacy_ops
+            .notifications_status()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
     }
 
     async fn reset_notifications(&self) -> Result<(), ShisaError> {
-        run_off_executor(shisa_core::notifications::reset).await
+        self.privacy_ops
+            .reset_notifications()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
     }
 
     async fn recent_files_status(&self) -> Result<RecentFilesFileStatus, ShisaError> {
-        run_off_executor(shisa_core::recent_files::status).await
+        self.privacy_ops
+            .recent_files_status()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
     }
 
     async fn sync_recent_files(&self) -> Result<(), ShisaError> {
-        run_off_executor(shisa_core::recent_files::sync_now).await
+        self.privacy_ops
+            .sync_recent_files()
+            .await
+            .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
     }
 
     fn restore_window(&self, app: String) -> Result<(), ShisaError> {
@@ -219,7 +263,8 @@ impl WindowService {
         let Ok(windows) = serde_json::from_str(windows) else {
             return false;
         };
-        media::publish_windows((generation, sequence), windows)
+        self.events
+            .publish_media_windows((generation, sequence), windows)
     }
 
     /// The app lost or regained focus, or its last window closed. A last
@@ -260,29 +305,17 @@ impl WindowService {
         if let Ok(pid) = pid.parse::<u32>()
             && pid > 0
         {
-            crate::folders::notify_dolphin(pid);
+            self.events.notify_dolphin(pid);
         }
     }
-}
-
-/// Status reads and file resets open and lock user state files, so keep them
-/// off the executor that serves KWin's window reports.
-async fn run_off_executor<T: Send + 'static>(
-    work: fn() -> std::io::Result<T>,
-) -> Result<T, ShisaError> {
-    let (tx, rx) = oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    rx.await
-        .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
-        .map_err(|error| ShisaError::new(ErrorCode::IoFailed, error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::RecvItem;
     use shisa_core::dbus::WINDOW_INTERFACE;
+    use shisa_core::error::ShisaResult;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
@@ -294,6 +327,60 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.0.kill();
             let _ = self.0.wait();
+        }
+    }
+
+    struct DummyPrivacyOps;
+
+    impl SessionPrivacyOps for DummyPrivacyOps {
+        fn privacy_modules_status(
+            &self,
+        ) -> oneshot::Receiver<ShisaResult<Vec<ModuleStatusReport>>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(Vec::new()));
+            rx
+        }
+
+        fn file_changes_status(&self) -> oneshot::Receiver<ShisaResult<Vec<ModuleFileStatus>>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(Vec::new()));
+            rx
+        }
+
+        fn undo_file_changes(&self, _module_id: String) -> oneshot::Receiver<ShisaResult<()>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(()));
+            rx
+        }
+
+        fn privacy_health_checks(&self) -> oneshot::Receiver<ShisaResult<Vec<HealthCheckItem>>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(Vec::new()));
+            rx
+        }
+
+        fn notifications_status(&self) -> oneshot::Receiver<ShisaResult<NotificationFileStatus>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(NotificationFileStatus::default()));
+            rx
+        }
+
+        fn reset_notifications(&self) -> oneshot::Receiver<ShisaResult<()>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(()));
+            rx
+        }
+
+        fn recent_files_status(&self) -> oneshot::Receiver<ShisaResult<RecentFilesFileStatus>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(RecentFilesFileStatus::default()));
+            rx
+        }
+
+        fn sync_recent_files(&self) -> oneshot::Receiver<ShisaResult<()>> {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Ok(()));
+            rx
         }
     }
 
@@ -317,13 +404,14 @@ mod tests {
                 .unwrap()
                 .method_timeout(Duration::from_secs(3))
         };
-        let (events, actions, requests) = super::super::tests::events_with_actions(Arc::default());
+        let (events, actions, mailbox) = super::super::tests::events_with_actions();
         let kwin_owner = Arc::new(KWinOwner::default());
         let service = WindowService {
             events: Arc::new(events),
             actions,
             ready: Arc::default(),
             kwin_owner: Arc::clone(&kwin_owner),
+            privacy_ops: Arc::new(DummyPrivacyOps),
         };
         let _service = serve(connect(), service).unwrap().build().unwrap();
         kwin_owner.watch(&_service);
@@ -334,12 +422,12 @@ mod tests {
         let report = ("1", "1", "2\tapp");
 
         assert!(!window.call::<_, _, bool>("HiddenWindows", &report).unwrap());
-        assert!(requests.try_recv().is_err());
+        assert!(mailbox.try_recv().is_none());
         assert!(script.call::<_, _, bool>("HiddenWindows", &report).unwrap());
         let counts = HashMap::from([("app".to_owned(), 2u32)]);
         assert!(matches!(
-            requests.try_recv(),
-            Ok(Action::HiddenWindows((1, 1), reported)) if reported == counts
+            mailbox.try_recv(),
+            Some(RecvItem::Action(Action::HiddenWindows((1, 1), reported))) if reported == counts
         ));
         assert_eq!(
             window
@@ -369,13 +457,14 @@ mod tests {
                 .unwrap()
                 .method_timeout(Duration::from_secs(3))
         };
-        let (events, actions, requests) = super::super::tests::events_with_actions(Arc::default());
+        let (events, actions, mailbox) = super::super::tests::events_with_actions();
         let kwin_owner = Arc::new(KWinOwner::default());
         let service = WindowService {
             events: Arc::new(events),
             actions,
             ready: Arc::default(),
             kwin_owner: Arc::clone(&kwin_owner),
+            privacy_ops: Arc::new(DummyPrivacyOps),
         };
         let _service = serve(connect(), service).unwrap().build().unwrap();
         kwin_owner.watch(&_service);
@@ -389,10 +478,10 @@ mod tests {
                 Proxy::new(&connection, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).unwrap();
             proxy.call::<_, _, WindowLockReport>("LockAll", &())
         });
-        let Action::LockAllWithReply(reply) =
-            requests.recv_timeout(Duration::from_secs(3)).unwrap()
+        let RecvItem::Action(Action::LockAllWithReply(reply)) =
+            mailbox.recv_until(Some(std::time::Instant::now() + Duration::from_secs(3)))
         else {
-            panic!("LockAll must ask the action loop to perform the lock");
+            panic!("LockAll must ask the coordinator to perform the lock");
         };
         let report = WindowLockReport {
             status: 0,
@@ -403,5 +492,81 @@ mod tests {
         };
         reply.send(Ok(report.clone())).unwrap();
         assert_eq!(caller.join().unwrap().unwrap(), report);
+    }
+
+    #[test]
+    fn privacy_module_endpoints_serve_status_file_changes_health_and_undo() {
+        let mut bus = PrivateBus(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address", "--address"])
+                .arg(format!("unix:tmpdir={}", std::env::temp_dir().display()))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let connect = || {
+            Builder::address(address.trim())
+                .unwrap()
+                .method_timeout(Duration::from_secs(3))
+        };
+
+        let mailbox =
+            Arc::new(crate::actions::Mailbox::<crate::coordinator::InternalEvent>::default());
+        let privacy = crate::workers::PrivacyWorkerHandle::start(mailbox);
+        // Queue a status call before `initialize` to verify the worker holds
+        // early requests until the registry finishes registering all modules.
+        let early_status = privacy.privacy_modules_status();
+        privacy.initialize(false, false);
+        assert_eq!(
+            futures_lite::future::block_on(early_status)
+                .unwrap()
+                .unwrap()
+                .len(),
+            7
+        );
+
+        let (events, actions, _mailbox) = super::super::tests::events_with_actions();
+        let kwin_owner = Arc::new(KWinOwner::default());
+        let service = WindowService {
+            events: Arc::new(events),
+            actions,
+            ready: Arc::default(),
+            kwin_owner: Arc::clone(&kwin_owner),
+            privacy_ops: Arc::new(privacy.clone()),
+        };
+        let _service = serve(connect(), service).unwrap().build().unwrap();
+        let client = connect().build().unwrap();
+        let proxy = Proxy::new(&client, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).unwrap();
+
+        let modules: Vec<ModuleStatusReport> = proxy.call("PrivacyModulesStatus", &()).unwrap();
+        let ids: Vec<&str> = modules.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "clipboard",
+                "portable",
+                "recent-files",
+                "notifications",
+                "media",
+                "folders",
+                "windows"
+            ]
+        );
+
+        let checks: Vec<HealthCheckItem> = proxy.call("PrivacyHealthChecks", &()).unwrap();
+        assert!(
+            checks.iter().any(|c| c.module_id == "notifications"),
+            "expected notifications health check: {checks:?}"
+        );
+
+        let err = proxy
+            .call::<_, _, ()>("UndoFileChanges", &("nonexistent-module",))
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown privacy module"));
+        privacy.shutdown();
     }
 }

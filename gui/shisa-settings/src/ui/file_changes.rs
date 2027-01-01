@@ -1,25 +1,26 @@
-//! Extensions page collapsible file-changes card for undoing configuration edits.
+//! Extensions page collapsible file-changes card driven by unified
+//! `ModuleFileStatus` reports from registered privacy modules.
 
 use crate::assets::ICON_CHEVRON_DOWN;
 use crate::backend::SettingsBackend;
 use crate::i18n::{t, t_args};
-use crate::state::{NotificationStatus, RecentFilesStatus};
 use crate::theme::{TEXT_SM, TEXT_XS, mono_font, palette, tabular_nums};
 use crate::ui::components::{disclosure_body, setting_row};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shisa_core::i18n::Language;
+use shisa_core::privacy::ModuleFileStatus;
 use std::sync::Arc;
 use std::time::Duration;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(6);
+const GSETTINGS_TARGET_ID: &str = "gsettings/remember-recent-files";
 
 pub struct FileChangesCard {
     backend: Arc<dyn SettingsBackend>,
     lang: Language,
-    pub status: Option<NotificationStatus>,
-    pub recent: Option<RecentFilesStatus>,
+    pub modules: Vec<ModuleFileStatus>,
     pub open: bool,
     pub confirming: bool,
     pub working: bool,
@@ -61,8 +62,7 @@ impl FileChangesCard {
         let mut card = Self {
             backend,
             lang,
-            status: None,
-            recent: None,
+            modules: Vec::new(),
             open: false,
             confirming: false,
             working: false,
@@ -89,37 +89,64 @@ impl FileChangesCard {
         cx.notify();
     }
 
+    pub fn module(&self, id: &str) -> Option<&ModuleFileStatus> {
+        self.modules.iter().find(|entry| entry.module_id == id)
+    }
+
     pub fn can_undo(&self) -> bool {
-        let notifications = self
-            .status
-            .as_ref()
-            .is_some_and(|s| s.undo_pending && s.config_error.is_none());
-        let recent = self.recent.as_ref().is_some_and(|s| s.pending);
-        notifications || recent
+        self.modules.iter().all(|entry| entry.error.is_empty())
+            && self.modules.iter().any(|entry| entry.pending)
+    }
+
+    fn module_name(&self, entry: &ModuleFileStatus) -> String {
+        match self.lang {
+            Language::ZhCn if !entry.name_zh.is_empty() => entry.name_zh.clone(),
+            Language::En if !entry.name_en.is_empty() => entry.name_en.clone(),
+            _ if !entry.name_en.is_empty() => entry.name_en.clone(),
+            _ => entry.module_id.clone(),
+        }
+    }
+
+    fn target_label(&self, target: &str) -> String {
+        if target == GSETTINGS_TARGET_ID {
+            t(self.lang, "fileChanges.recent.gsettings")
+        } else {
+            target.to_owned()
+        }
+    }
+
+    fn summary_part(&self, entry: &ModuleFileStatus) -> Option<String> {
+        if entry.item_count == 0 {
+            return None;
+        }
+        let count = entry.item_count.to_string();
+        let key = if entry.item_unit == "apps" {
+            "fileChanges.summary.apps"
+        } else {
+            "fileChanges.summary.settings"
+        };
+        Some(t_args(self.lang, key, &[("count", &count)]))
+    }
+
+    fn row_count_text(&self, entry: &ModuleFileStatus) -> Option<String> {
+        if entry.item_count == 0 {
+            return None;
+        }
+        let count = entry.item_count.to_string();
+        let key = if entry.item_unit == "apps" {
+            "fileChanges.notifications.count"
+        } else {
+            "fileChanges.recent.count"
+        };
+        Some(t_args(self.lang, key, &[("count", &count)]))
     }
 
     fn summary_text(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        let pending_apps = self.status.as_ref().map(|s| s.apps.len()).unwrap_or(0);
-        if pending_apps > 0 {
-            let count = pending_apps.to_string();
-            parts.push(t_args(
-                self.lang,
-                "fileChanges.summary.apps",
-                &[("count", &count)],
-            ));
-        }
-        if let Some(recent) = &self.recent {
-            let count = recent.files.len() + usize::from(recent.gsettings);
-            if count > 0 {
-                let count_str = count.to_string();
-                parts.push(t_args(
-                    self.lang,
-                    "fileChanges.summary.settings",
-                    &[("count", &count_str)],
-                ));
-            }
-        }
+        let parts: Vec<String> = self
+            .modules
+            .iter()
+            .filter_map(|entry| self.summary_part(entry))
+            .collect();
         (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
@@ -142,53 +169,24 @@ impl FileChangesCard {
                 .map(|key| t(self.lang, key)),
             );
         }
-        let notifications_pending = self.status.as_ref().is_some_and(|s| s.undo_pending);
-        let recent_pending = self.recent.as_ref().is_some_and(|s| s.pending);
-        if self.restored && !notifications_pending && !recent_pending {
+        let any_pending = self.modules.iter().any(|entry| entry.pending);
+        if self.restored && !any_pending {
             header.push(t(self.lang, "fileChanges.restored"));
         }
         if !self.status_error.is_empty() || !self.action_error.is_empty() {
             header.push(t(self.lang, "fileChanges.error"));
         }
 
-        let path = self
-            .status
-            .as_ref()
-            .and_then(|s| s.config_path.as_deref())
-            .unwrap_or("$XDG_CONFIG_HOME/plasmanotifyrc");
-        let count_str = self
-            .status
-            .as_ref()
-            .map(|s| s.apps.len())
-            .unwrap_or(0)
-            .to_string();
-        let mut body = vec![
-            t(self.lang, "fileChanges.notifications.name"),
-            path.to_owned(),
-        ];
-        if count_str != "0" {
-            body.push(t_args(
-                self.lang,
-                "fileChanges.notifications.count",
-                &[("count", &count_str)],
-            ));
-        }
-        if let Some(recent) = &self.recent {
-            body.push(t(self.lang, "fileChanges.recent.name"));
-            body.extend(recent.files.iter().cloned());
-            if recent.gsettings {
-                body.push(t(self.lang, "fileChanges.recent.gsettings"));
-            }
-            let count = recent.files.len() + usize::from(recent.gsettings);
-            if count > 0 {
-                let count_str = count.to_string();
-                body.push(t_args(
-                    self.lang,
-                    "fileChanges.recent.count",
-                    &[("count", &count_str)],
-                ));
-            } else {
+        let mut body = Vec::new();
+        for entry in &self.modules {
+            body.push(self.module_name(entry));
+            if entry.targets.is_empty() {
                 body.push(t(self.lang, "fileChanges.recent.none"));
+            } else {
+                body.extend(entry.targets.iter().map(|target| self.target_label(target)));
+            }
+            if let Some(count) = self.row_count_text(entry) {
+                body.push(count);
             }
         }
         (header, body)
@@ -224,47 +222,32 @@ impl FileChangesCard {
         }
         let backend = self.backend.clone();
         self.reading = Some(cx.spawn_in(window, async move |this, cx| {
-            let (notifications, recent) =
-                futures_util::join!(backend.notification_status(), backend.recent_files_status());
+            let result = backend.file_changes_status().await;
             let _ = this.update(cx, |card, cx| {
                 card.reading = None;
                 let mut changed = false;
-                match notifications {
-                    Ok(status) => {
-                        let error = status.config_error.clone().unwrap_or_default();
+                match result {
+                    Ok(modules) => {
+                        let error = modules
+                            .iter()
+                            .find(|entry| !entry.error.is_empty())
+                            .map(|entry| entry.error.clone())
+                            .unwrap_or_default();
                         if card.status_error != error {
                             card.status_error = error;
                             changed = true;
                         }
-                        if card.status.as_ref() != Some(&status) {
-                            card.status = Some(status);
+                        if card.modules != modules {
+                            card.modules = modules;
                             changed = true;
                         }
                     }
                     Err(err) => {
-                        if card.status.is_some() {
-                            card.status = None;
+                        if !card.modules.is_empty() {
+                            card.modules.clear();
                             changed = true;
                         }
                         if card.status_error != err {
-                            card.status_error = err;
-                            changed = true;
-                        }
-                    }
-                }
-                match recent {
-                    Ok(status) => {
-                        if card.recent.as_ref() != Some(&status) {
-                            card.recent = Some(status);
-                            changed = true;
-                        }
-                    }
-                    Err(err) => {
-                        if card.recent.is_some() {
-                            card.recent = None;
-                            changed = true;
-                        }
-                        if card.status_error.is_empty() && card.status_error != err {
                             card.status_error = err;
                             changed = true;
                         }
@@ -314,14 +297,12 @@ impl FileChangesCard {
                 match res {
                     Ok(()) => {
                         card.restored = true;
-                        if let Some(ref mut s) = card.status {
-                            s.undo_pending = false;
-                            s.apps.clear();
-                        }
-                        if let Some(ref mut recent) = card.recent {
-                            recent.pending = false;
-                            recent.files.clear();
-                            recent.gsettings = false;
+                        for entry in &mut card.modules {
+                            entry.pending = false;
+                            entry.item_count = 0;
+                            if entry.item_unit != "apps" {
+                                entry.targets.clear();
+                            }
                         }
                     }
                     Err(err) => {
@@ -344,12 +325,6 @@ impl Render for FileChangesCard {
         let mono = mono_font(cx);
         let lang = self.lang;
         let can_undo = self.can_undo();
-        let pending_apps = self.status.as_ref().map(|s| s.apps.len()).unwrap_or(0);
-        let config_path = self
-            .status
-            .as_ref()
-            .and_then(|s| s.config_path.clone())
-            .unwrap_or_else(|| "$XDG_CONFIG_HOME/plasmanotifyrc".to_owned());
         let summary = self.summary_text();
         let show_restored = self.restored && !can_undo;
         let err_detail = if !self.action_error.is_empty() {
@@ -451,54 +426,20 @@ impl Render for FileChangesCard {
         );
 
         if self.open {
-            let mut body = disclosure_body(p).child(
-                setting_row(false)
-                    .id("file-changes-notifications-row")
-                    .test_support()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_color(p.fg)
-                                    .child(t(lang, "fileChanges.notifications.name")),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(3.0))
-                                    .font(mono.clone())
-                                    .text_size(TEXT_XS)
-                                    .text_color(p.muted)
-                                    .child(config_path),
-                            ),
-                    )
-                    .when(pending_apps > 0, |this| {
-                        let count_str = pending_apps.to_string();
-                        this.child(
-                            div()
-                                .ml_auto()
-                                .whitespace_nowrap()
-                                .text_size(TEXT_SM)
-                                .font_features(tabular_nums())
-                                .text_color(p.muted)
-                                .child(t_args(
-                                    lang,
-                                    "fileChanges.notifications.count",
-                                    &[("count", &count_str)],
-                                )),
-                        )
-                    }),
-            );
+            let mut body = disclosure_body(p);
+            for entry in &self.modules {
+                let row_id = SharedString::from(format!("file-changes-{}-row", entry.module_id));
+                let title = self.module_name(entry);
+                let targets: Vec<String> = entry
+                    .targets
+                    .iter()
+                    .map(|target| self.target_label(target))
+                    .collect();
+                let count_text = self.row_count_text(entry);
 
-            if let Some(recent) = &self.recent {
-                let recent_count = recent.files.len() + usize::from(recent.gsettings);
-                let count_str = recent_count.to_string();
                 body = body.child(
                     setting_row(false)
-                        .id("file-changes-recent-row")
+                        .id(row_id)
                         .test_support()
                         .child(
                             div()
@@ -506,12 +447,8 @@ impl Render for FileChangesCard {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .child(
-                                    div()
-                                        .text_color(p.fg)
-                                        .child(t(lang, "fileChanges.recent.name")),
-                                )
-                                .when(recent.files.is_empty() && !recent.gsettings, |this| {
+                                .child(div().text_color(p.fg).child(title))
+                                .when(targets.is_empty(), |this| {
                                     this.child(
                                         div()
                                             .mt(px(3.0))
@@ -520,26 +457,16 @@ impl Render for FileChangesCard {
                                             .child(t(lang, "fileChanges.recent.none")),
                                     )
                                 })
-                                .children(recent.files.iter().map(|path| {
+                                .children(targets.into_iter().map(|target| {
                                     div()
                                         .mt(px(3.0))
                                         .font(mono.clone())
                                         .text_size(TEXT_XS)
                                         .text_color(p.muted)
-                                        .child(path.clone())
-                                }))
-                                .when(recent.gsettings, |this| {
-                                    this.child(
-                                        div()
-                                            .mt(px(3.0))
-                                            .font(mono.clone())
-                                            .text_size(TEXT_XS)
-                                            .text_color(p.muted)
-                                            .child(t(lang, "fileChanges.recent.gsettings")),
-                                    )
-                                }),
+                                        .child(target)
+                                })),
                         )
-                        .when(recent_count > 0, |this| {
+                        .when_some(count_text, |this, text| {
                             this.child(
                                 div()
                                     .ml_auto()
@@ -547,11 +474,7 @@ impl Render for FileChangesCard {
                                     .text_size(TEXT_SM)
                                     .font_features(tabular_nums())
                                     .text_color(p.muted)
-                                    .child(t_args(
-                                        lang,
-                                        "fileChanges.recent.count",
-                                        &[("count", &count_str)],
-                                    )),
+                                    .child(text),
                             )
                         }),
                 );

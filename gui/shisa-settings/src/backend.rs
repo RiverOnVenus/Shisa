@@ -12,19 +12,17 @@
 //! session agent is absent.
 
 use crate::icons::{IconResolver, ResolvedIcon};
-use crate::state::{
-    DiagInfo, FaillockStatus, LaunchEntry, LockRefusalSummary, LockResult, NotificationStatus,
-    RecentFilesStatus,
-};
+use crate::state::{DiagInfo, FaillockStatus, LaunchEntry, LockRefusalSummary, LockResult};
 use futures_util::StreamExt;
 use futures_util::future::select;
 use shisa_core::dbus::{
     AppConfigSnapshot, AppStatus, BUS_NAME, FolderStatus, GlobalConfigSnapshot, InstalledAppRow,
-    LOCK_UNCONFIRMED, ManagerProxy, NotificationFileStatus, OptionChange, RecentFilesFileStatus,
-    ResolvedApp, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH, WindowLockReport, service_absent,
+    LOCK_UNCONFIRMED, ManagerProxy, OptionChange, ResolvedApp, WINDOW_BUS_NAME, WINDOW_INTERFACE,
+    WINDOW_PATH, WindowLockReport, service_absent,
 };
 use shisa_core::i18n::{self, Language};
 use shisa_core::plasma_notifications;
+use shisa_core::privacy::ModuleFileStatus;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -58,8 +56,7 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn app_config(&self, app_id: String) -> BoxFuture<'_, R<AppConfigSnapshot>>;
     fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<ResolvedApp>>;
     fn notification_recognized(&self, app_id: String) -> BoxFuture<'_, bool>;
-    fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>>;
-    fn recent_files_status(&self) -> BoxFuture<'_, R<RecentFilesStatus>>;
+    fn file_changes_status(&self) -> BoxFuture<'_, R<Vec<ModuleFileStatus>>>;
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>>;
     fn global_config(&self) -> BoxFuture<'_, R<GlobalConfigSnapshot>>;
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>>;
@@ -277,10 +274,18 @@ trait WindowAgent {
     fn hidden_apps(&self) -> zbus::Result<HashMap<String, u32>>;
     fn restore_window(&self, app: &str) -> zbus::Result<()>;
     fn lock_all(&self) -> zbus::Result<WindowLockReport>;
-    fn notifications_status(&self) -> zbus::Result<NotificationFileStatus>;
-    fn reset_notifications(&self) -> zbus::Result<()>;
-    fn recent_files_status(&self) -> zbus::Result<RecentFilesFileStatus>;
+    fn file_changes_status(&self) -> zbus::Result<Vec<ModuleFileStatus>>;
+    fn undo_file_changes(&self, module_id: &str) -> zbus::Result<()>;
     fn sync_recent_files(&self) -> zbus::Result<()>;
+}
+
+fn method_missing_or_absent(error: &zbus::Error) -> bool {
+    service_absent(error)
+        || matches!(
+            error,
+            zbus::Error::MethodError(name, _, _)
+                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+        )
 }
 
 fn lock_all_fallback_allowed(error: &zbus::Error) -> bool {
@@ -525,45 +530,38 @@ impl LiveBackend {
         WindowAgentProxy::new(&connection).await.ok()
     }
 
-    async fn read_notification_file_status(&self) -> R<NotificationStatus> {
+    async fn read_module_file_changes(&self) -> R<Vec<ModuleFileStatus>> {
         if let Some(agent) = self.session_agent().await {
-            match agent.notifications_status().await {
-                Ok(status) => return Ok(status.into()),
-                Err(error) if service_absent(&error) => {}
+            match agent.file_changes_status().await {
+                Ok(modules) => return Ok(modules),
+                Err(error) if method_missing_or_absent(&error) => {}
                 Err(error) => return Err(zbus_err(error)),
             }
         }
-        smol::unblock(shisa_core::notifications::status)
-            .await
-            .map(NotificationStatus::from)
-            .map_err(io_err)
+        smol::unblock(|| {
+            Ok::<_, std::io::Error>(vec![
+                shisa_core::notifications::file_status()?,
+                shisa_core::recent_files::file_status()?,
+            ])
+        })
+        .await
+        .map_err(io_err)
     }
 
-    async fn reset_notification_files(&self) -> R<()> {
+    async fn undo_session_file_changes(&self) -> R<()> {
         if let Some(agent) = self.session_agent().await {
-            match agent.reset_notifications().await {
+            match agent.undo_file_changes("").await {
                 Ok(()) => return Ok(()),
-                Err(error) if service_absent(&error) => {}
+                Err(error) if method_missing_or_absent(&error) => {}
                 Err(error) => return Err(zbus_err(error)),
             }
         }
-        smol::unblock(shisa_core::notifications::reset)
-            .await
-            .map_err(io_err)
-    }
-
-    async fn read_recent_files_file_status(&self) -> R<RecentFilesStatus> {
-        if let Some(agent) = self.session_agent().await {
-            match agent.recent_files_status().await {
-                Ok(status) => return Ok(status.into()),
-                Err(error) if service_absent(&error) => {}
-                Err(error) => return Err(zbus_err(error)),
-            }
-        }
-        smol::unblock(shisa_core::recent_files::status)
-            .await
-            .map(RecentFilesStatus::from)
-            .map_err(io_err)
+        smol::unblock(|| {
+            shisa_core::notifications::reset()?;
+            shisa_core::recent_files::sync_now()
+        })
+        .await
+        .map_err(io_err)
     }
 
     async fn sync_recent_files(&self) -> R<()> {
@@ -674,68 +672,56 @@ impl SettingsBackend for LiveBackend {
         })
     }
 
-    fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>> {
+    fn file_changes_status(&self) -> BoxFuture<'_, R<Vec<ModuleFileStatus>>> {
         Box::pin(async {
-            let mut status = self.read_notification_file_status().await?;
-            if !status.undo_pending {
-                let conn = self.links.system().await?;
-                let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
-                status.undo_pending = !manager
-                    .get_agent_snapshot()
-                    .await
-                    .map_err(zbus_err)?
-                    .notification_hiding
-                    .is_empty();
-            }
-            Ok(status)
-        })
-    }
-
-    fn recent_files_status(&self) -> BoxFuture<'_, R<RecentFilesStatus>> {
-        Box::pin(async {
+            let mut modules = self.read_module_file_changes().await?;
             let conn = self.links.system().await?;
             let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
-            let disabled = manager
-                .get_global_config()
-                .await
-                .map_err(zbus_err)?
-                .disable_recent_files;
-            let mut status = self.read_recent_files_file_status().await?;
-            status.pending |= disabled;
-            Ok(status)
+            let snapshot = manager.get_agent_snapshot().await.map_err(zbus_err)?;
+            for entry in &mut modules {
+                match entry.module_id.as_str() {
+                    "notifications" => {
+                        entry.pending |= !snapshot.notification_hiding.is_empty();
+                    }
+                    "recent-files" => {
+                        entry.pending |= snapshot.disable_recent_files;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(modules)
         })
     }
 
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         Box::pin(async {
-            let status = self.read_notification_file_status().await?;
-            if let Some(error) = status.config_error {
+            let modules = self.read_module_file_changes().await?;
+            if let Some(error) = modules
+                .iter()
+                .find(|entry| !entry.error.is_empty())
+                .map(|entry| entry.error.clone())
+            {
                 return Err(error);
             }
             let manager = self.change_manager().await?;
             self.changed(manager.disable_notification_hiding().await)?;
-            self.reset_notification_files().await?;
             let disabled = manager
                 .get_global_config()
                 .await
                 .map_err(zbus_err)?
                 .disable_recent_files;
-            let saved = self.read_recent_files_file_status().await?;
-            if disabled || saved.pending {
-                if disabled {
-                    self.changed(
-                        manager
-                            .set_option(
-                                "",
-                                "disable_recent_files",
-                                zbus::zvariant::Value::from(false),
-                            )
-                            .await,
-                    )?;
-                }
-                self.sync_recent_files().await?;
+            if disabled {
+                self.changed(
+                    manager
+                        .set_option(
+                            "",
+                            "disable_recent_files",
+                            zbus::zvariant::Value::from(false),
+                        )
+                        .await,
+                )?;
             }
-            Ok(())
+            self.undo_session_file_changes().await
         })
     }
 

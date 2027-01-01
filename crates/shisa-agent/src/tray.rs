@@ -1,6 +1,6 @@
-use super::{
-    Action, LOCKED_ICON, OFFLINE_ICON, RESTORABLE_ICON, TrayState, mixed_ring_icon,
-    mixed_ring_step, text,
+use crate::actions::Action;
+use crate::tray_state::{
+    LOCKED_ICON, OFFLINE_ICON, RESTORABLE_ICON, TrayState, mixed_ring_icon, mixed_ring_step, text,
 };
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Category, Status, Tray};

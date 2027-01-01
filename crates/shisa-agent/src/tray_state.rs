@@ -1,17 +1,13 @@
-//! Tray icon state, ticket accounting, post-lock refusal summary, and watchers.
+//! Tray icon projection state, ticket accounting, and refusal summary helpers.
 
 use crate::actions::ActionSender;
-use crate::lock_ops::daemon_reads;
 use ksni::blocking::Handle;
-use shisa_core::dbus::{AppStatus, FaillockInfo, LockRefusalReport, ManagerProxyBlocking};
+use shisa_core::dbus::{AppStatus, FaillockInfo, LockRefusalReport};
 use shisa_core::desktop::{Env, display_names};
-use shisa_core::i18n::{self, Language, faillock_lockout_text};
+use shisa_core::i18n::{Language, faillock_lockout_text};
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::thread;
 use std::time::{Duration, Instant};
 use tracing::debug;
-use zbus::blocking::Connection;
 
 pub(crate) const OFFLINE_ICON: &str = "shisa-tray-offline-symbolic";
 /// Used while at least one concealed window would ask for the app-lock
@@ -52,8 +48,9 @@ pub(crate) fn mixed_ring_icon(step: usize) -> String {
     format!("shisa-tray-mixed-{step}-symbolic")
 }
 
-/// Rate-limits `pam_faillock` lockout notifications across launch refusals and
-/// tray unlock failures. Resets immediately once the lockout clears.
+/// Rate-limits `pam_faillock` lockout notifications across launch refusals,
+/// tray unlock failures, and folder unlock failures. Owned exclusively by the
+/// coordinator. Resets immediately once the lockout clears.
 #[derive(Default)]
 pub(crate) struct FaillockNotifier {
     last_notified: Option<Instant>,
@@ -104,6 +101,20 @@ pub(crate) struct LockRefusalSummary {
     pub(crate) app_names: Vec<String>,
 }
 
+/// Pure view projection published one-way from the coordinator to `ksni`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TraySnapshot {
+    pub(crate) protected_count: usize,
+    pub(crate) has_folders: bool,
+    pub(crate) hidden_windows: ((u64, u64), HashMap<String, u32>),
+    pub(crate) ticketed: Option<TicketCounts>,
+    pub(crate) last_lock: Option<String>,
+    pub(crate) refusals: LockRefusalSummary,
+    pub(crate) offline: bool,
+    pub(crate) ticket_grants: HashMap<String, Instant>,
+    pub(crate) language: Language,
+}
+
 pub(crate) struct TrayState {
     pub(crate) protected_count: usize,
     pub(crate) has_folders: bool,
@@ -116,17 +127,26 @@ pub(crate) struct TrayState {
     pub(crate) refusals: LockRefusalSummary,
     pub(crate) offline: bool,
     /// Ticket grants expected to bring a concealed window back, with the
-    /// deadline for its hidden report. The daemon allows the window at the
-    /// same time as the ticket, but KWin reports it hidden until it applies
-    /// the change, so ticket reads keep the previous ring color while the
-    /// window is still coming back.
+    /// deadline for its hidden report.
     pub(crate) ticket_grants: HashMap<String, Instant>,
-    /// The interface language, re-read while the tray runs.
+    /// The interface language pushed by the coordinator.
     pub(crate) language: Language,
     pub(crate) actions: ActionSender,
 }
 
 impl TrayState {
+    pub(crate) fn apply_snapshot(&mut self, snapshot: &TraySnapshot) {
+        self.protected_count = snapshot.protected_count;
+        self.has_folders = snapshot.has_folders;
+        self.hidden_windows = snapshot.hidden_windows.clone();
+        self.ticketed = snapshot.ticketed;
+        self.last_lock = snapshot.last_lock.clone();
+        self.refusals = snapshot.refusals.clone();
+        self.offline = snapshot.offline;
+        self.ticket_grants = snapshot.ticket_grants.clone();
+        self.language = snapshot.language;
+    }
+
     pub(crate) fn hidden_count(&self) -> u64 {
         self.hidden_windows
             .1
@@ -142,11 +162,9 @@ impl TrayState {
     }
 }
 
-/// Where the tray state lives. The agent uses the ksni handle. Tests use a
-/// plain mutex, so the ticket-lock paths below run on real threads without a
-/// StatusNotifier host.
+/// Sink for one-way coordinator tray projections. Production uses `ksni`'s
+/// `Handle<TrayState>`; tests use a plain mutex.
 pub(crate) trait TrayCell {
-    /// Run `f` on the tray state. `None` means the tray has shut down.
     fn update<R>(&self, f: impl FnOnce(&mut TrayState) -> R) -> Option<R>;
 }
 
@@ -161,21 +179,6 @@ pub(crate) fn text(language: Language, zh: &'static str, en: &'static str) -> &'
     match language {
         Language::ZhCn => zh,
         Language::En => en,
-    }
-}
-
-/// Follow the language the settings window saves. The preference is a small
-/// file, so re-reading it every couple of seconds is cheaper than a watcher
-/// and still makes a change visible without restarting the tray.
-pub(crate) fn watch_language(handle: Handle<TrayState>) -> ! {
-    let mut shown = i18n::current();
-    loop {
-        thread::sleep(Duration::from_secs(2));
-        let now = i18n::current();
-        if now != shown {
-            shown = now;
-            let _ = handle.update(|tray| tray.language = now);
-        }
     }
 }
 
@@ -196,7 +199,7 @@ pub(crate) fn ticketed_counts(apps: &[AppStatus], hidden: &HashMap<String, u32>)
     counts
 }
 
-/// What one ticket poll should show. `Skip` keeps the last value because
+/// What one ticket check should show. `Skip` keeps the last value because
 /// shisad is offline, `Confirmed` replaces it with the daemon's ticket
 /// counts, and `Unconfirmed` is a read that did not come back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,10 +209,7 @@ pub(crate) enum TicketPoll {
     Unconfirmed,
 }
 
-/// Decide the tray's ticket state for one poll. Kept apart from the loop so
-/// the decisions can be tested without a live agent. The loop only asks for
-/// a poll when a read is needed, so a missing read means the daemon did not
-/// answer.
+/// Decide the tray's ticket state for one daemon read.
 pub(crate) fn ticket_poll(
     hidden: &HashMap<String, u32>,
     offline: bool,
@@ -224,43 +224,80 @@ pub(crate) fn ticket_poll(
     }
 }
 
-/// Reads the daemon's ticket state after a hidden-window report. The action
-/// thread uses it to publish the new hidden set together with its ticket
-/// counts, so a hide that is still ticketed goes straight to amber instead
-/// of showing the blue unconfirmed fallback until the next poll.
-#[derive(Default)]
-pub(crate) struct TicketReader(Option<Connection>);
-
-impl TicketReader {
-    /// The daemon's ticket counts for the current hidden set. `None` means
-    /// the daemon could not be asked, which keeps the tray on the unconfirmed
-    /// fallback, the same decision `ticket_poll` makes.
-    pub(crate) fn read(&mut self, hidden: &HashMap<String, u32>) -> Option<TicketCounts> {
-        if self.0.is_none() {
-            // This read runs on the action thread, which also serves the tray
-            // and the restore panel, under the same lock as the ticket poll
-            // and the refresh. The connection's default timeout would hold
-            // all of them for seconds when shisad hangs.
-            self.0 = daemon_reads().ok();
-        }
-        let apps = self
-            .0
-            .as_ref()
-            .and_then(|conn| ManagerProxyBlocking::new(conn).ok())
-            .and_then(|manager| manager.list_apps().ok());
-        if apps.is_none() {
-            // Reconnect on the next read: the bus may have restarted.
-            self.0 = None;
-        }
-        apps.map(|apps| ticketed_counts(&apps, hidden))
+/// Remember a ticket grant that should bring its window back. Only an app the
+/// script still reports hidden needs the hold: a grant for a window that is
+/// already visible changes no concealed state.
+pub(crate) fn hold_ticket_grant_map(
+    hidden: &HashMap<String, u32>,
+    ticket_grants: &mut HashMap<String, Instant>,
+    app: &str,
+    now: Instant,
+) {
+    if hidden.contains_key(app) {
+        ticket_grants.insert(app.to_string(), now + TICKET_GRANT_HOLD);
     }
 }
 
-/// Publish a script's hidden-window report together with the ticket counts
-/// read after it arrived. Both fields change in one update so the ring goes
-/// from green straight to amber when the hidden app still has a ticket,
-/// instead of showing the blue unconfirmed fallback first. `None` for the
-/// counts means the daemon could not be asked and keeps that fallback.
+/// Apply one daemon `StateChanged` signal to the ticket-grant hold map.
+pub(crate) fn apply_state_change_map(
+    hidden: &HashMap<String, u32>,
+    ticket_grants: &mut HashMap<String, Instant>,
+    app: &str,
+    unlocked: bool,
+    now: Instant,
+) {
+    if unlocked {
+        hold_ticket_grant_map(hidden, ticket_grants, app, now);
+    } else {
+        ticket_grants.remove(app);
+    }
+}
+
+/// Publish a ticket count while respecting active grant holds (BP-14).
+pub(crate) fn publish_ticket_state_fields(
+    current: &mut Option<TicketCounts>,
+    ticket_grants: &mut HashMap<String, Instant>,
+    ticketed: Option<TicketCounts>,
+    now: Instant,
+) {
+    ticket_grants.retain(|_, until| now < *until);
+    let dropped = matches!(
+        (ticketed, *current),
+        (Some(next), Some(prev))
+            if next.hidden < prev.hidden || (next.total == 0 && prev.total > 0)
+    );
+    if dropped || ticket_grants.is_empty() {
+        *current = ticketed;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn hold_ticket_grant(tray: &mut TrayState, app: &str, now: Instant) {
+    hold_ticket_grant_map(&tray.hidden_windows.1, &mut tray.ticket_grants, app, now);
+}
+
+#[cfg(test)]
+pub(crate) fn apply_state_change(tray: &mut TrayState, app: &str, unlocked: bool, now: Instant) {
+    apply_state_change_map(
+        &tray.hidden_windows.1,
+        &mut tray.ticket_grants,
+        app,
+        unlocked,
+        now,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn publish_ticket_state(tray: &mut TrayState, ticketed: Option<TicketCounts>) {
+    publish_ticket_state_fields(
+        &mut tray.ticketed,
+        &mut tray.ticket_grants,
+        ticketed,
+        Instant::now(),
+    );
+}
+
+#[cfg(test)]
 pub(crate) fn apply_hidden_windows(
     tray: &mut TrayState,
     version: (u64, u64),
@@ -270,94 +307,33 @@ pub(crate) fn apply_hidden_windows(
     if version <= tray.hidden_windows.0 {
         return false;
     }
-    // A report that no longer lists the granted app means its window came
-    // back (or closed), so the grant's hold has served its purpose.
     let now = Instant::now();
     tray.ticket_grants
         .retain(|app, until| now < *until && counts.contains_key(app));
     tray.hidden_windows = (version, counts);
-    publish_ticket_state(tray, ticketed);
+    publish_ticket_state_fields(&mut tray.ticketed, &mut tray.ticket_grants, ticketed, now);
     true
 }
 
-/// Apply a script's hidden-window report with the ticket counts `read` takes
-/// for it. An older or repeated report is dropped before the read.
-///
-/// The ticket lock covers the read and the update, so a concurrent refresh or
-/// poll cannot interleave a count taken from older daemon state (BP-16 in
-/// docs/bug-properties.md). The read stays outside the tray update because
-/// that closure holds the tray's state lock.
-pub(crate) fn report_hidden_windows(
-    tray: &impl TrayCell,
-    ticket_sync: &Mutex<()>,
-    version: (u64, u64),
-    counts: HashMap<String, u32>,
-    read: impl FnOnce(&HashMap<String, u32>) -> Option<TicketCounts>,
-) {
-    let _sync = ticket_sync.lock().unwrap();
-    let fresh = tray
-        .update(|tray| version > tray.hidden_windows.0)
-        .unwrap_or(false);
-    if !fresh {
-        return;
-    }
-    let ticketed = read(&counts);
-    let _ = tray.update(|tray| apply_hidden_windows(tray, version, counts, ticketed));
-}
-
-/// Remember a ticket grant that should bring its window back. Only an app the
-/// script still reports hidden needs the hold: a grant for a window that is
-/// already visible changes no concealed state.
-pub(crate) fn hold_ticket_grant(tray: &mut TrayState, app: &str, now: Instant) {
-    if tray.hidden_windows.1.contains_key(app) {
-        tray.ticket_grants
-            .insert(app.to_string(), now + TICKET_GRANT_HOLD);
-    }
-}
-
-/// Apply one daemon ticket report. A grant that should bring a concealed
-/// window back starts a hold, and a revoked ticket ends any hold for that app:
-/// a lock's confirmed zero count must reach the ring at once.
-pub(crate) fn apply_state_change(tray: &mut TrayState, app: &str, unlocked: bool, now: Instant) {
-    if unlocked {
-        hold_ticket_grant(tray, app, now);
-    } else {
-        tray.ticket_grants.remove(app);
-    }
-}
-
-/// Publish a ticket state read from the daemon. While a grant is expected to
-/// bring a concealed window back, the ring keeps its previous color: the
-/// ticket exists before KWin reports the window shown, so counting it now
-/// would flash amber. A confirmed drop still applies when the concealed count
-/// falls or every ticket is gone, because a revocation or a lock can only
-/// move the ring toward the locked state. An unrelated ticket expiring while
-/// the grant is pending does not interrupt the hold.
-pub(crate) fn publish_ticket_state(tray: &mut TrayState, ticketed: Option<TicketCounts>) {
-    let now = Instant::now();
-    tray.ticket_grants.retain(|_, until| now < *until);
-    let dropped = matches!(
-        (ticketed, tray.ticketed),
-        (Some(next), Some(current))
-            if next.hidden < current.hidden || (next.total == 0 && current.total > 0)
-    );
-    if dropped || tray.ticket_grants.is_empty() {
-        tray.ticketed = ticketed;
-    }
-}
-
-/// Apply one background ticket poll. Runs under the ticket lock, so the
-/// count was read against the same hidden set that is still current.
+#[cfg(test)]
 pub(crate) fn apply_ticket_poll(tray: &mut TrayState, poll: TicketPoll) {
+    let now = Instant::now();
     match poll {
         TicketPoll::Skip => {}
-        TicketPoll::Confirmed(ticketed) => publish_ticket_state(tray, Some(ticketed)),
-        TicketPoll::Unconfirmed => publish_ticket_state(tray, None),
+        TicketPoll::Confirmed(ticketed) => publish_ticket_state_fields(
+            &mut tray.ticketed,
+            &mut tray.ticket_grants,
+            Some(ticketed),
+            now,
+        ),
+        TicketPoll::Unconfirmed => {
+            publish_ticket_state_fields(&mut tray.ticketed, &mut tray.ticket_grants, None, now)
+        }
     }
 }
 
-/// Whether the background poll needs to read the daemon. A concealed window
-/// always needs a read, and so does any ticket count until a read confirms
+/// Whether the coordinator still needs a ticket check. A concealed window
+/// always needs checks, and so does any active ticket until a read confirms
 /// that no protected app has one. A missing count is unconfirmed, not zero.
 pub(crate) fn needs_ticket_poll(
     hidden: &HashMap<String, u32>,
@@ -367,7 +343,7 @@ pub(crate) fn needs_ticket_poll(
 }
 
 /// Interpret a `RefusalsSinceLock` call. A transient bus error returns `None`
-/// so the tray keeps its last known value instead of clearing it.
+/// so the coordinator keeps its last known value instead of clearing it.
 pub(crate) fn read_refusals(result: zbus::Result<LockRefusalReport>) -> Option<LockRefusalReport> {
     match result {
         Ok(refusals) => Some(refusals),
@@ -382,121 +358,36 @@ pub(crate) fn resolve_app_names(ids: &[String]) -> Vec<String> {
     display_names(ids, &Env::current())
 }
 
-/// Read the post-lock refusal summary under the ticket lock and publish it to
-/// the tray when it changed. Desktop display names are resolved outside the
-/// tray lock and only when the refused app list changed.
-pub(crate) fn sync_refusals(
-    tray: &impl TrayCell,
-    ticket_sync: &Mutex<()>,
-    read: impl FnOnce() -> Option<LockRefusalReport>,
+/// Pure refusal-summary cache updater used by `daemon_io` and unit tests so
+/// desktop display names are only resolved when `app_ids` change.
+pub(crate) fn update_refusal_summary(
+    current: &mut LockRefusalSummary,
+    report: Option<LockRefusalReport>,
     resolve: impl FnOnce(&[String]) -> Vec<String>,
-) {
-    let _sync = ticket_sync.lock().unwrap();
+) -> bool {
     let Some(LockRefusalReport {
         generation,
         count,
         app_ids,
-    }) = read()
+    }) = report
     else {
-        return;
+        return false;
     };
-    let current = tray.update(|tray| {
-        (
-            tray.refusals.generation,
-            tray.refusals.count,
-            tray.refusals.app_ids.clone(),
-            tray.refusals.app_names.clone(),
-        )
-    });
-    let Some((cur_gen, cur_count, cur_ids, cur_names)) = current else {
-        return;
-    };
-    if (generation, count) == (cur_gen, cur_count) && app_ids == cur_ids {
-        return;
+    if (generation, count) == (current.generation, current.count) && app_ids == current.app_ids {
+        return false;
     }
     let app_names = if count == 0 || app_ids.is_empty() {
         Vec::new()
-    } else if app_ids == cur_ids && !cur_names.is_empty() {
-        cur_names
+    } else if app_ids == current.app_ids && !current.app_names.is_empty() {
+        current.app_names.clone()
     } else {
         resolve(&app_ids)
     };
-    let _ = tray.update(|tray| {
-        tray.refusals = LockRefusalSummary {
-            generation,
-            count,
-            app_ids,
-            app_names,
-        };
-    });
-}
-
-/// Keep the ticket state fresh. A ticket expiring is a lazy check with no
-/// signal, so the tray would keep showing a password-free state after the
-/// grace period ended. Two seconds matches the language watcher and the
-/// restore panel's poll. The bus call runs while a window is hidden, while a
-/// ticket is still counted, or until the first read confirms there is none.
-pub(crate) fn watch_ticket_state(handle: Handle<TrayState>, ticket_sync: &Mutex<()>) {
-    let mut connection: Option<Connection> = None;
-    loop {
-        thread::sleep(Duration::from_secs(2));
-        let poll = poll_tickets(&handle, ticket_sync, || {
-            if connection.is_none() {
-                connection = daemon_reads().ok();
-            }
-            connection
-                .as_ref()
-                .map(|conn| ManagerProxyBlocking::new(conn).and_then(|manager| manager.list_apps()))
-        });
-        match poll {
-            None => return,
-            // A failed read is not proof that a ticket is still valid. The
-            // tray dropped to the unconfirmed state, so reconnect next tick.
-            Some(TicketPoll::Unconfirmed) => connection = None,
-            Some(TicketPoll::Confirmed(_)) => {
-                // While windows are hidden or tickets are active, also refresh
-                // the post-lock refusal summary so refused launches on already
-                // running apps (which do not emit LaunchRefused) reach the
-                // tray tooltip promptly.
-                sync_refusals(
-                    &handle,
-                    ticket_sync,
-                    || {
-                        connection
-                            .as_ref()
-                            .and_then(|conn| ManagerProxyBlocking::new(conn).ok())
-                            .and_then(|manager| read_refusals(manager.refusals_since_lock()))
-                    },
-                    resolve_app_names,
-                );
-            }
-            Some(TicketPoll::Skip) => {}
-        }
-    }
-}
-
-/// One background ticket poll. `read` asks the daemon and runs only when a
-/// read is needed and shisad is online. `None` means the tray shut down.
-///
-/// The read and the update happen under the same lock the refresh and the
-/// hidden report use, so a count taken before a lock or unlock cannot land
-/// after a fresher one (BP-16 in docs/bug-properties.md).
-pub(crate) fn poll_tickets(
-    tray: &impl TrayCell,
-    ticket_sync: &Mutex<()>,
-    read: impl FnOnce() -> Option<zbus::Result<Vec<AppStatus>>>,
-) -> Option<TicketPoll> {
-    let _sync = ticket_sync.lock().unwrap();
-    let (hidden, offline, ticketed) =
-        tray.update(|tray| (tray.hidden_windows.1.clone(), tray.offline, tray.ticketed))?;
-    // A missing count is unconfirmed, not zero, so it also needs a read.
-    if !needs_ticket_poll(&hidden, ticketed) {
-        return Some(TicketPoll::Skip);
-    }
-    let read = if offline { None } else { read() };
-    let poll = ticket_poll(&hidden, offline, read);
-    if poll != TicketPoll::Skip {
-        tray.update(|tray| apply_ticket_poll(tray, poll))?;
-    }
-    Some(poll)
+    *current = LockRefusalSummary {
+        generation,
+        count,
+        app_ids,
+        app_names,
+    };
+    true
 }

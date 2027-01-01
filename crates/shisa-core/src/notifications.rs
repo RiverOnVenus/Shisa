@@ -8,11 +8,10 @@ mod tests;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 
 use crate::dbus::{ManagerProxyBlocking, NotificationFileStatus};
 use crate::plasma_notifications::{Groups, plain_group_name};
+use crate::privacy::{HEALTH_NOTE, HEALTH_OK, HEALTH_PROBLEM, HealthCheckItem, ModuleFileStatus};
 use serde::Serialize;
 use tracing::{debug, warn};
 
@@ -21,28 +20,6 @@ use state::{Apps, Journal, Original, PendingHide};
 
 const KEYS: [&str; 3] = ["ShowPopups", "ShowInHistory", "ShowBadges"];
 const HIDDEN: &str = "false";
-
-static CONCEALER: LazyLock<Mutex<Concealer>> = LazyLock::new(Mutex::default);
-static READS: AtomicU64 = AtomicU64::new(1);
-
-/// Number a `WindowStates` read while holding the lock that orders the
-/// reads. The threads publish after releasing it, so an older reply could
-/// otherwise undo the notifications change of a newer one.
-pub fn next_read() -> u64 {
-    READS.fetch_add(1, Ordering::Relaxed)
-}
-
-pub fn sync(
-    read: u64,
-    protected: &[String],
-    allowed: &[String],
-    manager: &ManagerProxyBlocking<'_>,
-) {
-    CONCEALER
-        .lock()
-        .unwrap()
-        .sync(read, || apply(protected, allowed, manager));
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Coverage {
@@ -68,10 +45,6 @@ impl Coverage {
     }
 }
 
-pub fn coverage() -> Coverage {
-    CONCEALER.lock().unwrap().coverage
-}
-
 /// Orders the window-state reads that reach the notification layer. Only
 /// the newest read number is applied.
 #[derive(Default)]
@@ -81,6 +54,21 @@ pub struct Concealer {
 }
 
 impl Concealer {
+    pub fn coverage(&self) -> Coverage {
+        self.coverage
+    }
+
+    pub fn sync_with_manager(
+        &mut self,
+        read: u64,
+        protected: &[String],
+        allowed: &[String],
+        manager: &ManagerProxyBlocking<'_>,
+    ) -> Coverage {
+        self.sync(read, || apply(protected, allowed, manager));
+        self.coverage
+    }
+
     pub fn sync(&mut self, read: u64, apply: impl FnOnce() -> io::Result<Coverage>) {
         if read < self.read {
             debug!(read, last = self.read, "dropping an older window state");
@@ -445,6 +433,72 @@ pub fn status() -> io::Result<NotificationFileStatus> {
         apps: status.apps,
         config_error: status.config_error.unwrap_or_default(),
     })
+}
+
+pub fn file_status() -> io::Result<ModuleFileStatus> {
+    let status = status()?;
+    let target = if status.config_path.is_empty() {
+        "$XDG_CONFIG_HOME/plasmanotifyrc".to_owned()
+    } else {
+        status.config_path
+    };
+    Ok(ModuleFileStatus {
+        module_id: "notifications".to_owned(),
+        name_en: "Notification hiding".to_owned(),
+        name_zh: "通知隐藏".to_owned(),
+        pending: status.undo_pending,
+        targets: vec![target],
+        item_count: status.apps.len() as u32,
+        item_unit: "apps".to_owned(),
+        snapshot_available: status.snapshot_available,
+        error: status.config_error,
+    })
+}
+
+pub fn health_checks() -> Vec<HealthCheckItem> {
+    let mut items = Vec::new();
+    if plasma::editor_available() {
+        items.push(HealthCheckItem {
+            module_id: "notifications".to_owned(),
+            check_id: "kwriteconfig6".to_owned(),
+            severity: HEALTH_OK,
+            summary_en: "kwriteconfig6 is available for notification hiding".to_owned(),
+            summary_zh: "kwriteconfig6 可用于通知隐藏".to_owned(),
+            fix_en: String::new(),
+            fix_zh: String::new(),
+        });
+    } else {
+        items.push(HealthCheckItem {
+            module_id: "notifications".to_owned(),
+            check_id: "kwriteconfig6".to_owned(),
+            severity: HEALTH_NOTE,
+            summary_en: "kwriteconfig6 is missing, so notification hiding is unavailable. Locking is unaffected".to_owned(),
+            summary_zh: "没有 kwriteconfig6，通知隐藏不可用，锁定不受影响".to_owned(),
+            fix_en: "Install kconfig (Arch), kf6-kconfig (Fedora), or libkf6config-bin (Debian)".to_owned(),
+            fix_zh: "安装 kconfig（Arch）、kf6-kconfig（Fedora）或 libkf6config-bin（Debian）".to_owned(),
+        });
+    }
+    if let Err(error) = status().and_then(|status| {
+        if status.config_error.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid(status.config_error))
+        }
+    }) {
+        items.push(HealthCheckItem {
+            module_id: "notifications".to_owned(),
+            check_id: "journal".to_owned(),
+            severity: HEALTH_PROBLEM,
+            summary_en: format!("notification backup or plasmanotifyrc error: {error}"),
+            summary_zh: format!("通知备份或 plasmanotifyrc 异常：{error}"),
+            fix_en:
+                "Inspect $XDG_CONFIG_HOME/plasmanotifyrc and $XDG_STATE_HOME/shisa/notifications"
+                    .to_owned(),
+            fix_zh: "请检查 $XDG_CONFIG_HOME/plasmanotifyrc 与 $XDG_STATE_HOME/shisa/notifications"
+                .to_owned(),
+        });
+    }
+    items
 }
 
 pub fn reset() -> io::Result<()> {

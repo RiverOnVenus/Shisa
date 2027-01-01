@@ -14,4 +14,5 @@ unverified integration boundaries explicitly.
 - [Folder protection](folder-protection.md)
 - [Authentication](authentication.md)
 - [Window management](window-management.md)
+- [Privacy modules](privacy-modules.md)
 - [Configuration and interfaces](configuration.md)

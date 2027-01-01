@@ -1,12 +1,9 @@
 //! Launching and activating `shisa-settings` from the session agent.
 
-use crate::window::SharedBackend;
-use shisa_core::dbus::{
-    BUS_NAME, SETTINGS_BUS_NAME, SETTINGS_INTERFACE, SETTINGS_PATH, service_absent,
-};
+use shisa_core::commands::{self, Tool};
+use shisa_core::dbus::{SETTINGS_BUS_NAME, SETTINGS_INTERFACE, SETTINGS_PATH, service_absent};
 use std::env;
-use std::process::Command;
-use std::thread;
+use std::process::{Child, Command};
 use std::time::Duration;
 use tracing::{debug, error, info};
 use zbus::blocking::{Connection, Proxy};
@@ -28,11 +25,6 @@ pub(crate) fn missing_display_env(
 
 /// The display variables the systemd user manager knows about and this
 /// process lacks.
-///
-/// A user unit can start before the compositor exports `WAYLAND_DISPLAY` or
-/// `DISPLAY` to the manager, so the agent's own environment may not have
-/// them. The GPUI settings window cannot open without one, so the missing
-/// values are copied from the manager onto the child.
 fn display_env_with(session: Option<&Connection>) -> Vec<(String, String)> {
     missing_display_env(
         |key| env::var_os(key).is_some(),
@@ -94,17 +86,21 @@ fn settings_session_connection() -> zbus::Result<Connection> {
         .build()
 }
 
-/// Reuses one session-bus connection on the action thread for activating an
-/// already resident settings process and querying missing display variables.
+/// Reuses one session-bus connection on the auxiliary worker for activating an
+/// already resident settings process, querying missing display variables, and
+/// reaping spawned `systemd-run` launchers without per-launch reaper threads.
 #[derive(Default)]
-pub(crate) struct SettingsClient(Option<Connection>);
+pub(crate) struct SettingsClient {
+    conn: Option<Connection>,
+    children: Vec<Child>,
+}
 
 impl SettingsClient {
     fn connection(&mut self) -> Option<&Connection> {
-        if self.0.is_none() {
-            self.0 = settings_session_connection().ok();
+        if self.conn.is_none() {
+            self.conn = settings_session_connection().ok();
         }
-        self.0.as_ref()
+        self.conn.as_ref()
     }
 
     fn activate_existing(&mut self, restore: bool) -> bool {
@@ -121,93 +117,74 @@ impl SettingsClient {
             Ok(_) => true,
             Err(error) => {
                 if !service_absent(&error) {
-                    self.0 = None;
+                    self.conn = None;
                 }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
+    pub(crate) fn reap_children(&mut self) {
+        self.children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    /// Open or activate `shisa-settings`. Returns `true` when the coordinator
+    /// should schedule KWin window activation retries (`!restore`).
+    pub(crate) fn open(&mut self, restore: bool) -> bool {
+        self.reap_children();
+        if self.activate_existing(restore) {
+            info!("settings activated");
+            return !restore;
+        }
+        let bin = settings_binary();
+        let missing = display_env_with(self.connection());
+        if !missing.is_empty() {
+            debug!(
+                keys = missing.len(),
+                "settings: display env from the user manager"
+            );
+        }
+        let args: &[&str] = if restore { &["--restore-windows"] } else { &[] };
+        match spawn_settings_process(&bin, args, missing) {
+            Ok(child) => {
+                info!("settings opened");
+                self.children.push(child);
+                !restore
+            }
+            Err(e) => {
+                error!("settings: {e}");
                 false
             }
         }
     }
 }
 
-/// The absolute settings path keeps a user-writable directory earlier in PATH
-/// from supplying the launcher. `SHISA_SETTINGS_BIN` overrides it for
-/// development. Arch, Fedora, and Debian install the settings binary and
-/// systemd-run at these paths.
+/// Resolve `shisa-settings` from trusted system directories (or
+/// `SHISA_SETTINGS_BIN` during development) so a user-writable directory
+/// earlier in PATH cannot supply the launcher.
 fn settings_binary() -> std::path::PathBuf {
-    env::var_os("SHISA_SETTINGS_BIN")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| "/usr/bin/shisa-settings".into())
+    commands::resolve_or_default(Tool::ShisaSettings)
 }
 
 fn spawn_settings_process(
     bin: &std::path::Path,
     extra_args: &[&str],
     missing: Vec<(String, String)>,
-) -> std::io::Result<std::process::Child> {
+) -> std::io::Result<Child> {
     // The agent's user unit is a cgroup. Stopping or restarting it would kill
     // every process in that group, including an open settings window. A
     // transient scope gives the window its own lifetime, so the user can
     // keep reading the health line while the agent is down.
-    let mut settings = Command::new("/usr/bin/systemd-run");
+    let mut settings = Command::new(commands::resolve_or_default(Tool::SystemdRun));
     settings
         .args(["--user", "--scope", "--collect", "--quiet", "--"])
         .arg(bin)
         .args(extra_args)
         .envs(missing);
     settings.spawn()
-}
-
-/// The tray brings an already open settings window forward. Wayland ignores
-/// the toolkit's focus request without an activation token, so ask the
-/// backend for it, the same way it restores an app. Two tries cover a window
-/// that is still being created.
-fn raise_settings(backend: &SharedBackend) {
-    let backend = backend.clone();
-    thread::spawn(move || {
-        for delay in [Duration::from_millis(300), Duration::from_millis(900)] {
-            thread::sleep(delay);
-            if let Some(backend) = backend.lock().unwrap().as_mut() {
-                backend.activate(BUS_NAME);
-            }
-        }
-    });
-}
-
-pub(crate) fn open_settings(
-    backend: &SharedBackend,
-    settings_client: &mut SettingsClient,
-    restore: bool,
-) {
-    if settings_client.activate_existing(restore) {
-        info!("settings activated");
-        if !restore {
-            raise_settings(backend);
-        }
-        return;
-    }
-    let bin = settings_binary();
-    let missing = display_env_with(settings_client.connection());
-    if !missing.is_empty() {
-        debug!(
-            keys = missing.len(),
-            "settings: display env from the user manager"
-        );
-    }
-    let args: &[&str] = if restore { &["--restore-windows"] } else { &[] };
-    match spawn_settings_process(&bin, args, missing) {
-        // The agent outlives every settings process, so each launch that
-        // nobody waits for stays a zombie. A second instance exits at once
-        // after forwarding activation over D-Bus, so the count grows quickly.
-        Ok(child) => {
-            info!("settings opened");
-            if !restore {
-                raise_settings(backend);
-            }
-            thread::spawn(move || {
-                let mut child = child;
-                let _ = child.wait();
-            });
-        }
-        Err(e) => error!("settings: {e}"),
-    }
 }

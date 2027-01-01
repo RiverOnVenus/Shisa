@@ -485,7 +485,11 @@ impl ManagerIface {
         #[zbus(connection)] conn: &AsyncConnection,
     ) -> Result<AgentSnapshot, ShisaError> {
         let uid = self.caller_uid(conn, &hdr).await?;
-        Ok(self.state.lock().unwrap().agent_snapshot(uid))
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .agent_snapshot(uid, Instant::now()))
     }
 
     async fn disable_notification_hiding(

@@ -223,6 +223,8 @@ struct KWinOwnerState {
 
 impl KWinOwner {
     pub(super) fn watch(self: &Arc<Self>, conn: &Connection) {
+        use futures_lite::StreamExt;
+
         let Ok(rule) = zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
             .sender("org.freedesktop.DBus")
@@ -233,7 +235,12 @@ impl KWinOwner {
         else {
             return;
         };
-        let Ok(stream) = zbus::blocking::MessageIterator::for_match_rule(rule, conn, None) else {
+        let async_conn = conn.inner().clone();
+        let Ok(mut stream) = futures_lite::future::block_on(zbus::MessageStream::for_match_rule(
+            rule,
+            &async_conn,
+            None,
+        )) else {
             return;
         };
         {
@@ -244,39 +251,36 @@ impl KWinOwner {
             state.owner = None;
         }
         let target = Arc::clone(self);
-        if std::thread::Builder::new()
-            .name("kwin-owner".into())
-            .spawn(move || {
-                for message in stream {
-                    let Ok(message) = message else {
-                        break;
-                    };
-                    let Some(signal) = zbus::fdo::NameOwnerChanged::from_message(message) else {
-                        continue;
-                    };
-                    let Ok(args) = signal.args() else {
-                        continue;
-                    };
-                    let next = args.new_owner().as_ref().map(|name| name.to_string());
+        async_conn
+            .executor()
+            .spawn(
+                async move {
+                    while let Some(message) = stream.next().await {
+                        let Ok(message) = message else {
+                            break;
+                        };
+                        let Some(signal) = zbus::fdo::NameOwnerChanged::from_message(message)
+                        else {
+                            continue;
+                        };
+                        let Ok(args) = signal.args() else {
+                            continue;
+                        };
+                        let next = args.new_owner().as_ref().map(|name| name.to_string());
+                        let mut state = target.state.lock().unwrap();
+                        state.version += 1;
+                        state.owner = next;
+                        state.known = true;
+                    }
                     let mut state = target.state.lock().unwrap();
+                    state.watching = false;
+                    state.known = false;
                     state.version += 1;
-                    state.owner = next;
-                    state.known = true;
-                }
-                let mut state = target.state.lock().unwrap();
-                state.watching = false;
-                state.known = false;
-                state.version += 1;
-                state.owner = None;
-            })
-            .is_err()
-        {
-            let mut state = self.state.lock().unwrap();
-            state.watching = false;
-            state.known = false;
-            state.version += 1;
-            state.owner = None;
-        }
+                    state.owner = None;
+                },
+                "kwin-owner",
+            )
+            .detach();
     }
 
     /// The KWin script is the only sender allowed to report window state, focus,

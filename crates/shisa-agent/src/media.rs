@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shisa_core::commands::{self, Tool};
 use shisa_core::files::{WriteDurability, read_small_file, write_atomic};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -7,7 +8,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tracing::{debug, warn};
 use zbus::blocking::proxy::Builder;
@@ -16,6 +17,7 @@ use zbus::names::BusName;
 use zbus::proxy::CacheProperties;
 
 const POLL: Duration = Duration::from_millis(500);
+const MONITOR_SELF_HEAL_POLL: Duration = Duration::from_secs(5);
 const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
 
@@ -32,45 +34,88 @@ struct Desired {
     graph_revision: u64,
 }
 
-static STATE: LazyLock<(Mutex<Desired>, Condvar)> =
-    LazyLock::new(|| (Mutex::new(Desired::default()), Condvar::new()));
+type SharedMediaState = Arc<(Mutex<Desired>, Condvar)>;
 
-pub(super) fn publish(read: u64, protected: &[String], allowed: &[String]) {
-    let mut state = STATE.0.lock().unwrap();
-    if read <= state.read {
-        return;
-    }
-    state.read = read;
-    state.protected = protected.iter().cloned().collect();
-    state.locked = protected
-        .iter()
-        .filter(|app| !allowed.contains(app))
-        .cloned()
-        .collect();
-    STATE.1.notify_all();
+/// Instance-owned playback muting controller without process-global statics.
+pub(crate) struct MediaRuntime {
+    state: SharedMediaState,
 }
 
-pub(super) fn publish_windows(version: (u64, u64), windows: Vec<(u32, String)>) -> bool {
-    let mut windows: HashMap<_, _> = windows
-        .into_iter()
-        .filter_map(|(pid, app)| Some((pid, (Process::read(pid)?.started, app))))
-        .collect();
-    let mut state = STATE.0.lock().unwrap();
-    if version <= state.version {
-        return false;
-    }
-    for (pid, (started, app)) in &state.windows {
-        if !windows.contains_key(pid)
-            && state.protected.contains(app)
-            && Process::read(*pid).is_some_and(|process| process.started == *started)
-        {
-            windows.insert(*pid, (*started, app.clone()));
+impl MediaRuntime {
+    pub(crate) fn start() -> Option<Self> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+        if let Err(error) = fs::create_dir_all(runtime.join("shisa")) {
+            warn!("media snapshots: {error}");
+            return None;
         }
+        let state: SharedMediaState = Arc::new((Mutex::new(Desired::default()), Condvar::new()));
+        {
+            let state = Arc::clone(&state);
+            if let Err(error) = std::thread::Builder::new()
+                .name("media".into())
+                .spawn(move || run(&runtime, &state))
+            {
+                warn!("media worker: {error}");
+            }
+        }
+        {
+            let state = Arc::clone(&state);
+            if let Err(error) = std::thread::Builder::new()
+                .name("pipewire".into())
+                .spawn(move || pipewire_monitor::watch(&state))
+            {
+                warn!("PipeWire monitor: {error}");
+            }
+        }
+        if std::env::var("SHISA_PAUSE_MEDIA").as_deref() == Ok("1") {
+            let state = Arc::clone(&state);
+            if let Err(error) = std::thread::Builder::new()
+                .name("mpris".into())
+                .spawn(move || watch_players(&state))
+            {
+                warn!("MPRIS worker: {error}");
+            }
+        }
+        Some(Self { state })
     }
-    state.version = version;
-    state.windows = windows;
-    STATE.1.notify_all();
-    true
+
+    pub(crate) fn publish(&self, read: u64, protected: &[String], allowed: &[String]) {
+        let mut state = self.state.0.lock().unwrap();
+        if read <= state.read {
+            return;
+        }
+        state.read = read;
+        state.protected = protected.iter().cloned().collect();
+        state.locked = protected
+            .iter()
+            .filter(|app| !allowed.contains(app))
+            .cloned()
+            .collect();
+        self.state.1.notify_all();
+    }
+
+    pub(crate) fn publish_windows(&self, version: (u64, u64), windows: Vec<(u32, String)>) -> bool {
+        let mut windows: HashMap<_, _> = windows
+            .into_iter()
+            .filter_map(|(pid, app)| Some((pid, (Process::read(pid)?.started, app))))
+            .collect();
+        let mut state = self.state.0.lock().unwrap();
+        if version <= state.version {
+            return false;
+        }
+        for (pid, (started, app)) in &state.windows {
+            if !windows.contains_key(pid)
+                && state.protected.contains(app)
+                && Process::read(*pid).is_some_and(|process| process.started == *started)
+            {
+                windows.insert(*pid, (*started, app.clone()));
+            }
+        }
+        state.version = version;
+        state.windows = windows;
+        self.state.1.notify_all();
+        true
+    }
 }
 
 struct Process {
@@ -82,6 +127,7 @@ struct Process {
 impl Process {
     fn read(pid: u32) -> Option<Self> {
         let path = PathBuf::from(format!("/proc/{pid}"));
+        // SAFETY: `geteuid` takes no arguments and has no safety preconditions.
         if fs::metadata(&path).ok()?.uid() != unsafe { libc::geteuid() } {
             return None;
         }
@@ -200,12 +246,14 @@ struct Inventory {
 }
 
 fn bounded_command(
-    program: &str,
+    program: &Path,
     args: &[&str],
     env: impl IntoIterator<Item = (&'static str, PathBuf)>,
 ) -> Option<Vec<u8>> {
-    let mut child = Command::new("/usr/bin/timeout")
-        .args(["--kill-after=0.1", "0.5", program])
+    let timeout = commands::resolve(Tool::Timeout)?;
+    let mut child = Command::new(timeout)
+        .args(["--kill-after=0.1", "0.5"])
+        .arg(program)
         .args(args)
         .env("LC_ALL", "C")
         .envs(env)
@@ -224,8 +272,9 @@ fn bounded_command(
     (status.success() && read.ok()? as u64 <= MAX_OUTPUT).then_some(data)
 }
 
-fn command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    bounded_command(program, args, [])
+fn command(tool: Tool, args: &[&str]) -> Option<Vec<u8>> {
+    let program = commands::resolve(tool)?;
+    bounded_command(&program, args, [])
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -307,8 +356,9 @@ fn pulse_command(runtime: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let address = format!("--server=unix:{}", socket.to_str()?);
     let mut command_args = vec![address.as_str(), "--format=json"];
     command_args.extend_from_slice(args);
+    let pactl = commands::resolve(Tool::Pactl)?;
     bounded_command(
-        "/usr/bin/pactl",
+        &pactl,
         &command_args,
         [
             ("PULSE_COOKIE", runtime.join("shisa/pulse-cookie")),
@@ -402,7 +452,7 @@ fn set_mute(runtime: &Path, stream: &Stream, mute: bool, restoring: bool) -> boo
     match stream.id.server {
         Server::PipeWire(_) => {
             let set = |param: &str| {
-                command("/usr/bin/pw-cli", &["set-param", &index, "Props", param]).is_some()
+                command(Tool::PwCli, &["set-param", &index, "Props", param]).is_some()
             };
             set(&format!("{{ softMute: {mute} }}"))
                 && (!restoring || mute || set(&format!("{{ mute: {} }}", stream.muted)))
@@ -541,7 +591,7 @@ fn pause_players(connection: &Connection, locked: &impl Fn(u32) -> bool) -> zbus
     Ok(())
 }
 
-fn run(runtime: &Path) {
+fn run(runtime: &Path, shared: &SharedMediaState) {
     let path = runtime.join("shisa/media-snapshots.json");
     let mut snapshots = Snapshots::load(&path);
     let mut skipped_pulse = false;
@@ -557,12 +607,12 @@ fn run(runtime: &Path) {
                 .is_ok()
         })
     };
-    let mut state = STATE.0.lock().unwrap();
+    let mut state = shared.0.lock().unwrap();
     loop {
         if state.read == 0
             || (snapshots.saved.is_empty() && (state.locked.is_empty() || state.version.0 == 0))
         {
-            state = STATE.1.wait(state).unwrap();
+            state = shared.1.wait(state).unwrap();
             continue;
         }
         let desired = state.clone();
@@ -578,8 +628,8 @@ fn run(runtime: &Path) {
             .as_ref()
             .and_then(|graph| pipewire(graph.values(), &process))
             .or_else(|| {
-                let dump = serde_json::from_slice::<Vec<Value>>(&command("/usr/bin/pw-dump", &[])?)
-                    .ok()?;
+                let dump =
+                    serde_json::from_slice::<Vec<Value>>(&command(Tool::PwDump, &[])?).ok()?;
                 pipewire(dump.iter(), &process)
             })
             .or_else(|| pulse(runtime, &process, &mut skipped_pulse));
@@ -590,17 +640,22 @@ fn run(runtime: &Path) {
                 owner,
                 store,
                 |stream, mute, restoring| {
-                    current_stream(&desired, stream.id)
+                    current_stream(shared, &desired, stream.id)
                         && Process::read(stream.id.pid)
                             .is_some_and(|proc| proc.started == stream.id.started)
                         && set_mute(runtime, stream, mute, restoring)
                 },
             );
         }
-        state = STATE.0.lock().unwrap();
-        state = STATE
+        state = shared.0.lock().unwrap();
+        let wait = if state.graph.is_some() {
+            MONITOR_SELF_HEAL_POLL
+        } else {
+            POLL
+        };
+        state = shared
             .1
-            .wait_timeout_while(state, POLL, |state| {
+            .wait_timeout_while(state, wait, |state| {
                 same_policy(state, &desired) && state.graph_revision == desired.graph_revision
             })
             .unwrap()
@@ -612,8 +667,8 @@ fn same_policy(state: &Desired, desired: &Desired) -> bool {
     state.read == desired.read && state.version == desired.version
 }
 
-fn current_stream(desired: &Desired, id: StreamId) -> bool {
-    let state = STATE.0.lock().unwrap();
+fn current_stream(shared: &SharedMediaState, desired: &Desired, id: StreamId) -> bool {
+    let state = shared.0.lock().unwrap();
     same_policy(&state, desired)
         && match id.server {
             Server::PipeWire(_) => state
@@ -624,12 +679,12 @@ fn current_stream(desired: &Desired, id: StreamId) -> bool {
         }
 }
 
-fn watch_players() {
+fn watch_players(shared: &SharedMediaState) {
     let mut connection = None;
-    let mut state = STATE.0.lock().unwrap();
+    let mut state = shared.0.lock().unwrap();
     loop {
         if state.locked.is_empty() || state.version.0 == 0 {
-            state = STATE.1.wait(state).unwrap();
+            state = shared.1.wait(state).unwrap();
             continue;
         }
         let desired = state.clone();
@@ -641,48 +696,19 @@ fn watch_players() {
         }
         if let Some(connection) = &connection {
             let _ = pause_players(connection, &|pid| {
-                same_policy(&STATE.0.lock().unwrap(), &desired)
+                same_policy(&shared.0.lock().unwrap(), &desired)
                     && owner(&desired, &Process::read, pid)
                         .is_some_and(|app| desired.locked.contains(&app))
             });
         }
-        state = STATE.0.lock().unwrap();
-        state = STATE
+        state = shared.0.lock().unwrap();
+        state = shared
             .1
             .wait_timeout_while(state, Duration::from_secs(1), |state| {
                 same_policy(state, &desired)
             })
             .unwrap()
             .0;
-    }
-}
-
-pub(super) fn start() {
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
-        return;
-    };
-    if let Err(error) = fs::create_dir_all(runtime.join("shisa")) {
-        warn!("media snapshots: {error}");
-        return;
-    }
-    if let Err(error) = std::thread::Builder::new()
-        .name("media".into())
-        .spawn(move || run(&runtime))
-    {
-        warn!("media worker: {error}");
-    }
-    if let Err(error) = std::thread::Builder::new()
-        .name("pipewire".into())
-        .spawn(pipewire_monitor::watch)
-    {
-        warn!("PipeWire monitor: {error}");
-    }
-    if std::env::var("SHISA_PAUSE_MEDIA").as_deref() == Ok("1")
-        && let Err(error) = std::thread::Builder::new()
-            .name("mpris".into())
-            .spawn(watch_players)
-    {
-        warn!("MPRIS worker: {error}");
     }
 }
 

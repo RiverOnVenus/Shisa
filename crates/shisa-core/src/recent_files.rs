@@ -11,8 +11,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::commands::{self, Tool};
 use crate::dbus::{ManagerProxyBlocking, RecentFilesFileStatus};
 use crate::files::{WriteDurability, read_small_file, write_atomic};
+use crate::privacy::{HEALTH_NOTE, HEALTH_OK, HEALTH_PROBLEM, HealthCheckItem, ModuleFileStatus};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::warn;
@@ -24,7 +26,6 @@ const DISABLED: &str = "false";
 const GSETTINGS_ID: &str = "gsettings/remember-recent-files";
 const GSETTINGS_SCHEMA: &str = "org.gnome.desktop.privacy";
 const GSETTINGS_KEY: &str = "remember-recent-files";
-const GSETTINGS_BIN: &str = "/usr/bin/gsettings";
 
 struct Target {
     id: &'static str,
@@ -295,9 +296,7 @@ impl Recovery {
         Ok(Self {
             dir: xdg_home("XDG_STATE_HOME", ".local/state")?.join("shisa/recent-files"),
             config: xdg_home("XDG_CONFIG_HOME", ".config")?,
-            gsettings: Path::new(GSETTINGS_BIN)
-                .is_file()
-                .then(|| PathBuf::from(GSETTINGS_BIN)),
+            gsettings: commands::resolve(Tool::GSettings),
         })
     }
 
@@ -581,7 +580,8 @@ fn apply_runtime(changed: &[Changed]) {
     {
         return;
     }
-    let status = Command::new("/usr/bin/systemctl")
+    let systemctl = commands::resolve_or_default(Tool::Systemctl);
+    let status = Command::new(&systemctl)
         .args(["--user", "try-restart", "plasma-kactivitymanagerd.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -918,6 +918,64 @@ pub fn status() -> io::Result<RecentFilesFileStatus> {
         files: status.files,
         gsettings: status.gsettings,
     })
+}
+
+pub fn file_status() -> io::Result<ModuleFileStatus> {
+    let status = status()?;
+    let mut targets = status.files;
+    if status.gsettings {
+        targets.push(GSETTINGS_ID.to_owned());
+    }
+    let item_count = targets.len() as u32;
+    Ok(ModuleFileStatus {
+        module_id: "recent-files".to_owned(),
+        name_en: "Recent files and locations".to_owned(),
+        name_zh: "最近文件和位置".to_owned(),
+        pending: status.pending,
+        targets,
+        item_count,
+        item_unit: "settings".to_owned(),
+        snapshot_available: status.pending,
+        error: String::new(),
+    })
+}
+
+pub fn health_checks() -> Vec<HealthCheckItem> {
+    let mut items = Vec::new();
+    let gsettings_ok = commands::is_available(Tool::GSettings);
+    if gsettings_ok {
+        items.push(HealthCheckItem {
+            module_id: "recent-files".to_owned(),
+            check_id: "gsettings".to_owned(),
+            severity: HEALTH_OK,
+            summary_en: "gsettings is available for GTK recent-files settings".to_owned(),
+            summary_zh: "gsettings 可用于同步 GTK 最近文件设置".to_owned(),
+            fix_en: String::new(),
+            fix_zh: String::new(),
+        });
+    } else {
+        items.push(HealthCheckItem {
+            module_id: "recent-files".to_owned(),
+            check_id: "gsettings".to_owned(),
+            severity: HEALTH_NOTE,
+            summary_en: "gsettings is missing; GTK recent-files schema sync is skipped".to_owned(),
+            summary_zh: "未找到 gsettings，将跳过 GTK 最近文件配置同步".to_owned(),
+            fix_en: "Install glib2 if you want GTK recent-files syncing".to_owned(),
+            fix_zh: "如需同步 GTK 最近文件设置，请安装 glib2".to_owned(),
+        });
+    }
+    if let Err(error) = status() {
+        items.push(HealthCheckItem {
+            module_id: "recent-files".to_owned(),
+            check_id: "journal".to_owned(),
+            severity: HEALTH_PROBLEM,
+            summary_en: format!("recent-files backup journal error: {error}"),
+            summary_zh: format!("最近文件备份日志异常：{error}"),
+            fix_en: "Inspect $XDG_STATE_HOME/shisa/recent-files".to_owned(),
+            fix_zh: "请检查 $XDG_STATE_HOME/shisa/recent-files".to_owned(),
+        });
+    }
+    items
 }
 
 pub fn sync_now() -> io::Result<()> {
