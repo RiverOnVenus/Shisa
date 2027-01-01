@@ -1,43 +1,34 @@
-//! Lock, unlock, hide, restore, and desktop-notification helpers.
+//! Lock, unlock, hide, and desktop-notification helpers.
+//!
+//! All long-lived mutable state (DND reminder flag, focus-loss hint attempts,
+//! faillock cooldown) lives exclusively inside the coordinator; functions in
+//! this module are stateless helpers invoked on dedicated I/O workers.
 
 use crate::actions::RestoreRequest;
-use crate::reconcile::restore_with;
-use crate::tray_state::{FaillockNotifier, LOCKED_ICON, TrayState, text};
-use crate::window::{NoReport, SharedBackend, WindowReport};
-use crate::{media, notifications};
-use ksni::blocking::Handle;
+use crate::tray_state::LOCKED_ICON;
+use crate::window::{NoReport, WindowReport};
 use shisa_core::dbus::{
     LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED, ManagerProxyBlocking,
     WindowLockReport,
 };
 use shisa_core::error::{ShisaError, ShisaResult};
 use shisa_core::i18n::{self, Language, lock_report_text};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use shisa_core::notifications;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 use zbus::blocking::Connection;
 
 const NOTIFY_SERVICE: &str = "org.freedesktop.Notifications";
-/// How long one read of the daemon may take on the action thread, which also
-/// serves the tray menu and the restore panel. A hung shisad must not hold
-/// those behind a call that zbus never times out on its own.
+/// How long one read of the daemon may take on background I/O workers.
 const DAEMON_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the desktop keeps a lock result notification on screen. A
 /// result that still needs attention stays longer.
-const NOTIFY_TIMEOUT_MS: i32 = 5_000;
-const NOTIFY_PROBLEM_TIMEOUT_MS: i32 = 8_000;
-const NOTIFY_HINT_TIMEOUT_MS: i32 = 4_000;
-/// A focus-loss hide is silent by design, so the first one explains where
-/// the window went. Later hides stay quiet: the user opted into the feature
-/// and the tray icon already shows the locked state.
-static RELOCK_HINTED: AtomicBool = AtomicBool::new(false);
-/// Bound the retries for a notification service that is not delivering the
-/// hint. Three attempts cover a startup race without spawning a thread for
-/// every hide while DND or a broken service suppresses the popup.
-static RELOCK_HINT_ATTEMPTS: AtomicU8 = AtomicU8::new(0);
-const RELOCK_HINT_MAX_ATTEMPTS: u8 = 3;
+pub(crate) const NOTIFY_TIMEOUT_MS: i32 = 5_000;
+pub(crate) const NOTIFY_PROBLEM_TIMEOUT_MS: i32 = 8_000;
+pub(crate) const NOTIFY_HINT_TIMEOUT_MS: i32 = 4_000;
+/// Bound retries for a notification service that is not delivering the
+/// focus-loss hint.
+pub(crate) const RELOCK_HINT_MAX_ATTEMPTS: u8 = 3;
 
 pub(crate) fn daemon_reads() -> zbus::Result<Connection> {
     zbus::blocking::connection::Builder::system()?
@@ -80,54 +71,12 @@ pub(crate) fn complete_lock_all(
     }
 }
 
-pub(crate) fn notify_lock_failure(handle: &Handle<TrayState>, error: &ShisaError) {
-    let language = i18n::current();
+pub(crate) fn lock_failure_summary(error: &ShisaError, language: Language) -> String {
     let translated = i18n::error_code_text(error.code, language).unwrap_or(error.detail.as_str());
-    let message = match language {
+    match language {
         Language::ZhCn => format!("全局锁定未完成：{translated}"),
         Language::En => format!("Lock incomplete: {translated}"),
-    };
-    notify_lock(handle, &message, None, false, NOTIFY_PROBLEM_TIMEOUT_MS);
-}
-
-/// The compositor reported that the last window of a protected app closed.
-/// Drop the app's window permission while keeping its ticket, so a reopen
-/// within the grace period still asks no password. `Hide` is a no-op when
-/// the app has no permission. The daemon's `StateChanged` that follows
-/// makes the window layer apply the new state.
-pub(crate) fn hide_after_window_close(app: &str) {
-    let result = (|| -> zbus::Result<()> {
-        // Keep a hung shisad from holding the action thread, which also
-        // serves the tray menu and restores.
-        let conn = daemon_reads()?;
-        ManagerProxyBlocking::new(&conn)?.hide(app)
-    })();
-    match result {
-        Ok(()) => debug!(app, "last window closed, dropped window permission"),
-        Err(e) => warn!("hide after window close ({app}): {e}"),
     }
-}
-
-/// Run the window check. `None` from the closure means the check could not
-/// run: the system bus or the daemon failed, or an unlock raced the check.
-/// Put a check's result in the tray and a notification. The report caller
-/// sends the result over the bus before this runs.
-pub(crate) fn notify_lock_result(
-    handle: &Handle<TrayState>,
-    dnd_hinted: &AtomicBool,
-    report: &WindowLockReport,
-) {
-    let language = i18n::current();
-    let concealed = report.hidden > 0;
-    let text = lock_notification(report, language, notifications::coverage(), || {
-        should_hint_dnd(dnd_hinted)
-    });
-    let timeout = if report.status == LOCK_CONFIRMED {
-        NOTIFY_TIMEOUT_MS
-    } else {
-        NOTIFY_PROBLEM_TIMEOUT_MS
-    };
-    notify_lock(handle, &text.summary, text.hint, concealed, timeout);
 }
 
 /// The D-Bus shape of one check: status, backend generation, matched and
@@ -214,20 +163,37 @@ pub(crate) fn lock_notification(
     }
 }
 
-fn notify_lock(
-    handle: &Handle<TrayState>,
-    summary: &str,
-    hint: Option<&str>,
-    concealed: bool,
-    timeout_ms: i32,
-) {
+/// Build and send a lock-result desktop notification, returning the tray
+/// summary and whether the one-time unknown-DND fallback hint was consumed.
+pub(crate) fn emit_lock_notification(
+    report: &WindowLockReport,
+    language: Language,
+    coverage: notifications::Coverage,
+    dnd_hinted_before: bool,
+) -> (String, bool) {
+    let concealed = report.hidden > 0;
+    let mut consumed_unknown_dnd = false;
+    let text = lock_notification(report, language, coverage, || {
+        let (hint, consumed) = should_hint_dnd(dnd_hinted_before);
+        consumed_unknown_dnd = consumed;
+        hint
+    });
+    let timeout = if report.status == LOCK_CONFIRMED {
+        NOTIFY_TIMEOUT_MS
+    } else {
+        NOTIFY_PROBLEM_TIMEOUT_MS
+    };
+    send_lock_popup(&text.summary, text.hint, concealed, timeout);
+    (text.summary, consumed_unknown_dnd)
+}
+
+pub(crate) fn send_lock_popup(summary: &str, hint: Option<&str>, concealed: bool, timeout_ms: i32) {
     let mut message = summary.to_string();
     if let Some(hint) = hint {
         message.push('\n');
         message.push_str(hint);
     }
     info!("{message}");
-    let _ = handle.update(|tray| tray.last_lock = Some(summary.to_string()));
     let icon = if concealed {
         LOCKED_ICON
     } else {
@@ -250,52 +216,29 @@ pub(crate) fn notify(message: &str, timeout_ms: i32, icon: &str) -> bool {
     }
 }
 
-/// Explain the first focus-loss hide. The relock loop must not block on a
-/// notification service that stopped answering, so the send runs on its own
-/// thread. The flag is released when the notification cannot be delivered,
-/// and a later hide tries again.
-pub(crate) fn hint_relock_once() {
-    if RELOCK_HINTED.swap(true, Ordering::Relaxed) {
-        return;
+/// Deliver the one-time focus-loss explanation popup on a worker thread.
+/// Returns `false` when Plasma's Do Not Disturb is active or notification
+/// delivery fails, so the coordinator can retry on a later hide.
+pub(crate) fn send_relock_hint(language: Language) -> bool {
+    if do_not_disturb() == Some(true) {
+        return false;
     }
-    if RELOCK_HINT_ATTEMPTS.fetch_add(1, Ordering::Relaxed) >= RELOCK_HINT_MAX_ATTEMPTS {
-        // Stop spawning a thread per hide for a service that is not going to
-        // show the hint. The flag stays set, so later hides stay silent.
-        return;
-    }
-    thread::spawn(|| {
-        // Do Not Disturb means the notification would be suppressed. Release
-        // the one-time flag so a later hide can explain itself once DND is
-        // off, instead of spending the hint on an invisible popup.
-        if do_not_disturb() == Some(true) {
-            RELOCK_HINTED.store(false, Ordering::Relaxed);
-            return;
-        }
-        let message = match i18n::current() {
-            Language::ZhCn => "窗口失焦后已隐藏，左键托盘图标可恢复。",
-            Language::En => "Window hidden on focus loss. Left-click the tray icon to restore.",
-        };
-        if !notify(message, NOTIFY_HINT_TIMEOUT_MS, LOCKED_ICON) {
-            RELOCK_HINTED.store(false, Ordering::Relaxed);
-        }
-    });
+    let message = match language {
+        Language::ZhCn => "窗口失焦后已隐藏，左键托盘图标可恢复。",
+        Language::En => "Window hidden on focus loss. Left-click the tray icon to restore.",
+    };
+    notify(message, NOTIFY_HINT_TIMEOUT_MS, LOCKED_ICON)
 }
 
 /// Plasma's effective Do Not Disturb state, read from the notification
 /// service. `None` means the property is absent, the service is not running,
 /// or the session bus is unavailable.
 fn do_not_disturb() -> Option<bool> {
-    // A hung plasmashell can still own the name, so the property read gets a
-    // short timeout instead of the connection's default 25 seconds. The lock
-    // notification must not wait on a desktop that stopped answering.
     let conn = zbus::blocking::connection::Builder::session()
         .ok()?
         .method_timeout(Duration::from_millis(750))
         .build()
         .ok()?;
-    // Reading the property can activate the notification service and block
-    // when plasmashell is not running. The name check keeps a lock from
-    // waiting on that.
     if !name_has_owner(&conn, NOTIFY_SERVICE) {
         return None;
     }
@@ -315,55 +258,25 @@ fn do_not_disturb() -> Option<bool> {
     bool::try_from(value).ok()
 }
 
-/// Whether to add the Do Not Disturb reminder. A known false is worth saying
-/// on every lock. An unknown state is Plasma-specific, so remind once per
-/// session instead of on every lock.
-fn should_hint_dnd(shown: &AtomicBool) -> bool {
+/// Returns `(should_show_hint, consumed_unknown_dnd_flag)`.
+fn should_hint_dnd(already_hinted: bool) -> (bool, bool) {
     match do_not_disturb() {
-        Some(true) => false,
-        Some(false) => true,
-        None => !shown.swap(true, Ordering::Relaxed),
+        Some(true) => (false, false),
+        Some(false) => (true, false),
+        None if already_hinted => (false, false),
+        None => (true, true),
     }
 }
 
-/// Notify the desktop when a refused launch or failed unlock happened while
-/// `shisa-lock` is locked by `pam_faillock`. `async_send` moves the D-Bus
-/// notification call off the signal loop so a stalled notification daemon
-/// cannot block incoming `shisad` signals.
-pub(crate) fn maybe_notify_faillock(
-    manager: &ManagerProxyBlocking<'_>,
-    notifier: &Mutex<FaillockNotifier>,
-    async_send: bool,
-) {
-    let Ok(row) = manager.faillock_status() else {
-        return;
-    };
-    let message = notifier
-        .lock()
-        .unwrap()
-        .maybe_message(row, Instant::now(), i18n::current());
-    let Some(message) = message else {
-        return;
-    };
-    if async_send {
-        thread::spawn(move || {
-            notify(&message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON);
-        });
-    } else {
-        notify(&message, NOTIFY_PROBLEM_TIMEOUT_MS, LOCKED_ICON);
-    }
+pub(crate) enum UnlockOutcome {
+    Authorized,
+    Invalidated,
+    Failed,
 }
 
-/// Show one hidden app again from the tray. A valid ticket from the last
-/// authentication is enough, so the desktop's polkit box only appears once
-/// the grace period has run out. The unlock pins the lock generations the
-/// ticket check read, so a lock that invalidates this restore after that
-/// check still refuses the ticket instead of granting the one it revoked.
-pub(crate) fn unlock(
-    request: &RestoreRequest,
-    backend: &SharedBackend,
-    faillock_notifier: &Mutex<FaillockNotifier>,
-) {
+/// Authenticate or reuse an existing ticket for a window restore, pinning
+/// lock generations before calling `UnlockIfCurrent` (BP-60).
+pub(crate) fn authenticate_restore(request: &RestoreRequest) -> UnlockOutcome {
     let app = request.app.as_str();
     let result = (|| -> zbus::Result<bool> {
         let conn = Connection::system()?;
@@ -391,44 +304,38 @@ pub(crate) fn unlock(
         Ok(true)
     })();
     if !request.is_current() {
-        return;
+        return UnlockOutcome::Invalidated;
     }
     match result {
         Ok(authenticated) => {
             if authenticated {
                 info!(app, "unlock authenticated");
             }
-            restore_window(app, backend);
+            UnlockOutcome::Authorized
         }
         Err(e) => {
             warn!("unlock: {e}");
-            if let Ok(conn) = daemon_reads()
-                && let Ok(manager) = ManagerProxyBlocking::new(&conn)
-            {
-                maybe_notify_faillock(&manager, faillock_notifier, false);
-            }
+            UnlockOutcome::Failed
         }
     }
 }
 
-fn restore_window(app: &str, backend: &SharedBackend) {
-    let confirmed = (|| -> Option<bool> {
-        let conn = daemon_reads().ok()?;
-        let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        restore_with(app, &manager, backend, |read, protected, allowed| {
-            media::publish(read, protected, allowed);
-            notifications::sync(read, protected, allowed, &manager)
-        })
-    })();
-    if confirmed != Some(true) {
-        notify(
-            text(
-                i18n::current(),
-                "窗口恢复未确认",
-                "Window restore was not confirmed",
-            ),
-            NOTIFY_PROBLEM_TIMEOUT_MS,
-            "shisa-tray-symbolic",
-        );
+pub(crate) fn hide_app(conn: &Connection, app: &str, from_window_close: bool) -> bool {
+    let result = ManagerProxyBlocking::new(conn).and_then(|manager| manager.hide(app));
+    match result {
+        Ok(()) => {
+            if from_window_close {
+                debug!(app, "last window closed, dropped window permission");
+            }
+            true
+        }
+        Err(e) => {
+            if from_window_close {
+                warn!("hide after window close ({app}): {e}");
+            } else {
+                warn!("relock {app}: {e}");
+            }
+            false
+        }
     }
 }

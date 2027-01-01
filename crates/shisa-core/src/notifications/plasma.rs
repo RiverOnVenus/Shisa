@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::commands::{self, Tool};
 use crate::files::read_small_file;
 use crate::plasma_notifications::{
     CONFIG_FILE, Groups, application_groups, config_groups, plain_group_name,
@@ -15,7 +16,6 @@ use sha2::{Digest, Sha256};
 use super::invalid;
 use super::state::{LIMIT, check_inode, check_size, ensure_dir, remove_if_present, sync_dir};
 
-const KWRITECONFIG: &str = "/usr/bin/kwriteconfig6";
 const LOCK_OWNER: &str = "shisa-notifications";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -101,9 +101,10 @@ impl Plasma {
                 .open(&path)?;
             file.write_all(&original.bytes)?;
         }
+        let kwriteconfig = commands::resolve_or_default(Tool::KWriteConfig6);
         for (app, keys) in edits {
             for (key, value) in keys {
-                let mut command = Command::new(KWRITECONFIG);
+                let mut command = Command::new(&kwriteconfig);
                 command
                     .env("XDG_CONFIG_HOME", stage.path())
                     .args(["--file", CONFIG_FILE])
@@ -119,12 +120,13 @@ impl Plasma {
                     .map_err(|error| {
                         io::Error::new(
                             error.kind(),
-                            format!("could not run {KWRITECONFIG}: {error}"),
+                            format!("could not run {}: {error}", kwriteconfig.display()),
                         )
                     })?;
                 if !output.status.success() {
                     return Err(io::Error::other(format!(
-                        "{KWRITECONFIG} refused to change {app}/{key} ({})",
+                        "{} refused to change {app}/{key} ({})",
+                        kwriteconfig.display(),
                         output.status
                     )));
                 }
@@ -172,7 +174,7 @@ impl Plasma {
 }
 
 pub fn editor_available() -> bool {
-    Path::new(KWRITECONFIG).is_file()
+    commands::is_available(Tool::KWriteConfig6)
 }
 
 fn patch_entries(original: &Image, edits: &Edits) -> io::Result<Image> {

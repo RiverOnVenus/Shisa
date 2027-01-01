@@ -106,7 +106,8 @@ credentials.
   and `notification_hiding`.
 - `GetAgentSnapshot` returns an atomic snapshot (`AgentSnapshot`) of
   `protected_apps`, `window_allowed`, `relock_seconds`, `notification_hiding`,
-  `clear_clipboard_on_lock`, and `disable_recent_files` under one policy lock.
+  `clear_clipboard_on_lock`, `disable_recent_files`, and
+  `next_ticket_expiry_ms` under one policy lock.
 - `SetOption(app_id, key, value)` changes one option through the same
   authentication as other settings. After changing `disable_recent_files`, the
   settings window asks the session agent to sync user files via
@@ -172,9 +173,11 @@ The user reviews the full report before sharing it.
 
 The settings **Undo changes** action first obtains daemon authorization to
 disable notification hiding and recent-files recording, then invokes
-`ResetNotifications` and `SyncRecentFiles` on the session agent's `Window`
-service. When the session agent is absent, `shisa-settings` runs the same
-locked [`shisa_core::notifications`](../../crates/shisa-core/src/notifications.rs)
+`UndoFileChanges("")` on the session agent's `Window` service (which delegates
+to every registered file-modifying module in
+[Privacy modules](privacy-modules.md)). When the session agent is absent,
+`shisa-settings` runs the same locked
+[`shisa_core::notifications`](../../crates/shisa-core/src/notifications.rs)
 and [`shisa_core::recent_files`](../../crates/shisa-core/src/recent_files.rs)
 routines in-process as the desktop user instead of spawning a subprocess.
 This also works when there are no saved fields or the session agent is

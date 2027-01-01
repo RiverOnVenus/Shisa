@@ -99,6 +99,7 @@ impl FakeManager {
             notification_hiding: state.notification_hiding.clone(),
             clear_clipboard_on_lock: false,
             disable_recent_files: false,
+            next_ticket_expiry_ms: -1,
         }
     }
 

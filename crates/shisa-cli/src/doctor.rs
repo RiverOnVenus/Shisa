@@ -2,22 +2,19 @@
 //!
 //! Every check is a read. The daemon's `Diagnostics` covers the service, its
 //! version, the app-lock password, and the last configuration and mark
-//! failures. The session bus says whether the agent owns its window name.
-//! The password flag only says a hash is set. It does not prove that PAM
-//! accepts it, and the CLI never reads the credential files to find out.
+//! failures. The session bus says whether the agent owns its window name and
+//! returns structured module health checks from `PrivacyHealthChecks`.
 
+use shisa_core::commands::{self, Tool};
 use shisa_core::dbus::{
-    DaemonDiagnostics, FaillockInfo, ManagerProxyBlocking, WINDOW_BUS_NAME, service_absent,
+    DaemonDiagnostics, FaillockInfo, ManagerProxyBlocking, WINDOW_BUS_NAME, WINDOW_INTERFACE,
+    WINDOW_PATH, service_absent,
 };
 use shisa_core::i18n::{FAILLOCK_RESET_CMD, Language, faillock_remaining_text};
-use std::path::Path;
+use shisa_core::privacy::{HEALTH_NOTE, HEALTH_OK, HEALTH_PROBLEM, HEALTH_WARN, HealthCheckItem};
 use std::time::Duration;
 
 use crate::{shown_zbus, text};
-
-/// The editor the agent runs to change Plasma's notification settings. Keep
-/// in step with `KWRITECONFIG` in the agent's notification layer.
-const KWRITECONFIG: &str = "/usr/bin/kwriteconfig6";
 
 /// What the checks found. `daemon` is the `Diagnostics` reply, or the
 /// error text. `faillock` is `None` when the daemon is unreachable.
@@ -26,7 +23,7 @@ pub(crate) struct Findings {
     pub daemon: Result<DaemonDiagnostics, DaemonError>,
     pub faillock: Option<FaillockInfo>,
     pub agent: Option<bool>,
-    pub editor: bool,
+    pub privacy_checks: Vec<HealthCheckItem>,
 }
 
 pub(crate) enum DaemonError {
@@ -46,11 +43,12 @@ pub(crate) fn run(language: Language) -> i32 {
 
 pub(crate) fn collect(language: Language) -> Findings {
     let (daemon, faillock) = read_daemon(language);
+    let (agent, privacy_checks) = read_session_agent();
     Findings {
         daemon,
         faillock,
-        agent: agent_running(),
-        editor: Path::new(KWRITECONFIG).is_file(),
+        agent,
+        privacy_checks,
     }
 }
 
@@ -87,13 +85,45 @@ fn read_daemon(
     (diag, faillock)
 }
 
-/// Whether the session agent owns its window name. `None` when there is no
-/// session bus or it did not answer, for example over SSH without a desktop.
-fn agent_running() -> Option<bool> {
-    let conn = zbus::blocking::connection::Builder::session()
+fn offline_editor_check(available: bool) -> HealthCheckItem {
+    if available {
+        HealthCheckItem {
+            module_id: "notifications".to_owned(),
+            check_id: "kwriteconfig6".to_owned(),
+            severity: HEALTH_OK,
+            summary_en: "kwriteconfig6 is available for notification hiding".to_owned(),
+            summary_zh: "kwriteconfig6 可用于通知隐藏".to_owned(),
+            fix_en: String::new(),
+            fix_zh: String::new(),
+        }
+    } else {
+        HealthCheckItem {
+            module_id: "notifications".to_owned(),
+            check_id: "kwriteconfig6".to_owned(),
+            severity: HEALTH_NOTE,
+            summary_en: "kwriteconfig6 is missing, so notification hiding is unavailable. Locking is unaffected".to_owned(),
+            summary_zh: "没有 kwriteconfig6，通知隐藏不可用，锁定不受影响".to_owned(),
+            fix_en: "Install kconfig (Arch), kf6-kconfig (Fedora), or libkf6config-bin (Debian)".to_owned(),
+            fix_zh: "安装 kconfig（Arch）、kf6-kconfig（Fedora）或 libkf6config-bin（Debian）".to_owned(),
+        }
+    }
+}
+
+/// Whether the session agent owns its window name, plus structured module
+/// health checks when reachable. Falls back to the local `kwriteconfig6` check
+/// when the agent is absent or predates `PrivacyHealthChecks`.
+fn read_session_agent() -> (Option<bool>, Vec<HealthCheckItem>) {
+    let fallback = || {
+        vec![offline_editor_check(commands::is_available(
+            Tool::KWriteConfig6,
+        ))]
+    };
+    let Ok(conn) = zbus::blocking::connection::Builder::session()
         .and_then(|builder| builder.method_timeout(READ_TIMEOUT).build())
-        .ok()?;
-    let reply = conn
+    else {
+        return (None, fallback());
+    };
+    let agent = conn
         .call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
@@ -101,8 +131,24 @@ fn agent_running() -> Option<bool> {
             "NameHasOwner",
             &(WINDOW_BUS_NAME,),
         )
-        .ok()?;
-    reply.body().deserialize::<bool>().ok()
+        .ok()
+        .and_then(|reply| reply.body().deserialize::<bool>().ok());
+    if agent != Some(true) {
+        return (agent, fallback());
+    }
+    let checks = conn
+        .call_method(
+            Some(WINDOW_BUS_NAME),
+            WINDOW_PATH,
+            Some(WINDOW_INTERFACE),
+            "PrivacyHealthChecks",
+            &(),
+        )
+        .ok()
+        .and_then(|reply| reply.body().deserialize::<Vec<HealthCheckItem>>().ok())
+        .filter(|items| !items.is_empty())
+        .unwrap_or_else(fallback);
+    (Some(true), checks)
 }
 
 /// One check's line: a status word, what was found, and a fix when there is
@@ -129,9 +175,19 @@ pub(crate) fn line(
     }
 }
 
-/// The lines to print and whether every check passed. The notification
-/// editor is reported but never makes the result unhealthy: without it only
-/// notification hiding is unavailable, and locking still works.
+fn note_line(lines: &mut Vec<String>, what: &str, fix: Option<&str>, language: Language) {
+    lines.push(match language {
+        Language::ZhCn => format!("[提示] {what}"),
+        Language::En => format!("[note   ] {what}"),
+    });
+    if let Some(fix) = fix {
+        lines.push(format!("          {fix}"));
+    }
+}
+
+/// The lines to print and whether every check passed. Optional desktop
+/// capabilities reported as `HEALTH_NOTE` / `HEALTH_WARN` are informational
+/// and do not mark the setup unhealthy; `HEALTH_PROBLEM` items do.
 pub(crate) fn report(
     findings: &Findings,
     cli_version: &str,
@@ -292,32 +348,25 @@ pub(crate) fn report(
             line(&mut lines, false, what.into(), None, language);
         }
     }
-    if findings.editor {
-        line(
-            &mut lines,
-            true,
-            t(
-                "kwriteconfig6 可用于通知隐藏",
-                "kwriteconfig6 is available for notification hiding",
-            )
-            .into(),
-            None,
-            language,
-        );
-    } else {
-        let what = t(
-            "没有 kwriteconfig6，通知隐藏不可用，锁定不受影响",
-            "kwriteconfig6 is missing, so notification hiding is unavailable. Locking is unaffected",
-        );
-        let fix = t(
-            "安装 kconfig（Arch）、kf6-kconfig（Fedora）或 libkf6config-bin（Debian）",
-            "Install kconfig (Arch), kf6-kconfig (Fedora), or libkf6config-bin (Debian)",
-        );
-        lines.push(match language {
-            Language::ZhCn => format!("[提示] {what}"),
-            Language::En => format!("[note   ] {what}"),
-        });
-        lines.push(format!("          {fix}"));
+    for check in &findings.privacy_checks {
+        let summary = match language {
+            Language::ZhCn if !check.summary_zh.is_empty() => check.summary_zh.as_str(),
+            _ => check.summary_en.as_str(),
+        };
+        let fix = match language {
+            Language::ZhCn if !check.fix_zh.is_empty() => Some(check.fix_zh.as_str()),
+            Language::En if !check.fix_en.is_empty() => Some(check.fix_en.as_str()),
+            _ => None,
+        };
+        match check.severity {
+            HEALTH_OK => line(&mut lines, true, summary.to_owned(), fix, language),
+            HEALTH_PROBLEM => {
+                healthy = false;
+                line(&mut lines, false, summary.to_owned(), fix, language);
+            }
+            HEALTH_NOTE | HEALTH_WARN => note_line(&mut lines, summary, fix, language),
+            _ => note_line(&mut lines, summary, fix, language),
+        }
     }
     (lines, healthy)
 }
@@ -351,7 +400,7 @@ mod tests {
                 remaining_seconds: 0,
             }),
             agent,
-            editor: true,
+            privacy_checks: vec![offline_editor_check(true)],
         }
     }
 
@@ -420,12 +469,30 @@ mod tests {
     #[test]
     fn a_missing_notification_editor_is_a_note_not_a_failure() {
         let mut found = findings(Ok(healthy_daemon()), Some(true));
-        found.editor = false;
+        found.privacy_checks = vec![offline_editor_check(false)];
         for language in [Language::En, Language::ZhCn] {
             let (lines, healthy) = report(&found, "1.0.0", language);
             assert!(healthy, "{lines:#?}");
             assert!(lines.join("\n").contains("libkf6config-bin"), "{lines:#?}");
         }
+    }
+
+    #[test]
+    fn structured_privacy_problem_marks_doctor_unhealthy() {
+        let mut found = findings(Ok(healthy_daemon()), Some(true));
+        found.privacy_checks.push(HealthCheckItem {
+            module_id: "notifications".into(),
+            check_id: "journal".into(),
+            severity: HEALTH_PROBLEM,
+            summary_en: "notification backup error".into(),
+            summary_zh: "通知备份异常".into(),
+            fix_en: "inspect backup".into(),
+            fix_zh: "检查备份".into(),
+        });
+        let (lines, healthy) = report(&found, "1.0.0", Language::En);
+        assert!(!healthy);
+        assert_eq!(problems(&lines).len(), 1);
+        assert!(lines.join("\n").contains("inspect backup"));
     }
 
     #[test]

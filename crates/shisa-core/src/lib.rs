@@ -1,5 +1,6 @@
 //! Types shared by shisad and the user-side tools.
 
+pub mod commands;
 pub mod config;
 pub mod dbus;
 pub mod desktop;
@@ -9,6 +10,7 @@ pub mod i18n;
 #[cfg(feature = "session-files")]
 pub mod notifications;
 pub mod plasma_notifications;
+pub mod privacy;
 #[cfg(feature = "session-files")]
 pub mod recent_files;
 pub mod users;

@@ -1,6 +1,9 @@
 //! The compositor boundary for the session agent.
 
-use crate::{Action, ActionSender};
+use crate::actions::{Action, ActionSender};
+use shisa_core::dbus::{NotificationFileStatus, RecentFilesFileStatus};
+use shisa_core::error::ShisaResult;
+use shisa_core::privacy::{HealthCheckItem, ModuleFileStatus, ModuleStatusReport};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,12 +13,10 @@ use zbus::blocking::Connection;
 mod kwin;
 mod service;
 
-pub(super) type SharedBackend = Arc<Mutex<Option<Box<dyn Backend>>>>;
-
 /// Applies the daemon's window permissions to an unprivileged desktop session.
-/// Calls are serialized by the agent, including the reads of daemon state
-/// that determine what a refresh, restore or verification may reveal.
-pub(super) trait Backend: Send {
+/// Owned exclusively by the window worker, eliminating cross-thread backend
+/// lock contention.
+pub(crate) trait Backend: Send {
     /// Reconcile window visibility with protected and allowed desktop app IDs.
     fn refresh(&mut self, protected: &[String], allowed: &[String]);
 
@@ -38,7 +39,7 @@ pub(super) trait Backend: Send {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct WindowReport {
+pub(crate) struct WindowReport {
     pub matched: u32,
     pub hidden: u32,
     /// App id to the number of windows that stayed visible, sorted by id.
@@ -46,31 +47,58 @@ pub(super) struct WindowReport {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NoReport {
+pub(crate) enum NoReport {
     /// There is no supported window layer on this session.
     NoWindowLayer,
     /// The backend could not confirm the result of this verification.
     Unconfirmed,
 }
 
-/// Keep the returned session connection alive to serve window requests.
-pub(super) fn start(
-    backend: &SharedBackend,
-    tracker: Arc<Mutex<Tracker>>,
-    actions: ActionSender,
-    trusted_actions: ActionSender,
-) -> Option<Connection> {
-    let events = Arc::new(WindowEvents::new(tracker, trusted_actions));
-    let ready = Arc::new(kwin::Ready::default());
-    let service = service::start(events, actions, ready.clone())?;
-    *backend.lock().unwrap() =
-        kwin::KWinBackend::connect(ready).map(|backend| Box::new(backend) as Box<dyn Backend>);
-    Some(service)
+/// Asynchronous dispatcher for session-bus privacy status, health-check, and
+/// file-undo requests so they run on the dedicated `privacy` worker instead of
+/// spawning ad-hoc threads on the D-Bus executor.
+pub(crate) trait SessionPrivacyOps: Send + Sync + 'static {
+    fn privacy_modules_status(
+        &self,
+    ) -> futures_channel::oneshot::Receiver<ShisaResult<Vec<ModuleStatusReport>>>;
+    fn file_changes_status(
+        &self,
+    ) -> futures_channel::oneshot::Receiver<ShisaResult<Vec<ModuleFileStatus>>>;
+    fn undo_file_changes(
+        &self,
+        module_id: String,
+    ) -> futures_channel::oneshot::Receiver<ShisaResult<()>>;
+    fn privacy_health_checks(
+        &self,
+    ) -> futures_channel::oneshot::Receiver<ShisaResult<Vec<HealthCheckItem>>>;
+    fn notifications_status(
+        &self,
+    ) -> futures_channel::oneshot::Receiver<ShisaResult<NotificationFileStatus>>;
+    fn reset_notifications(&self) -> futures_channel::oneshot::Receiver<ShisaResult<()>>;
+    fn recent_files_status(
+        &self,
+    ) -> futures_channel::oneshot::Receiver<ShisaResult<RecentFilesFileStatus>>;
+    fn sync_recent_files(&self) -> futures_channel::oneshot::Receiver<ShisaResult<()>>;
 }
 
-/// The focus and relock state shared by compositor events and daemon refreshes.
+/// Start the session-bus window service and construct the owned compositor
+/// backend (if the runtime directory and session bus are available).
+pub(crate) fn start(
+    actions: ActionSender,
+    trusted_actions: ActionSender,
+    privacy_ops: Arc<dyn SessionPrivacyOps>,
+) -> Option<(Connection, Option<Box<dyn Backend>>)> {
+    let events = Arc::new(WindowEvents::new(trusted_actions));
+    let ready = Arc::new(kwin::Ready::default());
+    let service = service::start(events, actions, ready.clone(), privacy_ops)?;
+    let backend =
+        kwin::KWinBackend::connect(ready).map(|backend| Box::new(backend) as Box<dyn Backend>);
+    Some((service, backend))
+}
+
+/// The focus and relock state owned exclusively by the coordinator.
 #[derive(Default)]
-pub(super) struct Tracker {
+pub(crate) struct Tracker {
     /// App id to its unfocus delay in seconds. Apps with the feature off are
     /// absent, and 1 means hide as soon as the window loses focus.
     pub relock: HashMap<String, u64>,
@@ -79,10 +107,44 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
+    pub fn on_focused(&mut self, app_id: &str) {
+        self.unfocused.remove(app_id);
+        self.focused = Some(app_id.to_string());
+    }
+
+    pub fn on_unfocused(&mut self, app_id: &str, now: Instant) {
+        if self.focused.as_deref() == Some(app_id) {
+            self.focused = None;
+        }
+        if self.relock.contains_key(app_id) {
+            self.unfocused.entry(app_id.to_string()).or_insert(now);
+        }
+    }
+
     pub fn may_relock(&self, app: &str) -> bool {
         self.focused.as_deref() != Some(app)
             && !self.unfocused.contains_key(app)
             && self.relock.get(app).is_some_and(|delay| *delay > 0)
+    }
+
+    /// Earliest instant at which an unfocused window will become due for
+    /// hiding, allowing the coordinator to sleep precisely instead of polling.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.unfocused
+            .iter()
+            .filter_map(|(app, since)| {
+                let seconds = self.relock.get(app).copied()?;
+                if seconds == 0 {
+                    return None;
+                }
+                let delay = if seconds == 1 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(seconds)
+                };
+                Some(*since + delay)
+            })
+            .min()
     }
 
     /// Apps that have been unfocused longer than their delay. The entry is
@@ -133,49 +195,30 @@ enum WindowEvent {
     LastWindowClosed,
 }
 
-/// Receives events from authenticated compositor transports. The action worker
-/// still asks shisad to authorize all restore requests.
+/// Receives events from authenticated compositor transports and forwards them
+/// into the coordinator's trusted lane.
 struct WindowEvents {
-    tracker: Arc<Mutex<Tracker>>,
     trusted_actions: ActionSender,
     inventory: Mutex<Inventory>,
+    media_version: Mutex<(u64, u64)>,
 }
 
 impl WindowEvents {
-    fn new(tracker: Arc<Mutex<Tracker>>, trusted_actions: ActionSender) -> Self {
+    fn new(trusted_actions: ActionSender) -> Self {
         Self {
-            tracker,
             trusted_actions,
             inventory: Mutex::default(),
+            media_version: Mutex::default(),
         }
     }
 
     fn apply(&self, app_id: &str, event: WindowEvent) -> bool {
-        let mut tracker = self.tracker.lock().unwrap();
-        match event {
-            WindowEvent::Unfocused => {
-                if tracker.focused.as_deref() == Some(app_id) {
-                    tracker.focused = None;
-                }
-                if tracker.relock.contains_key(app_id) {
-                    tracker
-                        .unfocused
-                        .entry(app_id.to_string())
-                        .or_insert_with(Instant::now);
-                }
-            }
-            WindowEvent::Focused => {
-                tracker.unfocused.remove(app_id);
-                tracker.focused = Some(app_id.to_string());
-            }
-            WindowEvent::LastWindowClosed => {
-                return self
-                    .trusted_actions
-                    .send(Action::AppWindowClosed(app_id.to_string()))
-                    .is_ok();
-            }
-        }
-        true
+        let action = match event {
+            WindowEvent::Unfocused => Action::WindowUnfocused(app_id.to_string()),
+            WindowEvent::Focused => Action::WindowFocused(app_id.to_string()),
+            WindowEvent::LastWindowClosed => Action::AppWindowClosed(app_id.to_string()),
+        };
+        self.trusted_actions.send(action).is_ok()
     }
 
     fn hidden_apps(&self) -> HashMap<String, u32> {
@@ -209,25 +252,46 @@ impl WindowEvents {
         }
         true
     }
+
+    fn publish_media_windows(&self, version: (u64, u64), windows: Vec<(u32, String)>) -> bool {
+        let previous = {
+            let mut current = self.media_version.lock().unwrap();
+            if version <= *current {
+                return false;
+            }
+            std::mem::replace(&mut *current, version)
+        };
+        if let Err(error) = self
+            .trusted_actions
+            .send(Action::MediaWindows(version, windows))
+        {
+            let mut current = self.media_version.lock().unwrap();
+            if *current == version {
+                *current = previous;
+            }
+            debug!("media windows: {error}");
+            return false;
+        }
+        true
+    }
+
+    fn notify_dolphin(&self, pid: u32) {
+        if let Err(error) = self.trusted_actions.send(Action::DolphinActivity(pid)) {
+            debug!("dolphin activity: {error}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{self, Receiver};
+    use crate::actions::{ActionLane, Mailbox, RecvItem};
 
-    pub(super) fn events_with_actions(
-        tracker: Arc<Mutex<Tracker>>,
-    ) -> (WindowEvents, ActionSender, Receiver<Action>) {
-        let (actions, requests) = mpsc::sync_channel(crate::ACTION_QUEUE_CAPACITY);
-        let queued = Arc::<Mutex<crate::QueueState>>::default();
-        let bus = ActionSender::new(
-            actions.clone(),
-            queued.clone(),
-            crate::ACTION_QUEUE_CAPACITY - crate::TRUSTED_ACTION_RESERVE,
-        );
-        let trusted = ActionSender::new(actions, queued, crate::ACTION_QUEUE_CAPACITY);
-        (WindowEvents::new(tracker, trusted), bus, requests)
+    pub(super) fn events_with_actions() -> (WindowEvents, ActionSender, Arc<Mailbox<()>>) {
+        let mailbox = Arc::new(Mailbox::<()>::default());
+        let bus = ActionSender::untrusted(&mailbox);
+        let trusted = ActionSender::trusted(&mailbox);
+        (WindowEvents::new(trusted), bus, mailbox)
     }
 
     #[test]
@@ -236,15 +300,18 @@ mod tests {
         let now = Instant::now();
         tracker.relock.insert("app".into(), 10);
         tracker.unfocused.insert("app".into(), now);
+        assert_eq!(tracker.next_deadline(), Some(now + Duration::from_secs(10)));
         assert!(tracker.take_due(now + Duration::from_secs(9)).is_empty());
         assert_eq!(
             tracker.take_due(now + Duration::from_secs(10)),
             vec!["app".to_string()]
         );
         assert!(tracker.take_due(now + Duration::from_secs(20)).is_empty());
+        assert_eq!(tracker.next_deadline(), None);
 
         tracker.relock.insert("now".into(), 1);
         tracker.unfocused.insert("now".into(), now);
+        assert_eq!(tracker.next_deadline(), Some(now));
         assert_eq!(tracker.take_due(now), vec!["now".to_string()]);
     }
 
@@ -255,6 +322,7 @@ mod tests {
         tracker.relock.insert("off".into(), 5);
         tracker.unfocused.insert("off".into(), now);
         tracker.relock.remove("off");
+        assert_eq!(tracker.next_deadline(), None);
         assert!(tracker.take_due(now + Duration::from_secs(9)).is_empty());
         assert!(tracker.unfocused.is_empty());
     }
@@ -274,62 +342,51 @@ mod tests {
 
     #[test]
     fn regaining_focus_cancels_the_pending_hide() {
-        let tracker = Arc::new(Mutex::new(Tracker::default()));
-        tracker.lock().unwrap().relock.insert("app".into(), 5);
-        let (events, _, _) = events_with_actions(tracker.clone());
-        assert!(events.apply("app", WindowEvent::Unfocused));
-        assert!(tracker.lock().unwrap().unfocused.contains_key("app"));
-        assert!(events.apply("app", WindowEvent::Focused));
-        assert!(!tracker.lock().unwrap().unfocused.contains_key("app"));
-        assert!(!tracker.lock().unwrap().may_relock("app"));
-        assert!(
-            tracker
-                .lock()
-                .unwrap()
-                .take_due(Instant::now() + Duration::from_secs(60))
-                .is_empty()
-        );
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        tracker.relock.insert("app".into(), 5);
+        tracker.on_unfocused("app", now);
+        assert!(tracker.unfocused.contains_key("app"));
+        tracker.on_focused("app");
+        assert!(!tracker.unfocused.contains_key("app"));
+        assert!(!tracker.may_relock("app"));
+        assert!(tracker.take_due(now + Duration::from_secs(60)).is_empty());
     }
 
     #[test]
     fn only_an_unfocused_event_starts_the_clock() {
-        let tracker = Arc::new(Mutex::new(Tracker::default()));
-        tracker.lock().unwrap().relock.insert("app".into(), 5);
-        let (events, _, _) = events_with_actions(tracker.clone());
-        assert!(events.apply("app", WindowEvent::Unfocused));
-        assert!(tracker.lock().unwrap().unfocused.contains_key("app"));
-        assert!(events.apply("other", WindowEvent::Unfocused));
-        assert!(!tracker.lock().unwrap().unfocused.contains_key("other"));
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        tracker.relock.insert("app".into(), 5);
+        tracker.on_unfocused("app", now);
+        assert!(tracker.unfocused.contains_key("app"));
+        tracker.on_unfocused("other", now);
+        assert!(!tracker.unfocused.contains_key("other"));
     }
 
     #[test]
     fn a_closed_window_event_asks_the_agent_to_drop_window_permission() {
-        let (events, _, requests) = events_with_actions(Arc::default());
+        let (events, _, mailbox) = events_with_actions();
         assert!(events.apply("app", WindowEvent::LastWindowClosed));
         assert!(matches!(
-            requests.try_recv(),
-            Ok(Action::AppWindowClosed(app)) if app == "app"
+            mailbox.try_recv(),
+            Some(RecvItem::Action(Action::AppWindowClosed(app))) if app == "app"
         ));
     }
 
     #[test]
     fn an_unqueued_hidden_report_keeps_the_last_inventory_and_can_be_retried() {
-        let (actions, requests) = mpsc::sync_channel(1);
-        let queued = Arc::<Mutex<crate::QueueState>>::default();
-        let events = WindowEvents::new(
-            Arc::default(),
-            ActionSender::new(actions, queued.clone(), 1),
-        );
+        let mailbox = Arc::new(Mailbox::<()>::default());
+        let events = WindowEvents::new(ActionSender::with_limit(&mailbox, ActionLane::Trusted, 1));
         let counts = HashMap::from([("app".to_owned(), 1)]);
         assert!(events.publish_hidden((1, 1), counts.clone()));
         assert!(!events.publish_hidden((1, 2), HashMap::new()));
         assert_eq!(events.hidden_apps(), counts);
 
         assert!(matches!(
-            requests.try_recv(),
-            Ok(Action::HiddenWindows((1, 1), _))
+            mailbox.try_recv(),
+            Some(RecvItem::Action(Action::HiddenWindows((1, 1), _)))
         ));
-        queued.lock().unwrap().pending -= 1;
         assert!(events.publish_hidden((1, 2), HashMap::new()));
         assert!(!events.publish_hidden((1, 1), counts));
         assert!(events.hidden_apps().is_empty());

@@ -41,16 +41,9 @@ fn a_notifications_argument_that_is_not_utf8_is_refused() {
     assert!(parse_mode(args.into_iter()).is_err());
 }
 
-fn tray_action_channel() -> (ActionSender, Receiver<Action>) {
-    let (tx, rx) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
-    (
-        ActionSender::new(
-            tx,
-            Arc::<Mutex<QueueState>>::default(),
-            ACTION_QUEUE_CAPACITY,
-        ),
-        rx,
-    )
+fn tray_action_channel() -> (ActionSender, Arc<Mailbox<()>>) {
+    let mailbox = Arc::new(Mailbox::<()>::default());
+    (ActionSender::trusted(&mailbox), mailbox)
 }
 
 #[test]
@@ -122,16 +115,17 @@ fn faillock_notifier_rate_limits_and_resets_when_cleared() {
 
 #[test]
 fn the_action_queue_refuses_work_when_it_is_full() {
-    let (tx, requests) = mpsc::sync_channel(1);
-    let queued = Arc::<Mutex<QueueState>>::default();
-    let actions = ActionSender::new(tx, queued.clone(), 1);
+    let mailbox = Arc::new(Mailbox::<()>::default());
+    let actions = ActionSender::with_limit(&mailbox, ActionLane::Untrusted, 1);
     assert!(actions.send(Action::OpenSettings).is_ok());
     assert_eq!(
         actions.send(Action::OpenRestore).unwrap_err().code,
         ErrorCode::TooManyPendingWindowActions
     );
-    assert!(matches!(requests.recv(), Ok(Action::OpenSettings)));
-    queued.lock().unwrap().pending -= 1;
+    assert!(matches!(
+        mailbox.try_recv(),
+        Some(RecvItem::Action(Action::OpenSettings))
+    ));
     assert!(actions.send(Action::OpenRestore).is_ok());
 }
 
@@ -198,14 +192,9 @@ fn a_completed_lock_checks_windows_once_and_replies_once() {
 
 #[test]
 fn the_tray_keeps_a_reserve_when_bus_callers_fill_the_queue() {
-    let (tx, requests) = mpsc::sync_channel(ACTION_QUEUE_CAPACITY);
-    let queued = Arc::<Mutex<QueueState>>::default();
-    let bus = ActionSender::new(
-        tx.clone(),
-        queued.clone(),
-        ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE,
-    );
-    let tray = ActionSender::new(tx, queued.clone(), ACTION_QUEUE_CAPACITY);
+    let mailbox = Arc::new(Mailbox::<()>::default());
+    let bus = ActionSender::untrusted(&mailbox);
+    let tray = ActionSender::trusted(&mailbox);
     for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE) {
         assert!(bus.send(Action::OpenRestore).is_ok());
     }
@@ -214,9 +203,16 @@ fn the_tray_keeps_a_reserve_when_bus_callers_fill_the_queue() {
         ErrorCode::TooManyPendingWindowActions
     );
     assert!(tray.send(Action::LockAll).is_ok());
-    for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE + 1) {
-        assert!(requests.try_recv().is_ok());
-        queued.lock().unwrap().pending -= 1;
+    // Trusted action preempts the flooded untrusted lane.
+    assert!(matches!(
+        mailbox.try_recv(),
+        Some(RecvItem::Action(Action::LockAll))
+    ));
+    for _ in 0..(ACTION_QUEUE_CAPACITY - TRUSTED_ACTION_RESERVE) {
+        assert!(matches!(
+            mailbox.try_recv(),
+            Some(RecvItem::Action(Action::OpenRestore))
+        ));
     }
 }
 
@@ -249,11 +245,20 @@ fn tray_menu_offers_restore_lock_and_settings() {
     assert_eq!(lock_all.label, "锁定受保护应用");
     assert!(tray.tool_tip().description.contains("已隐藏 2 个窗口"));
     (restore.activate)(&mut tray);
-    assert!(matches!(requests.try_recv(), Ok(Action::OpenRestore)));
+    assert!(matches!(
+        requests.try_recv(),
+        Some(RecvItem::Action(Action::OpenRestore))
+    ));
     (lock_all.activate)(&mut tray);
-    assert!(matches!(requests.try_recv(), Ok(Action::LockAll)));
+    assert!(matches!(
+        requests.try_recv(),
+        Some(RecvItem::Action(Action::LockAll))
+    ));
     (settings.activate)(&mut tray);
-    assert!(matches!(requests.try_recv(), Ok(Action::OpenSettings)));
+    assert!(matches!(
+        requests.try_recv(),
+        Some(RecvItem::Action(Action::OpenSettings))
+    ));
 }
 
 #[test]
@@ -538,7 +543,7 @@ fn the_ticket_poll_stops_only_after_a_confirmed_empty_state() {
             total: 1
         })
     ));
-    // Only a confirmed empty state lets the two-second read stop.
+    // Only a confirmed empty state lets periodic ticket checks stop.
     assert!(!needs_ticket_poll(
         &HashMap::new(),
         Some(TicketCounts::default())
@@ -970,96 +975,78 @@ fn the_tray_tooltip_shows_post_lock_refusals_when_online() {
 
 #[test]
 fn sync_refusals_caches_names_preserves_on_error_and_clears_on_reset() {
-    let tray = Mutex::new(tray_without_hidden());
-    let ticket_sync = Mutex::new(());
+    let mut summary = LockRefusalSummary::default();
     let mut resolves = 0;
 
-    sync_refusals(
-        &tray,
-        &ticket_sync,
-        || {
-            Some(LockRefusalReport {
-                generation: 1,
-                count: 1,
-                app_ids: vec!["wechat".into()],
-            })
-        },
+    assert!(update_refusal_summary(
+        &mut summary,
+        Some(LockRefusalReport {
+            generation: 1,
+            count: 1,
+            app_ids: vec!["wechat".into()],
+        }),
         |ids| {
             resolves += 1;
             ids.iter().map(|id| id.to_uppercase()).collect()
         },
-    );
+    ));
     assert_eq!(resolves, 1);
-    assert_eq!(tray.lock().unwrap().refusals.app_names, vec!["WECHAT"]);
+    assert_eq!(summary.app_names, vec!["WECHAT"]);
 
     // Same generation, count and apps: no redundant name resolution.
-    sync_refusals(
-        &tray,
-        &ticket_sync,
-        || {
-            Some(LockRefusalReport {
-                generation: 1,
-                count: 1,
-                app_ids: vec!["wechat".into()],
-            })
-        },
+    assert!(!update_refusal_summary(
+        &mut summary,
+        Some(LockRefusalReport {
+            generation: 1,
+            count: 1,
+            app_ids: vec!["wechat".into()],
+        }),
         |_| {
             resolves += 1;
             Vec::new()
         },
-    );
+    ));
     assert_eq!(resolves, 1);
 
     // Count increased for the same app list: keep resolved names without
     // walking desktop entries again.
-    sync_refusals(
-        &tray,
-        &ticket_sync,
-        || {
-            Some(LockRefusalReport {
-                generation: 1,
-                count: 2,
-                app_ids: vec!["wechat".into()],
-            })
-        },
+    assert!(update_refusal_summary(
+        &mut summary,
+        Some(LockRefusalReport {
+            generation: 1,
+            count: 2,
+            app_ids: vec!["wechat".into()],
+        }),
         |_| {
             resolves += 1;
             Vec::new()
         },
-    );
+    ));
     assert_eq!(resolves, 1);
-    assert_eq!(tray.lock().unwrap().refusals.count, 2);
-    assert_eq!(tray.lock().unwrap().refusals.app_names, vec!["WECHAT"]);
+    assert_eq!(summary.count, 2);
+    assert_eq!(summary.app_names, vec!["WECHAT"]);
 
     // Transient bus error keeps the last known summary instead of clearing it.
-    sync_refusals(
-        &tray,
-        &ticket_sync,
-        || None,
-        |_| {
-            resolves += 1;
-            Vec::new()
-        },
-    );
-    assert_eq!(tray.lock().unwrap().refusals.count, 2);
+    assert!(!update_refusal_summary(&mut summary, None, |_| {
+        resolves += 1;
+        Vec::new()
+    }));
+    assert_eq!(summary.count, 2);
 
     // A new global lock resets the summary to zero.
-    sync_refusals(
-        &tray,
-        &ticket_sync,
-        || {
-            Some(LockRefusalReport {
-                generation: 2,
-                count: 0,
-                app_ids: Vec::new(),
-            })
-        },
+    assert!(update_refusal_summary(
+        &mut summary,
+        Some(LockRefusalReport {
+            generation: 2,
+            count: 0,
+            app_ids: Vec::new(),
+        }),
         |_| {
             resolves += 1;
             Vec::new()
         },
-    );
+    ));
     assert_eq!(resolves, 1);
-    assert_eq!(tray.lock().unwrap().refusals.count, 0);
-    assert!(tray.lock().unwrap().refusals.app_names.is_empty());
+    assert_eq!(summary.count, 0);
+    assert!(summary.app_names.is_empty());
 }

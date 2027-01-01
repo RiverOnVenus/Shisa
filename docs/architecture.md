@@ -72,4 +72,5 @@ flowchart TB
 - [Folder protection](subsystems/folder-protection.md)
 - [Authentication](subsystems/authentication.md)
 - [Window management](subsystems/window-management.md)
+- [Privacy modules](subsystems/privacy-modules.md)
 - [Configuration and interfaces](subsystems/configuration.md)
