@@ -40,12 +40,15 @@ enum Field {
 enum Change {
     Protect(bool),
     Grace(u64),
+    GraceUntilLock,
     Relock(u64),
     Autostart(bool),
     Notifications(NotificationMode),
     Paths(Vec<String>),
     Folder(&'static str, String),
     DefaultGrace(u64),
+    DefaultGraceUntilLock,
+    UnlockAll(bool),
     Clear(bool),
     Clipboard(bool),
     RecentFiles(bool),
@@ -59,12 +62,15 @@ enum Change {
 enum PendingControl {
     Protect(bool),
     Grace(u64),
+    GraceUntilLock,
     Relock(u64),
     Autostart(bool),
     Notifications(NotificationMode),
     Paths,
     Folder(String),
     DefaultGrace(u64),
+    DefaultGraceUntilLock,
+    UnlockAll(bool),
     Clear(bool),
     Clipboard(bool),
     RecentFiles(bool),
@@ -246,6 +252,7 @@ impl SettingsView {
                 ("relock", cx.focus_handle().tab_stop(true)),
                 ("notifications", cx.focus_handle().tab_stop(true)),
                 ("autostart", cx.focus_handle().tab_stop(true)),
+                ("unlock_all", cx.focus_handle().tab_stop(true)),
                 ("clear", cx.focus_handle().tab_stop(true)),
                 ("timeout", cx.focus_handle().tab_stop(true)),
                 ("folder", cx.focus_handle().tab_stop(true)),
@@ -610,8 +617,9 @@ impl SettingsView {
     fn load_selection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.reads.selection = Some(cx.spawn_in(window, async move |this, cx| {
-            let (config, resolved, notifications) = futures_util::join!(
+            let (config, grace_until_lock, resolved, notifications) = futures_util::join!(
                 backend.app_config(id.clone()),
+                backend.grace_until_lock(id.clone()),
                 backend.resolve_app(id.clone()),
                 backend.notification_settings(id.clone())
             );
@@ -629,8 +637,10 @@ impl SettingsView {
                         return;
                     }
                 };
+                let grace_until_lock = grace_until_lock.ok().flatten();
                 view.config = AppConfigState {
                     grace,
+                    grace_until_lock,
                     autostart,
                     protected,
                     relock,
@@ -641,7 +651,7 @@ impl SettingsView {
                     Ok((paths, notes)) => (Some(paths), notes),
                     Err(err) => (None, vec![err]),
                 };
-                view.custom_grace = !is_preset(grace);
+                view.custom_grace = !grace_until_lock.unwrap_or(false) && !is_preset(grace);
                 view.grace.update(cx, |state, cx| {
                     state.set_value(grace.to_string(), window, cx)
                 });
@@ -655,8 +665,12 @@ impl SettingsView {
     fn load_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.reads.global = Some(cx.spawn_in(window, async move |this, cx| {
-            let (config, clipboard) =
-                futures_util::join!(backend.global_config(), backend.clipboard_on_lock());
+            let (config, grace_until_lock, unlock_all, clipboard) = futures_util::join!(
+                backend.global_config(),
+                backend.grace_until_lock(String::new()),
+                backend.unlock_all_on_auth(),
+                backend.clipboard_on_lock()
+            );
             let _ = this.update_in(cx, |view, window, cx| {
                 view.reads.global = None;
                 view.finish_reload();
@@ -668,13 +682,16 @@ impl SettingsView {
                         return;
                     }
                 };
+                let grace_until_lock = grace_until_lock.ok().flatten();
                 view.global = Some(GlobalConfigState {
                     grace,
+                    grace_until_lock,
+                    unlock_all_on_auth: unlock_all.ok().flatten(),
                     clear_on_lock,
                     prompt_timeout,
                     clipboard_on_lock: clipboard.ok().flatten(),
                 });
-                view.custom_default = !is_preset(grace);
+                view.custom_default = !grace_until_lock.unwrap_or(false) && !is_preset(grace);
                 view.default_grace.update(cx, |state, cx| {
                     state.set_value(grace.to_string(), window, cx)
                 });
@@ -835,7 +852,8 @@ impl SettingsView {
             && self.selected.as_deref() == Some(app_id)
             && self.config.ready
         {
-            self.custom_grace = !is_preset(self.config.grace);
+            self.custom_grace =
+                !self.config.grace_until_lock.unwrap_or(false) && !is_preset(self.config.grace);
             self.grace.update(cx, |state, cx| {
                 state.set_value(self.config.grace.to_string(), window, cx)
             });
@@ -844,7 +862,8 @@ impl SettingsView {
             });
         }
         if let Some(global) = &self.global {
-            self.custom_default = !is_preset(global.grace);
+            self.custom_default =
+                !global.grace_until_lock.unwrap_or(false) && !is_preset(global.grace);
             self.default_grace.update(cx, |state, cx| {
                 state.set_value(global.grace.to_string(), window, cx)
             });
@@ -882,7 +901,12 @@ impl SettingsView {
         }
         let global = matches!(
             change,
-            Change::DefaultGrace(_) | Change::Clear(_) | Change::Clipboard(_) | Change::Timeout(_)
+            Change::DefaultGrace(_)
+                | Change::DefaultGraceUntilLock
+                | Change::UnlockAll(_)
+                | Change::Clear(_)
+                | Change::Clipboard(_)
+                | Change::Timeout(_)
         );
         let all = matches!(change, Change::LockAll);
         let folder = matches!(change, Change::Folder(..));
@@ -898,13 +922,19 @@ impl SettingsView {
         let refresh = full
             || matches!(
                 change,
-                Change::Grace(_) | Change::DefaultGrace(_) | Change::Unlock | Change::Revoke
+                Change::Grace(_)
+                    | Change::GraceUntilLock
+                    | Change::DefaultGrace(_)
+                    | Change::DefaultGraceUntilLock
+                    | Change::Unlock
+                    | Change::Revoke
             );
         let reload = matches!(
             change,
             Change::Protect(_)
                 | Change::Paths(_)
                 | Change::Grace(_)
+                | Change::GraceUntilLock
                 | Change::Relock(_)
                 | Change::Notifications(_)
                 | Change::Autostart(_)
@@ -924,12 +954,15 @@ impl SettingsView {
         let control = match &change {
             Change::Protect(on) => PendingControl::Protect(*on),
             Change::Grace(seconds) => PendingControl::Grace(*seconds),
+            Change::GraceUntilLock => PendingControl::GraceUntilLock,
             Change::Relock(seconds) => PendingControl::Relock(*seconds),
             Change::Autostart(on) => PendingControl::Autostart(*on),
             Change::Notifications(mode) => PendingControl::Notifications(*mode),
             Change::Paths(_) => PendingControl::Paths,
             Change::Folder(_, path) => PendingControl::Folder(path.clone()),
             Change::DefaultGrace(seconds) => PendingControl::DefaultGrace(*seconds),
+            Change::DefaultGraceUntilLock => PendingControl::DefaultGraceUntilLock,
+            Change::UnlockAll(on) => PendingControl::UnlockAll(*on),
             Change::Clear(on) => PendingControl::Clear(*on),
             Change::Clipboard(on) => PendingControl::Clipboard(*on),
             Change::RecentFiles(on) => PendingControl::RecentFiles(*on),
@@ -967,6 +1000,10 @@ impl SettingsView {
                 Change::Grace(seconds) | Change::DefaultGrace(seconds) => {
                     backend.set_grace(id.clone(), seconds).await
                 }
+                Change::GraceUntilLock | Change::DefaultGraceUntilLock => {
+                    backend.set_grace_until_lock(id.clone(), true).await
+                }
+                Change::UnlockAll(on) => backend.set_unlock_all_on_auth(on).await,
                 Change::Relock(seconds) => backend.set_relock(id.clone(), seconds).await,
                 Change::Autostart(on) => backend.set_autostart(id.clone(), on).await,
                 Change::Notifications(mode) => {

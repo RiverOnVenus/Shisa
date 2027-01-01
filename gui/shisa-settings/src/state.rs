@@ -50,6 +50,7 @@ impl NotificationMode {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppConfigState {
     pub grace: u64,
+    pub grace_until_lock: Option<bool>,
     pub autostart: bool,
     pub relock: u64,
     pub notifications: Option<NotificationSettings>,
@@ -60,6 +61,8 @@ pub struct AppConfigState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalConfigState {
     pub grace: u64,
+    pub grace_until_lock: Option<bool>,
+    pub unlock_all_on_auth: Option<bool>,
     pub clear_on_lock: bool,
     pub prompt_timeout: u64,
     pub clipboard_on_lock: Option<bool>,
@@ -69,6 +72,8 @@ impl Default for GlobalConfigState {
     fn default() -> Self {
         Self {
             grace: 300,
+            grace_until_lock: None,
+            unlock_all_on_auth: None,
             clear_on_lock: true,
             prompt_timeout: 60,
             clipboard_on_lock: None,

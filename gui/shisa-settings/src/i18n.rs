@@ -205,6 +205,10 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         }
 
         "general.grace.name" => "默认免密时长",
+        "general.unlockAll.name" => "认证一次解锁全部应用",
+        "general.unlockAll.note" => {
+            "通过任一受保护应用的认证后，同时为其余非「每次认证」的受保护应用授予免密凭证。已隐藏窗口保持隐藏，不包含受保护文件夹。"
+        }
         "general.section.auth" => "认证策略",
         "extensions.section.privacy" => "隐私清理",
         "general.clear.name" => "锁屏时收回认证",
@@ -347,6 +351,7 @@ fn lookup_zh(key: &str) -> Option<&'static str> {
         "grace.5m" => "5 分钟",
         "grace.30m" => "30 分钟",
         "grace.1h" => "1 小时",
+        "grace.untilLock" => "直到锁定",
         "relock.off" => "关闭",
         "relock.now" => "立即",
         "relock.1m" => "1 分钟",
@@ -519,6 +524,10 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         }
 
         "general.grace.name" => "Default grace period",
+        "general.unlockAll.name" => "Unlock all apps on authentication",
+        "general.unlockAll.note" => {
+            "Authenticating one protected app also grants tickets for other protected apps not set to Every time. Hidden windows stay concealed, and protected folders remain separate."
+        }
         "general.section.auth" => "Authentication",
         "extensions.section.privacy" => "Privacy",
         "general.clear.name" => "Revoke authorization on screen lock",
@@ -691,6 +700,7 @@ fn lookup_en(key: &str) -> Option<&'static str> {
         "grace.5m" => "5 minutes",
         "grace.30m" => "30 minutes",
         "grace.1h" => "1 hour",
+        "grace.untilLock" => "Until lock",
         "relock.off" => "Off",
         "relock.now" => "Immediately",
         "relock.1m" => "1 minute",

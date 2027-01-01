@@ -55,7 +55,7 @@ The installed rule `49-shisa-admin.rules` selects `unix-user:shisa-lock` for tho
 
 Use `unix-process` with the pending exec caller's PID and start time for launches. Use `system-bus-name` with the caller's unique bus name for settings changes and `Unlock`. Avoid `unix-session` due to [polkit issue #699](https://github.com/polkit-org/polkit/issues/699). For processes in `user@.service`, polkit can find the user's graphical session by UID.
 
-The prompt receives the app ID and display name, and the policy substitutes `$(app)` into the action message. Global changes use Shisa Settings as the display name. The desktop agent and compositor manage prompt focus. Alt+Tab can switch to it.
+The prompt receives the app ID and display name, and the policy substitutes `$(app)` into the action message. When `unlock_all_on_auth` is enabled and authenticating the app will also grant tickets to other protected apps, the substituted display name notes that other protected apps will also be unlocked. Global changes use Shisa Settings as the display name. The desktop agent and compositor manage prompt focus. Alt+Tab can switch to it.
 
 Concurrent launches of one app share a check. The daemon reserves live
 worker capacity until the authorization and cancellation calls return, even

@@ -34,10 +34,27 @@ pub struct UserConfig {
     pub apps: Vec<App>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grace {
+    Timed(u64),
+    UntilLock,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Global {
     pub grace_seconds: u64,
+    /// Keep tickets valid until a manual lock, screen lock (when
+    /// `clear_on_screen_lock` is on), policy change, or daemon restart.
+    /// Written only when on, so a policy that never used it stays readable by
+    /// an older shisad, which refuses unknown fields.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grace_until_lock: bool,
+    /// Grant tickets for every other protected app (except apps set to prompt
+    /// every time) whenever any protected app authenticates. Written only when
+    /// on, with the same downgrade caveat as `grace_until_lock`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unlock_all_on_auth: bool,
     pub clear_on_screen_lock: bool,
     /// Clear the current clipboard and Klipper's history after a global
     /// lock. Written only when on, so a policy that never used it stays
@@ -56,6 +73,8 @@ impl Default for Global {
     fn default() -> Self {
         Global {
             grace_seconds: DEFAULT_GRACE_SECONDS,
+            grace_until_lock: false,
+            unlock_all_on_auth: false,
             clear_on_screen_lock: true,
             clear_clipboard_on_lock: false,
             disable_recent_files: false,
@@ -72,6 +91,10 @@ pub struct App {
     pub paths: Vec<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grace_seconds: Option<u64>,
+    /// Keep this app's ticket valid until locked, overriding a timed global
+    /// grace period. Written only when on for downgrade compatibility.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grace_until_lock: bool,
     #[serde(default)]
     pub autostart: Autostart,
     #[serde(default)]
@@ -151,14 +174,36 @@ impl UserConfig {
         Ok(cfg)
     }
 
-    /// Grace period of one app, falling back to the global value.
+    /// Effective grace policy of one app, falling back to the global setting.
+    /// An explicit per-app `grace_until_lock = true` selects `UntilLock`; an
+    /// explicit per-app `grace_seconds` overrides a global `grace_until_lock`.
+    pub fn grace(&self, app: &App) -> Grace {
+        if app.grace_until_lock {
+            Grace::UntilLock
+        } else if let Some(seconds) = app.grace_seconds {
+            Grace::Timed(seconds.min(MAX_GRACE))
+        } else {
+            self.global_grace()
+        }
+    }
+
+    /// Effective global grace policy.
+    pub fn global_grace(&self) -> Grace {
+        if self.global.grace_until_lock {
+            Grace::UntilLock
+        } else {
+            Grace::Timed(self.global.grace_seconds.min(MAX_GRACE))
+        }
+    }
+
+    /// Numeric grace period of one app, falling back to the global value.
     pub fn grace_seconds(&self, app: &App) -> u64 {
         app.grace_seconds
             .unwrap_or(self.global.grace_seconds)
             .min(MAX_GRACE)
     }
 
-    /// Grace period for apps without their own, kept inside [`MAX_GRACE`].
+    /// Numeric grace period for apps without their own, kept inside [`MAX_GRACE`].
     pub fn global_grace_seconds(&self) -> u64 {
         self.global.grace_seconds.min(MAX_GRACE)
     }
@@ -356,5 +401,40 @@ mod tests {
         assert_eq!(high.prompt_timeout_seconds(), MAX_PROMPT_TIMEOUT);
         let low = UserConfig::parse("[global]\nprompt_timeout_seconds = 0\n").unwrap();
         assert_eq!(low.prompt_timeout_seconds(), MIN_PROMPT_TIMEOUT);
+    }
+
+    #[test]
+    fn grace_until_lock_and_unlock_all_default_off_and_round_trip() {
+        let off = UserConfig::parse(
+            "[global]\ngrace_until_lock = false\nunlock_all_on_auth = false\n[[apps]]\nid = \"a\"\ngrace_until_lock = false\n",
+        )
+        .unwrap();
+        assert!(!off.global.grace_until_lock);
+        assert!(!off.global.unlock_all_on_auth);
+        assert!(!off.apps[0].grace_until_lock);
+        let written = off.to_toml().unwrap();
+        assert!(!written.contains("grace_until_lock"));
+        assert!(!written.contains("unlock_all_on_auth"));
+
+        let on = UserConfig::parse(
+            "[global]\ngrace_until_lock = true\nunlock_all_on_auth = true\n[[apps]]\nid = \"inherit\"\n[[apps]]\nid = \"timed\"\ngrace_seconds = 0\n[[apps]]\nid = \"explicit\"\ngrace_until_lock = true\n",
+        )
+        .unwrap();
+        assert_eq!(on.global_grace(), Grace::UntilLock);
+        assert_eq!(on.grace(&on.apps[0]), Grace::UntilLock);
+        assert_eq!(on.grace(&on.apps[1]), Grace::Timed(0));
+        assert_eq!(on.grace(&on.apps[2]), Grace::UntilLock);
+        assert!(on.global.unlock_all_on_auth);
+        let written = on.to_toml().unwrap();
+        assert!(written.contains("grace_until_lock = true"));
+        assert!(written.contains("unlock_all_on_auth = true"));
+        assert_eq!(UserConfig::parse(&written).unwrap(), on);
+
+        let per_app = UserConfig::parse(
+            "[global]\ngrace_seconds = 300\n[[apps]]\nid = \"a\"\ngrace_until_lock = true\n",
+        )
+        .unwrap();
+        assert_eq!(per_app.global_grace(), Grace::Timed(300));
+        assert_eq!(per_app.grace(&per_app.apps[0]), Grace::UntilLock);
     }
 }

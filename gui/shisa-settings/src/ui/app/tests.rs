@@ -48,6 +48,8 @@ struct Mock {
     missing_password: bool,
     locked: bool,
     recent_files: Mutex<bool>,
+    grace_until_lock: Mutex<bool>,
+    unlock_all_on_auth: Mutex<bool>,
     icons: bool,
 }
 
@@ -256,6 +258,16 @@ impl SettingsBackend for Mock {
     fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>> {
         ready(Ok((300, true, 60)))
     }
+    fn grace_until_lock(&self, _: String) -> BoxFuture<'_, R<Option<bool>>> {
+        ready(Ok(
+            (!self.old).then(|| *self.grace_until_lock.lock().unwrap())
+        ))
+    }
+    fn unlock_all_on_auth(&self) -> BoxFuture<'_, R<Option<bool>>> {
+        ready(Ok(
+            (!self.old).then(|| *self.unlock_all_on_auth.lock().unwrap())
+        ))
+    }
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>> {
         ready(Ok((!self.old).then_some(false)))
     }
@@ -326,9 +338,18 @@ impl SettingsBackend for Mock {
             };
             if outcome.is_ok() {
                 *self.applied_grace.lock().unwrap() = Some(seconds);
+                *self.grace_until_lock.lock().unwrap() = false;
             }
             outcome
         })
+    }
+    fn set_grace_until_lock(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
+        *self.grace_until_lock.lock().unwrap() = on;
+        self.record(format!("grace-until-lock {id} {on}"))
+    }
+    fn set_unlock_all_on_auth(&self, on: bool) -> BoxFuture<'_, R<()>> {
+        *self.unlock_all_on_auth.lock().unwrap() = on;
+        self.record(format!("unlock-all {on}"))
     }
     fn set_autostart(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
         self.record(format!("autostart {id} {on}"))
@@ -1472,12 +1493,61 @@ fn legacy_options_and_invalid_paths(cx: &mut TestAppContext) {
         view.navigate(SettingsPage::General, window, cx);
     });
     cx.update(|cx| {
-        assert_eq!(
-            view.read(cx).global.as_ref().unwrap().clipboard_on_lock,
-            None
-        )
+        let global = view.read(cx).global.as_ref().unwrap();
+        assert_eq!(global.clipboard_on_lock, None);
+        assert_eq!(global.grace_until_lock, None);
+        assert_eq!(global.unlock_all_on_auth, None);
     });
     assert!(mock.writes.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+fn unlock_all_and_grace_until_lock_controls(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
+    let (handle, view) = mount(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
+    });
+    // Per-app Until lock segment (index 4: Every time, 5m, 30m, 1h, Until lock, Custom).
+    update(cx, handle, &view, |view, window, cx| {
+        view.select(CHAT.into(), window, cx);
+    });
+    click(cx, handle, ("grace", 4usize));
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).config.grace_until_lock, Some(true));
+        assert!(!view.read(cx).custom_grace);
+    });
+    // Switching back to 5 minutes (index 1) from Until lock writes grace_seconds.
+    click(cx, handle, ("grace", 1usize));
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).config.grace_until_lock, Some(false));
+    });
+
+    // Global General page: Until lock, back to 5m (same numeric default 300), and unlock-all switch + help.
+    click(cx, handle, "general");
+    click(cx, handle, ("grace", 4usize));
+    cx.update(|cx| {
+        let global = view.read(cx).global.as_ref().unwrap();
+        assert_eq!(global.grace_until_lock, Some(true));
+        assert!(!view.read(cx).custom_default);
+    });
+    click(cx, handle, ("grace", 1usize));
+    cx.update(|cx| {
+        let global = view.read(cx).global.as_ref().unwrap();
+        assert_eq!(global.grace_until_lock, Some(false));
+    });
+    click(cx, handle, "help-btn-unlock_all");
+    cx.update(|cx| assert_eq!(view.read(cx).hint, Some("unlock_all")));
+    click(cx, handle, "unlock-all");
+    cx.update(|cx| {
+        let global = view.read(cx).global.as_ref().unwrap();
+        assert_eq!(global.unlock_all_on_auth, Some(true));
+    });
+    let writes = mock.writes.lock().unwrap().clone();
+    assert!(writes.contains(&format!("grace-until-lock {CHAT} true")));
+    assert!(writes.contains(&format!("grace {CHAT} 300")));
+    assert!(writes.contains(&"grace-until-lock  true".to_string()));
+    assert!(writes.contains(&"grace  300".to_string()));
+    assert!(writes.contains(&"unlock-all true".to_string()));
 }
 
 #[gpui_kit::test]

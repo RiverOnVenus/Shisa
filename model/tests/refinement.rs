@@ -19,7 +19,7 @@ use shisa_policy_model::{
     APPS, AUTOSTART, Action, CLEAR_ON_LOCK, GRACE, PARENT, PROC_PIDS, PROC_UID, PROCS,
     PROMPT_TIMEOUT, PolicyModel, SESSION_START, TICK_SECS, USERS, proc_identity,
 };
-use shisad::policy::{AppPolicy, Policy, State as RealState, UserPolicy, Why};
+use shisad::policy::{AppPolicy, Grace, Policy, State as RealState, UserPolicy, Why};
 use shisad::procfs::{FileId, Procs};
 use stateright::Model;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -157,7 +157,7 @@ fn real_policy(present: &[[bool; APPS]; USERS], users_present: &[bool; USERS]) -
             .filter(|app| present[user][*app])
             .map(|app| AppPolicy {
                 id: APP_IDS[app].into(),
-                grace: TICK * u32::from(GRACE[app]),
+                grace: Grace::Timed(TICK * u32::from(GRACE[app])),
                 autostart: AUTOSTART[app],
                 relock: Duration::ZERO,
                 hide_notifications: false,
@@ -172,7 +172,8 @@ fn real_policy(present: &[[bool; APPS]; USERS], users_present: &[bool; USERS]) -
             UserPolicy {
                 name: format!("user{user}"),
                 prompt_timeout: TICK * u32::from(PROMPT_TIMEOUT),
-                global_grace: Duration::from_secs(120),
+                global_grace: Grace::Timed(Duration::from_secs(120)),
+                unlock_all_on_auth: false,
                 clear_on_lock: CLEAR_ON_LOCK[user],
                 clear_clipboard_on_lock: false,
                 disable_recent_files: false,

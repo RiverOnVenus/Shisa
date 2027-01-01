@@ -1,7 +1,7 @@
 //! Turn the per-user config files into a [`Policy`] and inode marks.
 
 use crate::gate::Gate;
-use crate::policy::{AppPolicy, Change, NotificationHidingMode, Policy, UserPolicy};
+use crate::policy::{AppPolicy, Change, Grace, NotificationHidingMode, Policy, UserPolicy};
 use crate::procfs::FileId;
 use shisa_core::config::{
     App, Autostart, MAX_GRACE, MAX_PROMPT_TIMEOUT, MAX_PROTECTED_PATHS, MAX_RELOCK_SECONDS,
@@ -304,6 +304,7 @@ pub fn apply(
                 id: app.to_string(),
                 paths,
                 grace_seconds: None,
+                grace_until_lock: false,
                 autostart: Autostart::Prompt,
                 relock_after_unfocus_seconds: 0,
                 hide_notifications: false,
@@ -311,8 +312,24 @@ pub fn apply(
             });
         }
         Change::Protected(false) => config.apps.retain(|a| a.id != app),
-        Change::Grace(seconds) if app.is_empty() => config.global.grace_seconds = *seconds,
-        Change::Grace(seconds) => entry(config, app)?.grace_seconds = Some(*seconds),
+        Change::Grace(seconds) if app.is_empty() => {
+            config.global.grace_seconds = *seconds;
+            config.global.grace_until_lock = false;
+        }
+        Change::Grace(seconds) => {
+            let entry = entry(config, app)?;
+            entry.grace_seconds = Some(*seconds);
+            entry.grace_until_lock = false;
+        }
+        Change::GraceUntilLock(on) if app.is_empty() => config.global.grace_until_lock = *on,
+        Change::GraceUntilLock(on) => {
+            let entry = entry(config, app)?;
+            entry.grace_until_lock = *on;
+            if *on {
+                entry.grace_seconds = None;
+            }
+        }
+        Change::UnlockAllOnAuth(on) => config.global.unlock_all_on_auth = *on,
         Change::Autostart(on) => {
             entry(config, app)?.autostart = if *on {
                 Autostart::Allow
@@ -493,12 +510,16 @@ fn load_with(
                 continue;
             }
         };
+        let to_grace = |grace: shisa_core::config::Grace| match grace {
+            shisa_core::config::Grace::Timed(seconds) => Grace::Timed(Duration::from_secs(seconds)),
+            shisa_core::config::Grace::UntilLock => Grace::UntilLock,
+        };
         let mut apps = Vec::new();
         for app in &config.apps {
             let (effective, files) = mark_paths(marker, name, &app.id, &app.paths, marks, &[]);
             apps.push(AppPolicy {
                 id: app.id.clone(),
-                grace: Duration::from_secs(config.grace_seconds(app)),
+                grace: to_grace(config.grace(app)),
                 autostart: app.autostart == Autostart::Allow,
                 relock: Duration::from_secs(
                     app.relock_after_unfocus_seconds.min(MAX_RELOCK_SECONDS),
@@ -512,13 +533,14 @@ fn load_with(
         }
         info!("{name}: {} protected apps", apps.len());
         let prompt_timeout = Duration::from_secs(config.prompt_timeout_seconds());
-        let global_grace = Duration::from_secs(config.global_grace_seconds());
+        let global_grace = to_grace(config.global_grace());
         policy.users.insert(
             uid,
             UserPolicy {
                 name: name.to_string(),
                 prompt_timeout,
                 global_grace,
+                unlock_all_on_auth: config.global.unlock_all_on_auth,
                 clear_on_lock: config.global.clear_on_screen_lock,
                 clear_clipboard_on_lock: config.global.clear_clipboard_on_lock,
                 disable_recent_files: config.global.disable_recent_files,
@@ -660,7 +682,7 @@ mod tests {
         };
         let app = AppPolicy {
             id: "app".into(),
-            grace: Duration::ZERO,
+            grace: Grace::Timed(Duration::ZERO),
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
@@ -672,7 +694,8 @@ mod tests {
         let user = UserPolicy {
             name: "u".into(),
             prompt_timeout: Duration::ZERO,
-            global_grace: Duration::ZERO,
+            global_grace: Grace::Timed(Duration::ZERO),
+            unlock_all_on_auth: false,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
             disable_recent_files: false,
@@ -715,13 +738,14 @@ mod tests {
                 UserPolicy {
                     name: "u".into(),
                     prompt_timeout: Duration::ZERO,
-                    global_grace: Duration::ZERO,
+                    global_grace: Grace::Timed(Duration::ZERO),
+                    unlock_all_on_auth: false,
                     clear_on_lock: true,
                     clear_clipboard_on_lock: false,
                     disable_recent_files: false,
                     apps: vec![AppPolicy {
                         id: "app".into(),
-                        grace: Duration::ZERO,
+                        grace: Grace::Timed(Duration::ZERO),
                         autostart: false,
                         relock: Duration::ZERO,
                         hide_notifications: false,
@@ -787,13 +811,14 @@ mod tests {
                 UserPolicy {
                     name: "user".into(),
                     prompt_timeout: Duration::ZERO,
-                    global_grace: Duration::ZERO,
+                    global_grace: Grace::Timed(Duration::ZERO),
+                    unlock_all_on_auth: false,
                     clear_on_lock: true,
                     clear_clipboard_on_lock: false,
                     disable_recent_files: false,
                     apps: vec![AppPolicy {
                         id: "app".into(),
-                        grace: Duration::ZERO,
+                        grace: Grace::Timed(Duration::ZERO),
                         autostart: false,
                         relock: Duration::ZERO,
                         hide_notifications: false,
@@ -875,8 +900,37 @@ mod tests {
         let mut config = sample();
         apply(&mut config, "", &Change::Grace(600), |_| unreachable!()).unwrap();
         assert_eq!(config.global.grace_seconds, 600);
+        assert!(!config.global.grace_until_lock);
+        apply(
+            &mut config,
+            "",
+            &Change::GraceUntilLock(true),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(config.global.grace_until_lock);
+        apply(&mut config, "", &Change::Grace(600), |_| unreachable!()).unwrap();
+        assert!(!config.global.grace_until_lock);
+        apply(
+            &mut config,
+            "",
+            &Change::UnlockAllOnAuth(true),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(config.global.unlock_all_on_auth);
+        apply(
+            &mut config,
+            "app",
+            &Change::GraceUntilLock(true),
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(config.apps[0].grace_until_lock);
+        assert_eq!(config.apps[0].grace_seconds, None);
         apply(&mut config, "app", &Change::Grace(30), |_| unreachable!()).unwrap();
         assert_eq!(config.apps[0].grace_seconds, Some(30));
+        assert!(!config.apps[0].grace_until_lock);
         apply(
             &mut config,
             "app",
@@ -1478,13 +1532,14 @@ mod tests {
         let previous = UserPolicy {
             name: name.into(),
             prompt_timeout: Duration::from_secs(60),
-            global_grace: Duration::from_secs(300),
+            global_grace: Grace::Timed(Duration::from_secs(300)),
+            unlock_all_on_auth: false,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
             disable_recent_files: false,
             apps: vec![AppPolicy {
                 id: "app".into(),
-                grace: Duration::from_secs(300),
+                grace: Grace::Timed(Duration::from_secs(300)),
                 autostart: false,
                 relock: Duration::ZERO,
                 hide_notifications: false,

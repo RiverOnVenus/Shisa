@@ -27,17 +27,18 @@ D-Bus, KWin, polkit, and PAM behavior is outside the bounded policy model.
 ## Tickets
 
 - **TK-1** A ticket is keyed by user and app. `grant` and `grant_for_held_exec` return `None` unless the app is protected for that user.
-- **TK-2** A ticket with a positive grace period is reusable while `now < granted_at + grace`. Every covered launch is allowed as `Ticket`.
-- **TK-3** Expiry is strict. At `now == granted_at + grace` the ticket is gone, the launch asks for authentication, and the app is reported in `lost_tickets`.
+- **TK-2** A ticket with a positive timed grace period is reusable while `now < granted_at + grace`. A ticket issued under `grace_until_lock` has no expiry timer and stays valid until revoked by a lock, a policy reload that changes the app's grace, or a daemon restart. Every covered launch is allowed as `Ticket`.
+- **TK-3** Expiry is strict for timed tickets. At `now == granted_at + grace` the ticket is gone, the launch asks for authentication, and the app is reported in `lost_tickets`.
 - **TK-4** A zero-grace ticket from `grant` (`shisa unlock`) lives for the user's prompt timeout and covers exactly one launch. That launch reports the app in `lost_tickets`.
 - **TK-5** A zero-grace grant for a held exec stores no ticket. The event loop allows the waiting exec itself and a second launch asks again.
 - **TK-6** A successful ticket launch registers an instance and allows the app's window.
 - **TK-7** Consuming a one-shot ticket does not withdraw the window allowance of the window that just started.
 - **TK-8** A focus-loss hide removes the window allowance but keeps the ticket and its expiry.
-- **TK-9** `prune` drops expired tickets and reports each `(user, app)` once.
+- **TK-9** `prune` drops expired timed tickets, keeps `grace_until_lock` tickets, and reports each `(user, app)` once.
 - **TK-10** A policy reload drops the ticket of an app that is no longer protected.
-- **TK-11** The maximum grace period of 365 days does not overflow the ticket clock.
+- **TK-11** The maximum timed grace period of 365 days does not overflow the ticket clock.
 - **TK-12** The authentication wait is the user's configured prompt timeout. A user without a policy has none.
+- **TK-13** With `unlock_all_on_auth` enabled, `grant` and `grant_for_held_exec` also grant tickets to every other protected app of that user whose effective grace is non-zero, skipping zero-grace apps and granting window allowance only to the authenticated app itself.
 
 ## Instances
 

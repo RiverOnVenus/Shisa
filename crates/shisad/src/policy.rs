@@ -20,10 +20,39 @@ pub const AUTOSTART_WINDOW: Duration = Duration::from_secs(30);
 /// How far up the process tree the instance check walks.
 const MAX_ANCESTORS: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grace {
+    Timed(Duration),
+    UntilLock,
+}
+
+impl Grace {
+    pub fn is_zero(self) -> bool {
+        matches!(self, Grace::Timed(duration) if duration.is_zero())
+    }
+
+    pub fn is_until_lock(self) -> bool {
+        matches!(self, Grace::UntilLock)
+    }
+
+    pub fn as_secs_or(self, fallback: u64) -> u64 {
+        match self {
+            Grace::Timed(duration) => duration.as_secs(),
+            Grace::UntilLock => fallback,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub grace: Grace,
+    pub also_unlocked: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPolicy {
     pub id: String,
-    pub grace: Duration,
+    pub grace: Grace,
     pub autostart: bool,
     /// How long an allowed window may sit unfocused before it is hidden.
     /// Zero turns this off (docs/subsystems/window-management.md).
@@ -46,9 +75,12 @@ pub struct AppPolicy {
 pub struct UserPolicy {
     pub name: String,
     pub prompt_timeout: Duration,
-    /// Grace period for apps without their own entry, shown by `app_config`
-    /// for apps the user has not protected yet.
-    pub global_grace: Duration,
+    /// Grace policy for apps without their own entry, shown by `app_config`
+    /// and `grace_until_lock` for apps the user has not protected yet.
+    pub global_grace: Grace,
+    /// Grant tickets for every other protected app (except apps set to prompt
+    /// every time) whenever any protected app authenticates.
+    pub unlock_all_on_auth: bool,
     /// Drop the user's tickets when the screen locks (docs/subsystems/launch-gate.md, docs/subsystems/configuration.md).
     pub clear_on_lock: bool,
     /// Clear the current clipboard and Klipper history after a global lock.
@@ -74,6 +106,10 @@ pub enum Change {
     Protected(bool),
     /// Grace period of one app, or of the user when the app id is empty.
     Grace(u64),
+    /// Keep tickets valid until locked for one app, or globally when app id is empty.
+    GraceUntilLock(bool),
+    /// Unlock every other protected app (except zero-grace apps) when any app authenticates.
+    UnlockAllOnAuth(bool),
     Autostart(bool),
     Paths(Vec<PathBuf>),
     ClearOnLock(bool),
@@ -191,9 +227,25 @@ impl Decision {
 
 #[derive(Clone)]
 struct Ticket {
-    expires: Instant,
+    /// `None` means the ticket stays valid until manually locked, cleared on
+    /// screen lock, invalidated by a policy change, or dropped on restart.
+    expires: Option<Instant>,
     /// Issued with a grace period of 0: covers one launch only.
     one_shot: bool,
+}
+
+impl Ticket {
+    fn valid_at(&self, now: Instant) -> bool {
+        self.expires.is_none_or(|expires| expires > now)
+    }
+
+    fn longer_than(&self, other: &Ticket) -> bool {
+        match (self.expires, other.expires) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(a), Some(b)) => a >= b,
+        }
+    }
 }
 
 /// What asking for a ticket found.
@@ -431,7 +483,7 @@ impl State {
             .map(|(idx, a)| {
                 let unlocked = tickets
                     .and_then(|apps| apps.get(&a.id))
-                    .is_some_and(|t| t.expires > now);
+                    .is_some_and(|t| t.valid_at(now));
                 let (paths, effective) = match formatted.and_then(|list| list.get(idx)) {
                     Some((paths, effective)) => (paths.clone(), effective.clone()),
                     None => (
@@ -460,14 +512,55 @@ impl State {
             Some(&index) => {
                 let entry = &user.apps[index];
                 (
-                    entry.grace.as_secs(),
+                    entry.grace.as_secs_or(DEFAULT_GRACE.as_secs()),
                     entry.autostart,
                     true,
                     entry.relock.as_secs(),
                 )
             }
-            None => (user.global_grace.as_secs(), false, false, 0),
+            None => (
+                user.global_grace.as_secs_or(DEFAULT_GRACE.as_secs()),
+                false,
+                false,
+                0,
+            ),
         }
+    }
+
+    /// Whether the effective grace policy for `app` (or the global default
+    /// when `app` is empty) keeps tickets valid until locked.
+    pub fn grace_until_lock(&self, uid: u32, app: &str) -> bool {
+        let Some(user) = self.policy.users.get(&uid) else {
+            return false;
+        };
+        if app.is_empty() {
+            return user.global_grace.is_until_lock();
+        }
+        match self.app_index.get(&uid).and_then(|apps| apps.get(app)) {
+            Some(&index) => user.apps[index].grace.is_until_lock(),
+            None => user.global_grace.is_until_lock(),
+        }
+    }
+
+    /// Whether authenticating any protected app also grants tickets for every
+    /// other protected app whose grace period is non-zero.
+    pub fn unlock_all_on_auth(&self, uid: u32) -> bool {
+        self.policy
+            .users
+            .get(&uid)
+            .is_some_and(|user| user.unlock_all_on_auth)
+    }
+
+    /// Whether authenticating `app` for `uid` would also issue tickets for at
+    /// least one other protected app.
+    pub fn would_unlock_others(&self, uid: u32, app: &str) -> bool {
+        self.policy.users.get(&uid).is_some_and(|user| {
+            user.unlock_all_on_auth
+                && user
+                    .apps
+                    .iter()
+                    .any(|other| other.id != app && !other.grace.is_zero())
+        })
     }
 
     /// Per-app unfocus relock delays the window layer has to track. Apps
@@ -510,7 +603,7 @@ impl State {
             );
         };
         (
-            user.global_grace.as_secs(),
+            user.global_grace.as_secs_or(DEFAULT_GRACE.as_secs()),
             user.clear_on_lock,
             user.prompt_timeout.as_secs(),
         )
@@ -821,7 +914,7 @@ impl State {
     /// counts from now (docs/subsystems/launch-gate.md). Only an app the user protects has a
     /// ticket: a policy reload between the request and the answer drops it
     /// here instead of leaving one for an app that is no longer listed.
-    pub fn grant(&mut self, uid: u32, app: &str, now: Instant) -> Option<Duration> {
+    pub fn grant(&mut self, uid: u32, app: &str, now: Instant) -> Option<Grant> {
         self.grant_with(uid, app, now, GrantUse::ForLater)
     }
 
@@ -829,7 +922,7 @@ impl State {
     /// stored: the event loop allows the waiting exec itself, and a one-shot
     /// ticket left in the table would let a second launch slip through
     /// (docs/subsystems/launch-gate.md).
-    pub fn grant_for_held_exec(&mut self, uid: u32, app: &str, now: Instant) -> Option<Duration> {
+    pub fn grant_for_held_exec(&mut self, uid: u32, app: &str, now: Instant) -> Option<Grant> {
         self.grant_with(uid, app, now, GrantUse::HeldExec)
     }
 
@@ -839,31 +932,43 @@ impl State {
         app: &str,
         now: Instant,
         use_case: GrantUse,
-    ) -> Option<Duration> {
-        let (grace, wait) = {
+    ) -> Option<Grant> {
+        let (grace, wait, siblings) = {
             let user = self.policy.users.get(&uid)?;
             let index = *self.app_index.get(&uid)?.get(app)?;
             let entry = user.apps.get(index)?;
-            (entry.grace, user.prompt_timeout)
+            let siblings: Vec<(String, Grace)> = if user.unlock_all_on_auth {
+                user.apps
+                    .iter()
+                    .filter(|other| other.id != app && !other.grace.is_zero())
+                    .map(|other| (other.id.clone(), other.grace))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (entry.grace, user.prompt_timeout, siblings)
         };
-        let ticket = if grace.is_zero() {
-            match use_case {
+        let ticket = match grace {
+            Grace::UntilLock => Some(Ticket {
+                expires: None,
+                one_shot: false,
+            }),
+            Grace::Timed(duration) if duration.is_zero() => match use_case {
                 // `shisa unlock` has nothing waiting, so the ticket stays
                 // valid for one wait limit and is consumed by the first
                 // launch.
                 GrantUse::ForLater => Some(Ticket {
-                    expires: now + wait,
+                    expires: Some(now + wait),
                     one_shot: true,
                 }),
                 // The exec that waited for this authentication is allowed by
                 // the event loop. A second launch must ask again.
                 GrantUse::HeldExec => None,
-            }
-        } else {
-            Some(Ticket {
-                expires: now + grace,
+            },
+            Grace::Timed(duration) => Some(Ticket {
+                expires: Some(now + duration),
                 one_shot: false,
-            })
+            }),
         };
         if let Some(ticket) = ticket {
             self.tickets
@@ -872,16 +977,47 @@ impl State {
                 .insert(app.to_string(), ticket);
         }
         // The authentication was for this app, so its windows may show even
-        // after a zero-grace ticket is used up.
+        // after a zero-grace ticket is used up. Sibling apps unlocked via
+        // `unlock_all_on_auth` receive tickets only so hidden windows stay
+        // concealed until the user launches or restores them.
         self.allow_window(uid, app);
-        Some(grace)
+        let mut also_unlocked = Vec::with_capacity(siblings.len());
+        if !siblings.is_empty() {
+            let user_tickets = self.tickets.entry(uid).or_default();
+            for (sibling_id, sibling_grace) in siblings {
+                let next = match sibling_grace {
+                    Grace::UntilLock => Ticket {
+                        expires: None,
+                        one_shot: false,
+                    },
+                    Grace::Timed(duration) => Ticket {
+                        expires: Some(now + duration),
+                        one_shot: false,
+                    },
+                };
+                let existing = user_tickets.get(&sibling_id);
+                let was_valid = existing.is_some_and(|ticket| ticket.valid_at(now));
+                let replace =
+                    existing.is_none_or(|ticket| ticket.one_shot || !ticket.longer_than(&next));
+                if replace {
+                    user_tickets.insert(sibling_id.clone(), next);
+                }
+                if !was_valid {
+                    also_unlocked.push(sibling_id);
+                }
+            }
+        }
+        Some(Grant {
+            grace,
+            also_unlocked,
+        })
     }
 
     pub fn has_ticket(&self, uid: u32, app: &str, now: Instant) -> bool {
         self.tickets
             .get(&uid)
             .and_then(|apps| apps.get(app))
-            .is_some_and(|t| t.expires > now)
+            .is_some_and(|t| t.valid_at(now))
     }
 
     /// Raw ticket state for the refinement test in `model/`. Not part of the
@@ -891,7 +1027,7 @@ impl State {
         self.tickets
             .get(&uid)
             .and_then(|apps| apps.get(app))
-            .map(|ticket| (ticket.expires, ticket.one_shot))
+            .and_then(|ticket| ticket.expires.map(|expires| (expires, ticket.one_shot)))
     }
 
     /// Raw instance identities for the refinement test in `model/`. Not part
@@ -916,7 +1052,7 @@ impl State {
         let mut expired = Vec::new();
         self.tickets.retain(|uid, apps| {
             apps.retain(|app, ticket| {
-                if ticket.expires > now {
+                if ticket.valid_at(now) {
                     true
                 } else {
                     expired.push((*uid, app.clone()));
@@ -948,7 +1084,7 @@ fn take_ticket(
         return TicketUse::None;
     };
     match apps.get(app) {
-        Some(t) if t.expires > now => {
+        Some(t) if t.valid_at(now) => {
             let one_shot = t.one_shot;
             if one_shot {
                 apps.remove(app);
@@ -1119,7 +1255,7 @@ mod tests {
     fn app(id: &str, grace: u64, files: &[FileId]) -> AppPolicy {
         AppPolicy {
             id: id.into(),
-            grace: Duration::from_secs(grace),
+            grace: Grace::Timed(Duration::from_secs(grace)),
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
@@ -1136,7 +1272,8 @@ mod tests {
         let user = UserPolicy {
             name: "tester".into(),
             prompt_timeout: Duration::from_secs(60),
-            global_grace: Duration::from_secs(120),
+            global_grace: Grace::Timed(Duration::from_secs(120)),
+            unlock_all_on_auth: false,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
             disable_recent_files: false,
@@ -1222,7 +1359,10 @@ mod tests {
         let mut s = state();
         let p = procs();
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert_eq!(
+            s.grant(UID, "app", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(300)))
+        );
         assert!(s.has_ticket(UID, "app", t0));
         let first = s.decide(&p, APP_BIN, 200, t0 + Duration::from_secs(299));
         assert_eq!(first.why, Why::Ticket);
@@ -1239,7 +1379,10 @@ mod tests {
     fn has_ticket_expires_at_the_exact_boundary() {
         let mut s = state();
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert_eq!(
+            s.grant(UID, "app", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(300)))
+        );
         assert!(s.has_ticket(UID, "app", t0 + Duration::from_secs(299)));
         // A read must not consume the ticket, so the rejected boundary can be
         // followed by a valid read of the same entry.
@@ -1266,7 +1409,10 @@ mod tests {
         p.add(201, 100, UID, SHELL);
         let once = FileId { dev: 1, ino: 30 };
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "once", t0), Some(Duration::ZERO));
+        assert_eq!(
+            s.grant(UID, "once", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::ZERO))
+        );
         let first = s.decide(&p, once, 200, t0);
         assert_eq!(first.why, Why::Ticket);
         assert_eq!(first.lost_tickets, vec!["once".to_string()]);
@@ -1286,7 +1432,10 @@ mod tests {
         p.add(201, 100, UID, SHELL);
         let once = FileId { dev: 1, ino: 30 };
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "once", t0), Some(Duration::ZERO));
+        assert_eq!(
+            s.grant(UID, "once", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::ZERO))
+        );
         assert!(s.is_window_allowed(UID, "once"));
         let first = s.decide(&p, once, 201, t0);
         assert_eq!(first.why, Why::Ticket);
@@ -1311,7 +1460,10 @@ mod tests {
     fn hiding_keeps_the_ticket_and_unhiding_restores_the_window() {
         let mut s = state();
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert_eq!(
+            s.grant(UID, "app", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(300)))
+        );
         assert_eq!(s.hide_app(UID, "app"), Some("app".to_string()));
         assert!(!s.is_window_allowed(UID, "app"));
         // The focus-loss hide is not a lock: the grace period is untouched.
@@ -1332,7 +1484,10 @@ mod tests {
         assert!(!s.unhide_app(UID, "app", t0));
         assert!(!s.is_window_allowed(UID, "app"));
         // An expired ticket is no better than none.
-        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert_eq!(
+            s.grant(UID, "app", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(300)))
+        );
         s.hide_app(UID, "app");
         assert!(!s.unhide_app(UID, "app", t0 + Duration::from_secs(301)));
         assert!(!s.is_window_allowed(UID, "app"));
@@ -1407,7 +1562,10 @@ mod tests {
         let mut s = state();
         let p = procs();
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert_eq!(
+            s.grant(UID, "app", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(300)))
+        );
 
         // The housekeeping sweep before expiry keeps the ticket.
         assert!(s.prune(&p, t0 + Duration::from_secs(299)).is_empty());
@@ -1531,7 +1689,8 @@ mod tests {
             UserPolicy {
                 name: "other".into(),
                 prompt_timeout: Duration::from_secs(60),
-                global_grace: Duration::from_secs(120),
+                global_grace: Grace::Timed(Duration::from_secs(120)),
+                unlock_all_on_auth: false,
                 clear_on_lock: true,
                 clear_clipboard_on_lock: false,
                 disable_recent_files: false,
@@ -1657,7 +1816,10 @@ mod tests {
     fn list_apps_reports_a_ticket_until_its_strict_expiry() {
         let mut s = state();
         let t0 = Instant::now();
-        assert_eq!(s.grant(UID, "app", t0), Some(Duration::from_secs(300)));
+        assert_eq!(
+            s.grant(UID, "app", t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(300)))
+        );
         assert!(s.list_apps(UID, t0 + Duration::from_secs(299))[0].1);
         assert!(!s.list_apps(UID, t0 + Duration::from_secs(300))[0].1);
         // The read does not consume the ticket.
@@ -1681,7 +1843,7 @@ mod tests {
         let now = Instant::now();
         state.grant(UID, "app", now).unwrap();
         let mut policy = state.policy().clone();
-        policy.users.get_mut(&UID).unwrap().apps[0].grace = Duration::from_secs(30);
+        policy.users.get_mut(&UID).unwrap().apps[0].grace = Grace::Timed(Duration::from_secs(30));
         assert_eq!(state.install_policy(policy), vec![(UID, "app".into())]);
         assert!(!state.has_ticket(UID, "app", now));
         assert!(state.is_window_allowed(UID, "app"));
@@ -1702,7 +1864,7 @@ mod tests {
         state.grant(UID + 1, "app", now).unwrap();
         assert!(state.install_policy(policy.clone()).is_empty());
         let user = policy.users.get_mut(&UID).unwrap();
-        user.global_grace = Duration::ZERO;
+        user.global_grace = Grace::Timed(Duration::ZERO);
         user.apps[0].grace = user.global_grace;
         assert_eq!(state.install_policy(policy), vec![(UID, "app".into())]);
         assert!(state.has_ticket(UID, "twin-a", now));
@@ -1879,7 +2041,7 @@ mod tests {
         // does: the instance must belong to A, not to apps[0].
         let b = AppPolicy {
             id: "b".into(),
-            grace: Duration::ZERO,
+            grace: Grace::Timed(Duration::ZERO),
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
@@ -1890,7 +2052,7 @@ mod tests {
         };
         let a = AppPolicy {
             id: "a".into(),
-            grace: Duration::ZERO,
+            grace: Grace::Timed(Duration::ZERO),
             autostart: true,
             relock: Duration::ZERO,
             hide_notifications: false,
@@ -1902,7 +2064,8 @@ mod tests {
         let user = UserPolicy {
             name: "u".into(),
             prompt_timeout: Duration::from_secs(60),
-            global_grace: Duration::ZERO,
+            global_grace: Grace::Timed(Duration::ZERO),
+            unlock_all_on_auth: false,
             clear_on_lock: true,
             clear_clipboard_on_lock: false,
             disable_recent_files: false,
@@ -1939,12 +2102,15 @@ mod tests {
         let now = Instant::now();
         // "once" has a zero grace period in the test policy.
         assert_eq!(
-            s.grant_for_held_exec(UID, "once", now),
-            Some(Duration::ZERO)
+            s.grant_for_held_exec(UID, "once", now).map(|g| g.grace),
+            Some(Grace::Timed(Duration::ZERO))
         );
         assert!(!s.has_ticket(UID, "once", now));
         // `shisa unlock` has no held exec, so its ticket is for the next launch.
-        assert_eq!(s.grant(UID, "once", now), Some(Duration::ZERO));
+        assert_eq!(
+            s.grant(UID, "once", now).map(|g| g.grace),
+            Some(Grace::Timed(Duration::ZERO))
+        );
         assert!(s.has_ticket(UID, "once", now));
     }
 
@@ -1975,8 +2141,8 @@ mod tests {
         let mut s = state();
         let mut policy = s.policy().clone();
         let user = policy.users.get_mut(&UID).unwrap();
-        user.global_grace = Duration::from_secs(shisa_core::config::MAX_GRACE);
-        user.apps[0].grace = Duration::from_secs(shisa_core::config::MAX_GRACE);
+        user.global_grace = Grace::Timed(Duration::from_secs(shisa_core::config::MAX_GRACE));
+        user.apps[0].grace = Grace::Timed(Duration::from_secs(shisa_core::config::MAX_GRACE));
         s.set_policy(policy);
         let now = Instant::now();
         assert!(s.grant(UID, "app", now).is_some());
@@ -2004,6 +2170,93 @@ mod tests {
             s.settings_revocation(UID) > settings,
             "a screen lock must invalidate settings authorization even when tickets stay"
         );
+    }
+
+    #[test]
+    fn until_lock_ticket_survives_prune_and_clears_on_lock() {
+        let mut s = state();
+        let mut policy = s.policy().clone();
+        policy.users.get_mut(&UID).unwrap().apps[0].grace = Grace::UntilLock;
+        s.set_policy(policy);
+        assert!(s.grace_until_lock(UID, "app"));
+        assert!(!s.grace_until_lock(UID, ""));
+        let t0 = Instant::now();
+        let grant = s.grant(UID, "app", t0).unwrap();
+        assert_eq!(grant.grace, Grace::UntilLock);
+        let far_future = t0 + Duration::from_secs(365 * 24 * 3600);
+        assert!(s.has_ticket(UID, "app", far_future));
+        assert!(s.list_apps(UID, far_future)[0].1);
+        assert!(s.prune(&procs(), far_future).is_empty());
+        assert_eq!(
+            s.decide(&procs(), APP_BIN, 200, far_future).why,
+            Why::Ticket
+        );
+        // Switching away from UntilLock drops the ticket while keeping window allowance.
+        let mut policy = s.policy().clone();
+        policy.users.get_mut(&UID).unwrap().apps[0].grace = Grace::Timed(Duration::from_secs(300));
+        assert_eq!(s.install_policy(policy), vec![(UID, "app".into())]);
+        assert!(!s.has_ticket(UID, "app", far_future));
+        assert!(s.is_window_allowed(UID, "app"));
+        // Manual lock and screen lock clear an UntilLock ticket.
+        let mut policy = s.policy().clone();
+        policy.users.get_mut(&UID).unwrap().apps[0].grace = Grace::UntilLock;
+        s.set_policy(policy);
+        s.grant(UID, "app", t0).unwrap();
+        assert_eq!(s.clear_tickets(UID), vec!["app".to_string()]);
+        assert!(!s.has_ticket(UID, "app", t0));
+        s.grant(UID, "app", t0).unwrap();
+        assert_eq!(s.screen_locked(UID), vec!["app".to_string()]);
+        assert!(!s.has_ticket(UID, "app", t0));
+    }
+
+    #[test]
+    fn unlock_all_on_auth_grants_sibling_tickets_without_showing_windows_and_skips_zero_grace() {
+        let mut s = state();
+        let mut policy = s.policy().clone();
+        let user = policy.users.get_mut(&UID).unwrap();
+        user.unlock_all_on_auth = true;
+        user.apps[2].grace = Grace::UntilLock; // twin-a
+        s.set_policy(policy);
+        assert!(s.unlock_all_on_auth(UID));
+        assert!(s.would_unlock_others(UID, "app"));
+
+        let t0 = Instant::now();
+        let grant = s.grant_for_held_exec(UID, "app", t0).unwrap();
+        assert_eq!(
+            grant.also_unlocked,
+            vec![
+                "twin-a".to_string(),
+                "twin-b".to_string(),
+                "auto".to_string()
+            ]
+        );
+        // Authenticated app gets ticket and window allowance.
+        assert!(s.has_ticket(UID, "app", t0));
+        assert!(s.is_window_allowed(UID, "app"));
+        // Positive-grace and UntilLock siblings get tickets but NOT window allowance.
+        assert!(s.has_ticket(UID, "twin-a", t0 + Duration::from_secs(3600)));
+        assert!(!s.is_window_allowed(UID, "twin-a"));
+        assert!(s.has_ticket(UID, "twin-b", t0 + Duration::from_secs(299)));
+        assert!(!s.has_ticket(UID, "twin-b", t0 + Duration::from_secs(300)));
+        assert!(!s.is_window_allowed(UID, "twin-b"));
+        // Zero-grace app ("once") is skipped so its every-launch policy holds.
+        assert!(!s.has_ticket(UID, "once", t0));
+        assert!(!s.is_window_allowed(UID, "once"));
+        // A hidden sibling can unhide without password because it holds a ticket.
+        assert!(s.unhide_app(UID, "twin-a", t0));
+        assert!(s.is_window_allowed(UID, "twin-a"));
+        // Locking one sibling leaves the rest unlocked.
+        assert_eq!(s.lock_app(UID, "twin-a"), Some("twin-a".into()));
+        assert!(!s.has_ticket(UID, "twin-a", t0));
+        assert!(s.has_ticket(UID, "app", t0));
+        // Authenticating a zero-grace app still unlocks non-zero siblings while keeping its own zero-grace rule.
+        let t1 = t0 + Duration::from_secs(100);
+        let grant = s.grant_for_held_exec(UID, "once", t1).unwrap();
+        assert!(!s.has_ticket(UID, "once", t1));
+        assert_eq!(grant.also_unlocked, vec!["twin-a".to_string()]);
+        assert!(s.has_ticket(UID, "twin-a", t1));
+        // Already-unlocked timed sibling is extended without emitting a duplicate unlock event.
+        assert!(s.has_ticket(UID, "twin-b", t0 + Duration::from_secs(350)));
     }
 }
 

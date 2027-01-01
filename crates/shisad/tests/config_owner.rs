@@ -10,7 +10,7 @@
 
 use shisa_core::config::UserConfig;
 use shisad::load::{self, Marker, Marks};
-use shisad::policy::{AppPolicy, Policy, UserPolicy};
+use shisad::policy::{AppPolicy, Grace, Policy, UserPolicy};
 use shisad::procfs::FileId;
 use std::collections::HashMap;
 use std::fs;
@@ -112,7 +112,7 @@ fn previous_policy(user: &str) -> (Policy, u32) {
     let uid = shisa_core::users::uid(user).expect("host account");
     let app = AppPolicy {
         id: "previous".into(),
-        grace: Duration::from_secs(300),
+        grace: Grace::Timed(Duration::from_secs(300)),
         autostart: false,
         relock: Duration::ZERO,
         hide_notifications: false,
@@ -127,7 +127,8 @@ fn previous_policy(user: &str) -> (Policy, u32) {
             UserPolicy {
                 name: user.into(),
                 prompt_timeout: Duration::from_secs(60),
-                global_grace: Duration::from_secs(300),
+                global_grace: Grace::Timed(Duration::from_secs(300)),
+                unlock_all_on_auth: false,
                 clear_on_lock: true,
                 clear_clipboard_on_lock: false,
                 disable_recent_files: false,

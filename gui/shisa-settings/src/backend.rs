@@ -55,6 +55,8 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>>;
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>>;
     fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>>;
+    fn grace_until_lock(&self, app_id: String) -> BoxFuture<'_, R<Option<bool>>>;
+    fn unlock_all_on_auth(&self) -> BoxFuture<'_, R<Option<bool>>>;
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>>;
     fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>>;
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>>;
@@ -64,6 +66,8 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn unlock(&self, app_id: String) -> BoxFuture<'_, R<()>>;
     fn set_protected(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>>;
     fn set_grace(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>>;
+    fn set_grace_until_lock(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>>;
+    fn set_unlock_all_on_auth(&self, on: bool) -> BoxFuture<'_, R<()>>;
     fn set_autostart(&self, app_id: String, allow: bool) -> BoxFuture<'_, R<()>>;
     fn set_relock(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>>;
     fn set_notification_mode(&self, app_id: String, mode: NotificationMode)
@@ -754,6 +758,30 @@ impl SettingsBackend for LiveBackend {
         })
     }
 
+    fn grace_until_lock(&self, app_id: String) -> BoxFuture<'_, R<Option<bool>>> {
+        Box::pin(async move {
+            let conn = self.links.system().await?;
+            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+            match manager.grace_until_lock(&app_id).await {
+                Ok(on) => Ok(Some(on)),
+                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
+                Err(error) => Err(err(error)),
+            }
+        })
+    }
+
+    fn unlock_all_on_auth(&self) -> BoxFuture<'_, R<Option<bool>>> {
+        Box::pin(async {
+            let conn = self.links.system().await?;
+            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
+            match manager.unlock_all_on_auth().await {
+                Ok(on) => Ok(Some(on)),
+                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
+                Err(error) => Err(err(error)),
+            }
+        })
+    }
+
     fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>> {
         Box::pin(async {
             let conn = self.links.system().await?;
@@ -889,6 +917,28 @@ impl SettingsBackend for LiveBackend {
                         "grace_seconds",
                         zbus::zvariant::Value::from(seconds),
                     )
+                    .await,
+            )
+        })
+    }
+
+    fn set_grace_until_lock(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>> {
+        Box::pin(async move {
+            let manager = self.change_manager().await?;
+            self.changed(
+                manager
+                    .set_option(&app_id, "grace_until_lock", zbus::zvariant::Value::from(on))
+                    .await,
+            )
+        })
+    }
+
+    fn set_unlock_all_on_auth(&self, on: bool) -> BoxFuture<'_, R<()>> {
+        Box::pin(async move {
+            let manager = self.change_manager().await?;
+            self.changed(
+                manager
+                    .set_option("", "unlock_all_on_auth", zbus::zvariant::Value::from(on))
                     .await,
             )
         })

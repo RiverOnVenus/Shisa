@@ -29,11 +29,15 @@ fn global() -> impl Strategy<Value = Global> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
         any::<u64>(),
     )
         .prop_map(
             |(
                 grace_seconds,
+                grace_until_lock,
+                unlock_all_on_auth,
                 clear_on_screen_lock,
                 clear_clipboard_on_lock,
                 disable_recent_files,
@@ -41,6 +45,8 @@ fn global() -> impl Strategy<Value = Global> {
             )| {
                 Global {
                     grace_seconds,
+                    grace_until_lock,
+                    unlock_all_on_auth,
                     clear_on_screen_lock,
                     clear_clipboard_on_lock,
                     disable_recent_files,
@@ -56,16 +62,27 @@ fn app() -> impl Strategy<Value = App> {
         prop::collection::vec(valid_path(), 0..3),
         prop::option::of(any::<u64>()),
         any::<bool>(),
+        any::<bool>(),
         any::<u64>(),
         any::<bool>(),
         any::<bool>(),
     )
         .prop_map(
-            |(id, paths, grace_seconds, allow, relock, hide_notifications, mute_notifications)| {
+            |(
+                id,
+                paths,
+                grace_seconds,
+                grace_until_lock,
+                allow,
+                relock,
+                hide_notifications,
+                mute_notifications,
+            )| {
                 App {
                     id,
                     paths,
                     grace_seconds,
+                    grace_until_lock,
                     autostart: if allow {
                         Autostart::Allow
                     } else {
@@ -115,6 +132,7 @@ proptest! {
                 id,
                 paths: vec![PathBuf::from(path)],
                 grace_seconds: None,
+                grace_until_lock: false,
                 autostart: Autostart::Prompt,
                 relock_after_unfocus_seconds: 0,
                 hide_notifications: false,
@@ -130,6 +148,7 @@ proptest! {
             id: id.clone(),
             paths: vec![PathBuf::from("/usr/bin/app")],
             grace_seconds: None,
+            grace_until_lock: false,
             autostart: Autostart::Prompt,
             relock_after_unfocus_seconds: 0,
             hide_notifications: false,

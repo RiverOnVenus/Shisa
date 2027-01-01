@@ -64,24 +64,35 @@ impl SettingsView {
             self.add_path(window, cx);
             return;
         }
-        let (previous, limits, change): (u64, _, fn(u64) -> Change) = match field {
+        let (previous, force_apply, limits, change): (u64, bool, _, fn(u64) -> Change) = match field
+        {
             Field::Grace
                 if self.config.ready
                     && self.config.protected
                     && self.custom_grace
                     && self.page == SettingsPage::App =>
             {
-                (self.config.grace, 0..=31536000, Change::Grace)
+                (
+                    self.config.grace,
+                    self.config.grace_until_lock.unwrap_or(false),
+                    0..=31536000,
+                    Change::Grace,
+                )
             }
             Field::Relock if self.config.ready && self.config.protected && self.advanced => {
-                (self.config.relock, 0..=86400, Change::Relock)
+                (self.config.relock, false, 0..=86400, Change::Relock)
             }
             Field::DefaultGrace | Field::Timeout if self.page == SettingsPage::General => {
                 let Some(global) = &self.global else { return };
                 if field == Field::Timeout {
-                    (global.prompt_timeout, 5..=85, Change::Timeout)
+                    (global.prompt_timeout, false, 5..=85, Change::Timeout)
                 } else if self.custom_default {
-                    (global.grace, 0..=31536000, Change::DefaultGrace)
+                    (
+                        global.grace,
+                        global.grace_until_lock.unwrap_or(false),
+                        0..=31536000,
+                        Change::DefaultGrace,
+                    )
                 } else {
                     return;
                 }
@@ -90,7 +101,7 @@ impl SettingsView {
         };
         if let Ok(seconds) = value.trim().parse::<u64>()
             && limits.contains(&seconds)
-            && seconds != previous
+            && (seconds != previous || force_apply)
             && !self.busy
         {
             self.change(change(seconds), window, cx);
@@ -209,67 +220,127 @@ impl SettingsView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GraceChoice {
+            Timed(u64),
+            UntilLock,
+            Custom,
+        }
+
         let colors = palette(cx);
-        let (seconds, custom, field) = if global {
+        let (seconds, grace_until_lock, custom, field) = if global {
+            let g = self.global.as_ref().unwrap();
             (
-                self.global.as_ref().unwrap().grace,
+                g.grace,
+                g.grace_until_lock,
                 self.custom_default,
                 &self.default_grace,
             )
         } else {
-            (self.config.grace, self.custom_grace, &self.grace)
+            (
+                self.config.grace,
+                self.config.grace_until_lock,
+                self.custom_grace,
+                &self.grace,
+            )
         };
+        let until_lock = grace_until_lock.unwrap_or(false);
         let pending = if global {
             self.pending_global()
                 .and_then(|pending| match pending.control {
-                    PendingControl::DefaultGrace(value) => Some((value, pending)),
+                    PendingControl::DefaultGrace(value) => Some((
+                        if is_preset(value) {
+                            GraceChoice::Timed(value)
+                        } else {
+                            GraceChoice::Custom
+                        },
+                        pending,
+                    )),
+                    PendingControl::DefaultGraceUntilLock => {
+                        Some((GraceChoice::UntilLock, pending))
+                    }
                     _ => None,
                 })
         } else {
             self.pending_for_app()
                 .and_then(|pending| match pending.control {
-                    PendingControl::Grace(value) => Some((value, pending)),
+                    PendingControl::Grace(value) => Some((
+                        if is_preset(value) {
+                            GraceChoice::Timed(value)
+                        } else {
+                            GraceChoice::Custom
+                        },
+                        pending,
+                    )),
+                    PendingControl::GraceUntilLock => Some((GraceChoice::UntilLock, pending)),
                     _ => None,
                 })
         };
-        let pending_option = pending.map(|(value, _)| is_preset(value).then_some(value));
+        let pending_option = pending.map(|(choice, _)| choice);
         let mut options: Vec<_> = grace_presets(self.lang)
             .into_iter()
-            .map(|(value, label)| (Some(value), label))
+            .map(|(value, label)| (GraceChoice::Timed(value), label))
             .collect();
-        options.push((None, t(self.lang, "general.custom")));
+        if grace_until_lock.is_some() {
+            options.push((GraceChoice::UntilLock, t(self.lang, "grace.untilLock")));
+        }
+        options.push((GraceChoice::Custom, t(self.lang, "general.custom")));
+        let selected = if custom {
+            GraceChoice::Custom
+        } else if until_lock {
+            GraceChoice::UntilLock
+        } else {
+            GraceChoice::Timed(seconds)
+        };
         group(narrow || custom)
             .child(segmented_control(
                 "grace",
                 options,
-                Some((!custom).then_some(seconds)),
+                Some(selected),
                 pending_option,
                 self.busy,
                 false,
                 false,
                 false,
                 colors,
-                cx.listener(move |view, value: &Option<u64>, window, cx| {
+                cx.listener(move |view, choice: &GraceChoice, window, cx| {
                     if view.busy {
                         return;
                     }
+                    let is_custom = *choice == GraceChoice::Custom;
                     if global {
-                        view.custom_default = value.is_none()
+                        view.custom_default = is_custom
                     } else {
-                        view.custom_grace = value.is_none()
+                        view.custom_grace = is_custom
                     }
-                    if let Some(value) = *value
-                        && value != seconds
-                    {
-                        view.change(
-                            if global {
-                                Change::DefaultGrace(value)
-                            } else {
-                                Change::Grace(value)
-                            },
-                            window,
-                            cx,
-                        );
+                    match *choice {
+                        GraceChoice::Custom => {}
+                        GraceChoice::UntilLock => {
+                            if !until_lock {
+                                view.change(
+                                    if global {
+                                        Change::DefaultGraceUntilLock
+                                    } else {
+                                        Change::GraceUntilLock
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        GraceChoice::Timed(value) => {
+                            if until_lock || value != seconds {
+                                view.change(
+                                    if global {
+                                        Change::DefaultGrace(value)
+                                    } else {
+                                        Change::Grace(value)
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
                     }
                     cx.notify();
                 }),

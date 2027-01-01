@@ -1029,6 +1029,34 @@ impl ManagerIface {
         Ok(self.state.lock().unwrap().global_config(uid))
     }
 
+    /// Whether the effective grace policy for `app_id` (or the global default
+    /// when `app_id` is empty) keeps tickets valid until locked.
+    async fn grace_until_lock(
+        &self,
+        app_id: &str,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<bool> {
+        let uid = self.caller_uid(conn, &hdr).await?;
+        if !app_id.is_empty() && !valid_app_id(app_id) {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "invalid app id {app_id:?}"
+            )));
+        }
+        Ok(self.state.lock().unwrap().grace_until_lock(uid, app_id))
+    }
+
+    /// Whether authenticating any protected app also grants tickets for every
+    /// other protected app whose grace period is non-zero.
+    async fn unlock_all_on_auth(
+        &self,
+        #[zbus(header)] hdr: Header<'_>,
+        #[zbus(connection)] conn: &AsyncConnection,
+    ) -> zbus::fdo::Result<bool> {
+        let uid = self.caller_uid(conn, &hdr).await?;
+        Ok(self.state.lock().unwrap().unlock_all_on_auth(uid))
+    }
+
     /// Whether a global lock clears the clipboard and Klipper history. The
     /// agent reads this after `GlobalLocked`, because it runs on the user's
     /// session bus while shisad runs as root.
@@ -1101,10 +1129,10 @@ impl ManagerIface {
     }
 
     /// Change one option. An empty app id addresses the user's global
-    /// settings. Supported keys: grace_seconds, autostart, paths,
-    /// relock_after_unfocus_seconds, notification_hiding,
-    /// clear_on_screen_lock, clear_clipboard_on_lock, disable_recent_files,
-    /// prompt_timeout_seconds.
+    /// settings. Supported keys: grace_seconds, grace_until_lock,
+    /// unlock_all_on_auth, autostart, paths, relock_after_unfocus_seconds,
+    /// notification_hiding, clear_on_screen_lock, clear_clipboard_on_lock,
+    /// disable_recent_files, prompt_timeout_seconds.
     /// `notification_hiding`
     /// takes "off", "with_windows", or "always" and writes both stored flags.
     async fn set_option(
@@ -1126,7 +1154,8 @@ impl ManagerIface {
         // lands in the global section (docs/subsystems/configuration.md).
         let global_only = matches!(
             key,
-            "clear_on_screen_lock"
+            "unlock_all_on_auth"
+                | "clear_on_screen_lock"
                 | "clear_clipboard_on_lock"
                 | "disable_recent_files"
                 | "prompt_timeout_seconds"
@@ -1725,6 +1754,14 @@ fn parse_option(key: &str, value: &zbus::zvariant::Value<'_>) -> zbus::fdo::Resu
     };
     match key {
         "grace_seconds" => seconds(value).map(Change::Grace).ok_or_else(invalid),
+        "grace_until_lock" => match value {
+            Value::Bool(on) => Ok(Change::GraceUntilLock(*on)),
+            _ => Err(invalid()),
+        },
+        "unlock_all_on_auth" => match value {
+            Value::Bool(on) => Ok(Change::UnlockAllOnAuth(*on)),
+            _ => Err(invalid()),
+        },
         "prompt_timeout_seconds" => seconds(value)
             .map(Change::PromptTimeout)
             .ok_or_else(invalid),
@@ -1910,6 +1947,22 @@ mod tests {
         );
         let value = zbus::zvariant::Value::from(1u64);
         assert!(parse_option("disable_recent_files", &value).is_err());
+    }
+
+    #[test]
+    fn grace_until_lock_and_unlock_all_options_parse_booleans() {
+        let on = zbus::zvariant::Value::from(true);
+        assert_eq!(
+            parse_option("grace_until_lock", &on).unwrap(),
+            Change::GraceUntilLock(true)
+        );
+        assert_eq!(
+            parse_option("unlock_all_on_auth", &on).unwrap(),
+            Change::UnlockAllOnAuth(true)
+        );
+        let wrong = zbus::zvariant::Value::from(1u64);
+        assert!(parse_option("grace_until_lock", &wrong).is_err());
+        assert!(parse_option("unlock_all_on_auth", &wrong).is_err());
     }
 
     #[test]

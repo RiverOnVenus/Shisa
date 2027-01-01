@@ -50,6 +50,7 @@ impl SettingsView {
         let needle = self.settings_search.read(cx).value().trim().to_lowercase();
         let help_candidates: &[(&'static str, &'static str)] = match self.page {
             SettingsPage::General => &[
+                ("unlock_all", "general.unlockAll.note"),
                 ("clear", "general.clear.note"),
                 ("timeout", "general.timeout.note"),
             ],
@@ -254,10 +255,49 @@ impl SettingsView {
         let mut section = section_block(bordered, colors)
             .child(section_heading(t(lang, "general.section.auth"), colors))
             .child(
-                setting_row(narrow || self.custom_default)
+                setting_row(narrow || self.custom_default || global.grace_until_lock.is_some())
                     .child(column().child(label(t(lang, "general.grace.name"), colors.fg)))
                     .child(self.grace_picker(true, narrow, window, cx)),
             );
+        if let Some(unlock_all) = global.unlock_all_on_auth {
+            let unlock_all_keys: &[&str] = &["general.unlockAll.note"];
+            let unlock_all_pending = self
+                .pending_global()
+                .filter(|pending| matches!(pending.control, PendingControl::UnlockAll(_)));
+            section = section.child(
+                setting_row(narrow)
+                    .child(
+                        column().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(label(t(lang, "general.unlockAll.name"), colors.fg))
+                                .child(self.help("unlock_all", unlock_all_keys, cx)),
+                        ),
+                    )
+                    .child(
+                        group(false)
+                            .when_some(unlock_all_pending, |row, pending| {
+                                row.child(inline_progress(
+                                    "saving-indicator",
+                                    self.pending_status(pending),
+                                    colors,
+                                ))
+                            })
+                            .child(shisa_switch(
+                                "unlock-all",
+                                unlock_all,
+                                unlock_all_pending.is_some(),
+                                self.busy,
+                                None,
+                                colors,
+                                cx.listener(move |view, _, window, cx| {
+                                    view.change(Change::UnlockAll(!unlock_all), window, cx)
+                                }),
+                            )),
+                    ),
+            );
+        }
         let clear = global.clear_on_lock;
         let clear_keys: &[&str] = &["general.clear.note"];
         let clear_pending = self
@@ -579,12 +619,15 @@ impl SettingsView {
         if let Some(global) = &self.global {
             let hit = [
                 "general.grace.name",
+                "general.unlockAll.name",
+                "general.unlockAll.note",
                 "general.clear.name",
                 "general.clear.note",
                 "general.timeout.name",
                 "general.timeout.note",
                 "general.timeout.unit",
                 "general.custom",
+                "grace.untilLock",
             ]
             .iter()
             .any(|key| contains(&t(lang, key)))

@@ -1,6 +1,6 @@
 //! Shared fixtures for the policy benchmarks and the latency report.
 
-use shisad::policy::{AppPolicy, Policy, State, UserPolicy, Why};
+use shisad::policy::{AppPolicy, Grace, Policy, State, UserPolicy, Why};
 use shisad::procfs::{FileId, Procs};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ pub fn policy() -> Policy {
     let apps = (0..APPS)
         .map(|app| AppPolicy {
             id: format!("app{app}"),
-            grace: Duration::from_secs(300),
+            grace: Grace::Timed(Duration::from_secs(300)),
             autostart: false,
             relock: Duration::ZERO,
             hide_notifications: false,
@@ -89,7 +89,8 @@ pub fn policy() -> Policy {
     let user = UserPolicy {
         name: "bench".into(),
         prompt_timeout: Duration::from_secs(60),
-        global_grace: Duration::from_secs(300),
+        global_grace: Grace::Timed(Duration::from_secs(300)),
+        unlock_all_on_auth: false,
         clear_on_lock: true,
         clear_clipboard_on_lock: false,
         disable_recent_files: false,

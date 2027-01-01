@@ -77,7 +77,7 @@ impl Procs for FakeProcs {
 fn app_policy(id: &str, grace: Duration, files: &[FileId], autostart: bool) -> AppPolicy {
     AppPolicy {
         id: id.into(),
-        grace,
+        grace: Grace::Timed(grace),
         autostart,
         relock: Duration::ZERO,
         hide_notifications: false,
@@ -92,7 +92,8 @@ fn user_policy(clear_on_lock: bool, apps: Vec<AppPolicy>) -> UserPolicy {
     UserPolicy {
         name: "u".into(),
         prompt_timeout: Duration::from_secs(60),
-        global_grace: Duration::from_secs(120),
+        global_grace: Grace::Timed(Duration::from_secs(120)),
+        unlock_all_on_auth: false,
         clear_on_lock,
         clear_clipboard_on_lock: false,
         disable_recent_files: false,
@@ -234,8 +235,8 @@ proptest! {
         let t0 = Instant::now();
         let mut state = one_app_state(grace, wait);
         prop_assert_eq!(
-            state.grant(UID, APP, t0),
-            Some(Duration::from_secs(grace))
+            state.grant(UID, APP, t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::from_secs(grace)))
         );
 
         let mut procs = FakeProcs::default();
@@ -266,7 +267,10 @@ proptest! {
     ) {
         let t0 = Instant::now();
         let mut state = one_app_state(0, wait);
-        prop_assert_eq!(state.grant(UID, APP, t0), Some(Duration::ZERO));
+        prop_assert_eq!(
+            state.grant(UID, APP, t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::ZERO))
+        );
         prop_assert!(state.has_ticket(UID, APP, t0));
 
         let mut procs = FakeProcs::default();
@@ -299,8 +303,8 @@ proptest! {
         let t0 = Instant::now();
         let mut state = one_app_state(0, wait);
         prop_assert_eq!(
-            state.grant_for_held_exec(UID, APP, t0),
-            Some(Duration::ZERO)
+            state.grant_for_held_exec(UID, APP, t0).map(|g| g.grace),
+            Some(Grace::Timed(Duration::ZERO))
         );
         prop_assert!(!state.has_ticket(UID, APP, t0));
         prop_assert!(state.is_window_allowed(UID, APP));
@@ -618,7 +622,10 @@ proptest! {
             state.register_instance(UID, APP, 100, &procs);
         }
         if ticket {
-            prop_assert_eq!(state.grant(UID, APP, t0), Some(Duration::from_secs(30)));
+            prop_assert_eq!(
+                state.grant(UID, APP, t0).map(|g| g.grace),
+                Some(Grace::Timed(Duration::from_secs(30)))
+            );
         }
         if autostart {
             state.set_session_start(UID, t0);
