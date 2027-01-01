@@ -255,11 +255,12 @@ impl SettingsView {
         let mut section = section_block(bordered, colors)
             .child(section_heading(t(lang, "general.section.auth"), colors))
             .child(
-                setting_row(narrow || self.custom_default || global.grace_until_lock.is_some())
+                setting_row(true)
                     .child(column().child(label(t(lang, "general.grace.name"), colors.fg)))
                     .child(self.grace_picker(true, narrow, window, cx)),
             );
-        if let Some(unlock_all) = global.unlock_all_on_auth {
+        {
+            let unlock_all = global.unlock_all_on_auth;
             let unlock_all_keys: &[&str] = &["general.unlockAll.note"];
             let unlock_all_pending = self
                 .pending_global()
@@ -457,8 +458,9 @@ impl SettingsView {
             }
         };
         let mut any = show_all;
-        for (index, (path, status)) in rows.iter().enumerate() {
-            let (state, action, key) = match status.as_str() {
+        for (index, row) in rows.iter().enumerate() {
+            let path = &row.path;
+            let (state, action, key) = match row.state.as_str() {
                 "locked" => ("folder.locked", "unlock", "folder.unlock"),
                 "unlocked" => ("folder.unlocked", "lock", "folder.lock"),
                 _ => ("folder.unavailable", "lock", "folder.retry"),
@@ -700,16 +702,20 @@ impl SettingsView {
         let colors = palette(cx);
         let lang = self.lang;
         let contains = |text: &str| text.to_lowercase().contains(needle);
-        let recent = self.recent_files.filter(|_| {
-            needle.is_empty()
-                || ["recent.title", "recent.note"]
-                    .iter()
-                    .any(|key| contains(&t(lang, key)))
-        });
+        let recent = self
+            .global
+            .as_ref()
+            .map(|g| g.disable_recent_files)
+            .filter(|_| {
+                needle.is_empty()
+                    || ["recent.title", "recent.note"]
+                        .iter()
+                        .any(|key| contains(&t(lang, key)))
+            });
         let clipboard = self
             .global
             .as_ref()
-            .and_then(|g| g.clipboard_on_lock)
+            .map(|g| g.clipboard_on_lock)
             .filter(|_| {
                 needle.is_empty()
                     || ["general.clipboard.name", "general.clipboard.note"]

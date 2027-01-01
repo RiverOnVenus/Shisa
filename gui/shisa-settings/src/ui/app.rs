@@ -11,6 +11,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use shisa_core::dbus::{FolderStatus, OptionChange};
 use shisa_core::i18n::Language;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -108,7 +109,6 @@ struct Reads {
     global: Option<Task<()>>,
     diagnostics: Option<Task<()>>,
     faillock: Option<Task<()>>,
-    recent: Option<Task<()>>,
     activity: Option<Task<()>>,
 }
 
@@ -117,7 +117,7 @@ pub struct SettingsView {
     lang: Language,
     page: SettingsPage,
     apps: Vec<AppEntry>,
-    folders: Option<Result<Vec<shisa_core::dbus::FolderRow>, String>>,
+    folders: Option<Result<Vec<FolderStatus>, String>>,
     folders_generation: u64,
     folder_refresh_pending: bool,
     has_folders: Option<bool>,
@@ -139,7 +139,6 @@ pub struct SettingsView {
     reveal_advanced: bool,
     custom_grace: bool,
     global: Option<GlobalConfigState>,
-    recent_files: Option<bool>,
     custom_default: bool,
     files: Option<Entity<FileChangesCard>>,
     diag_open: bool,
@@ -232,7 +231,6 @@ impl SettingsView {
             reveal_advanced: false,
             custom_grace: false,
             global: None,
-            recent_files: None,
             custom_default: false,
             files: None,
             diag_open: false,
@@ -376,22 +374,9 @@ impl SettingsView {
         if self.reads.folders.is_none() {
             self.load_folders(cx);
         }
-        if self.page == SettingsPage::Extensions && self.reads.recent.is_none() {
-            self.load_recent_files(cx);
+        if self.page == SettingsPage::Extensions && self.reads.global.is_none() {
+            self.load_global(window, cx);
         }
-    }
-
-    fn load_recent_files(&mut self, cx: &mut Context<Self>) {
-        let backend = self.backend.clone();
-        self.reads.recent = Some(cx.spawn(async move |this, cx| {
-            let result = backend.recent_files_disabled().await;
-            let _ = this.update(cx, |view, cx| {
-                view.reads.recent = None;
-                view.recent_files = result.ok().flatten();
-                view.finish_reload();
-                cx.notify();
-            });
-        }));
     }
 
     fn load_folders(&mut self, cx: &mut Context<Self>) {
@@ -444,7 +429,7 @@ impl SettingsView {
             Some(Ok(rows))
                 if rows
                     .iter()
-                    .any(|(_, status)| !matches!(status.as_str(), "locked" | "unlocked")) =>
+                    .any(|row| !matches!(row.state.as_str(), "locked" | "unlocked")) =>
             {
                 Some("health.folderUnavailable")
             }
@@ -586,15 +571,12 @@ impl SettingsView {
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.folders = None;
             self.reads.folders = None;
-            self.recent_files = None;
-            self.reads.recent = None;
             self.global = None;
             let files =
                 cx.new(|cx| FileChangesCard::new(self.backend.clone(), self.lang, window, cx));
             cx.observe(&files, |_, _, cx| cx.notify()).detach();
             self.files = Some(files);
             self.load_folders(cx);
-            self.load_recent_files(cx);
             self.load_global(window, cx);
         } else {
             self.load_activity(cx);
@@ -617,11 +599,10 @@ impl SettingsView {
     fn load_selection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.reads.selection = Some(cx.spawn_in(window, async move |this, cx| {
-            let (config, grace_until_lock, resolved, notifications) = futures_util::join!(
+            let (config, resolved, recognized) = futures_util::join!(
                 backend.app_config(id.clone()),
-                backend.grace_until_lock(id.clone()),
                 backend.resolve_app(id.clone()),
-                backend.notification_settings(id.clone())
+                backend.notification_recognized(id.clone())
             );
             let _ = this.update_in(cx, |view, window, cx| {
                 view.reads.selection = None;
@@ -630,28 +611,22 @@ impl SettingsView {
                     return;
                 }
                 cx.notify();
-                let (grace, autostart, protected, relock) = match config {
+                let snapshot = match config {
                     Ok(config) => config,
                     Err(err) => {
                         view.error = err;
                         return;
                     }
                 };
-                let grace_until_lock = grace_until_lock.ok().flatten();
-                view.config = AppConfigState {
-                    grace,
-                    grace_until_lock,
-                    autostart,
-                    protected,
-                    relock,
-                    notifications: notifications.ok(),
-                    ready: true,
-                };
+                let grace = snapshot.grace_seconds;
+                let relock = snapshot.relock_after_unfocus_seconds;
+                let grace_until_lock = snapshot.grace_until_lock;
+                view.config = AppConfigState::from_snapshot(snapshot, recognized);
                 (view.resolved, view.notes) = match resolved {
-                    Ok((paths, notes)) => (Some(paths), notes),
+                    Ok(resolved) => (Some(resolved.paths), resolved.caveats),
                     Err(err) => (None, vec![err]),
                 };
-                view.custom_grace = !grace_until_lock.unwrap_or(false) && !is_preset(grace);
+                view.custom_grace = !grace_until_lock && !is_preset(grace);
                 view.grace.update(cx, |state, cx| {
                     state.set_value(grace.to_string(), window, cx)
                 });
@@ -665,33 +640,23 @@ impl SettingsView {
     fn load_global(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.reads.global = Some(cx.spawn_in(window, async move |this, cx| {
-            let (config, grace_until_lock, unlock_all, clipboard) = futures_util::join!(
-                backend.global_config(),
-                backend.grace_until_lock(String::new()),
-                backend.unlock_all_on_auth(),
-                backend.clipboard_on_lock()
-            );
+            let config = backend.global_config().await;
             let _ = this.update_in(cx, |view, window, cx| {
                 view.reads.global = None;
                 view.finish_reload();
                 cx.notify();
-                let (grace, clear_on_lock, prompt_timeout) = match config {
+                let snapshot = match config {
                     Ok(config) => config,
                     Err(err) => {
                         view.error = err;
                         return;
                     }
                 };
-                let grace_until_lock = grace_until_lock.ok().flatten();
-                view.global = Some(GlobalConfigState {
-                    grace,
-                    grace_until_lock,
-                    unlock_all_on_auth: unlock_all.ok().flatten(),
-                    clear_on_lock,
-                    prompt_timeout,
-                    clipboard_on_lock: clipboard.ok().flatten(),
-                });
-                view.custom_default = !grace_until_lock.unwrap_or(false) && !is_preset(grace);
+                let state = GlobalConfigState::from(snapshot);
+                let grace = state.grace;
+                let prompt_timeout = state.prompt_timeout;
+                view.custom_default = !state.grace_until_lock && !is_preset(grace);
+                view.global = Some(state);
                 view.default_grace.update(cx, |state, cx| {
                     state.set_value(grace.to_string(), window, cx)
                 });
@@ -739,7 +704,7 @@ impl SettingsView {
             let result = backend.faillock_status().await;
             let _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(Some(status)) if status.known => {
+                    Ok(status) if status.known => {
                         if recheck {
                             view.say(
                                 t(
@@ -837,7 +802,6 @@ impl SettingsView {
             && self.reads.apps.is_none()
             && self.reads.global.is_none()
             && self.reads.selection.is_none()
-            && self.reads.recent.is_none()
             && !self.folder_refresh_pending
         {
             self.reloading_change = false;
@@ -852,8 +816,7 @@ impl SettingsView {
             && self.selected.as_deref() == Some(app_id)
             && self.config.ready
         {
-            self.custom_grace =
-                !self.config.grace_until_lock.unwrap_or(false) && !is_preset(self.config.grace);
+            self.custom_grace = !self.config.grace_until_lock && !is_preset(self.config.grace);
             self.grace.update(cx, |state, cx| {
                 state.set_value(self.config.grace.to_string(), window, cx)
             });
@@ -862,8 +825,7 @@ impl SettingsView {
             });
         }
         if let Some(global) = &self.global {
-            self.custom_default =
-                !global.grace_until_lock.unwrap_or(false) && !is_preset(global.grace);
+            self.custom_default = !global.grace_until_lock && !is_preset(global.grace);
             self.default_grace.update(cx, |state, cx| {
                 state.set_value(global.grace.to_string(), window, cx)
             });
@@ -906,6 +868,7 @@ impl SettingsView {
                 | Change::UnlockAll(_)
                 | Change::Clear(_)
                 | Change::Clipboard(_)
+                | Change::RecentFiles(_)
                 | Change::Timeout(_)
         );
         let all = matches!(change, Change::LockAll);
@@ -998,22 +961,63 @@ impl SettingsView {
                 Change::Folder(action, path) => backend.folder(action, path).await,
                 Change::Protect(on) => backend.set_protected(id.clone(), on).await,
                 Change::Grace(seconds) | Change::DefaultGrace(seconds) => {
-                    backend.set_grace(id.clone(), seconds).await
+                    backend
+                        .set_option(id.clone(), OptionChange::GraceSeconds(seconds))
+                        .await
                 }
                 Change::GraceUntilLock | Change::DefaultGraceUntilLock => {
-                    backend.set_grace_until_lock(id.clone(), true).await
+                    backend
+                        .set_option(id.clone(), OptionChange::GraceUntilLock(true))
+                        .await
                 }
-                Change::UnlockAll(on) => backend.set_unlock_all_on_auth(on).await,
-                Change::Relock(seconds) => backend.set_relock(id.clone(), seconds).await,
-                Change::Autostart(on) => backend.set_autostart(id.clone(), on).await,
+                Change::UnlockAll(on) => {
+                    backend
+                        .set_option(String::new(), OptionChange::UnlockAllOnAuth(on))
+                        .await
+                }
+                Change::Relock(seconds) => {
+                    backend
+                        .set_option(id.clone(), OptionChange::RelockAfterUnfocusSeconds(seconds))
+                        .await
+                }
+                Change::Autostart(on) => {
+                    backend
+                        .set_option(id.clone(), OptionChange::Autostart(on))
+                        .await
+                }
                 Change::Notifications(mode) => {
-                    backend.set_notification_mode(id.clone(), mode).await
+                    backend
+                        .set_option(
+                            id.clone(),
+                            OptionChange::NotificationHiding(mode.as_str().to_owned()),
+                        )
+                        .await
                 }
-                Change::Paths(paths) => backend.set_paths(id.clone(), paths).await,
-                Change::Clear(on) => backend.set_clear_on_lock(on).await,
-                Change::Clipboard(on) => backend.set_clipboard_on_lock(on).await,
-                Change::RecentFiles(on) => backend.set_recent_files_disabled(on).await,
-                Change::Timeout(seconds) => backend.set_prompt_timeout(seconds).await,
+                Change::Paths(paths) => {
+                    backend
+                        .set_option(id.clone(), OptionChange::Paths(paths))
+                        .await
+                }
+                Change::Clear(on) => {
+                    backend
+                        .set_option(String::new(), OptionChange::ClearOnScreenLock(on))
+                        .await
+                }
+                Change::Clipboard(on) => {
+                    backend
+                        .set_option(String::new(), OptionChange::ClearClipboardOnLock(on))
+                        .await
+                }
+                Change::RecentFiles(on) => {
+                    backend
+                        .set_option(String::new(), OptionChange::DisableRecentFiles(on))
+                        .await
+                }
+                Change::Timeout(seconds) => {
+                    backend
+                        .set_option(String::new(), OptionChange::PromptTimeoutSeconds(seconds))
+                        .await
+                }
                 Change::LockAll => backend
                     .lock(String::new(), Some(lang))
                     .await
@@ -1028,7 +1032,7 @@ impl SettingsView {
                     .map(|_| message = Some(t_args(lang, "toast.authorized", &[("app", &name)]))),
             };
             let failure = if result.is_err() {
-                backend.faillock_status().await.ok().flatten()
+                backend.faillock_status().await.ok()
             } else {
                 None
             };
@@ -1081,11 +1085,8 @@ impl SettingsView {
                     view.folder_refresh_pending = true;
                     view.load_folders(cx);
                 }
-                if recent {
-                    view.load_recent_files(cx);
-                    if let Some(files) = &view.files {
-                        files.update(cx, |card, cx| card.load_status(window, cx));
-                    }
+                if recent && let Some(files) = &view.files {
+                    files.update(cx, |card, cx| card.load_status(window, cx));
                 }
                 view.finish_reload();
                 cx.notify();

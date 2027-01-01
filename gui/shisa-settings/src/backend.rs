@@ -4,17 +4,24 @@
 //! changes share one system-bus connection registered with shisad so
 //! `SettingsLocked` and daemon owner replacement can terminate the process and
 //! revoke polkit's retained authorization.
+//!
+//! Session-scoped file state (Plasma notification backups and recent-files
+//! configuration) goes through `shisa-agent`'s session-bus `Window` service
+//! when the agent is running, and falls back in-process to the locked
+//! `shisa_core::{notifications, recent_files}` library functions when the
+//! session agent is absent.
 
 use crate::icons::{IconResolver, ResolvedIcon};
 use crate::state::{
-    DiagInfo, FaillockStatus, LaunchEntry, LockRefusalSummary, LockResult, NotificationMode,
-    NotificationSettings, NotificationStatus, RecentFilesStatus,
+    DiagInfo, FaillockStatus, LaunchEntry, LockRefusalSummary, LockResult, NotificationStatus,
+    RecentFilesStatus,
 };
 use futures_util::StreamExt;
 use futures_util::future::select;
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, FolderRow, LOCK_UNCONFIRMED, LockReport, ManagerProxy, WINDOW_BUS_NAME,
-    WINDOW_INTERFACE, WINDOW_PATH,
+    AppConfigSnapshot, AppStatus, BUS_NAME, FolderStatus, GlobalConfigSnapshot, InstalledAppRow,
+    LOCK_UNCONFIRMED, ManagerProxy, NotificationFileStatus, OptionChange, RecentFilesFileStatus,
+    ResolvedApp, WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH, WindowLockReport, service_absent,
 };
 use shisa_core::i18n::{self, Language};
 use shisa_core::plasma_notifications;
@@ -43,40 +50,25 @@ pub trait SettingsBackend: Send + Sync + 'static {
     fn ui_language(&self) -> Language;
     fn set_ui_language(&self, language: Language) -> R<()>;
     fn agent_status(&self) -> BoxFuture<'_, R<bool>>;
-    fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppRow>>>;
-    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderRow>>>;
+    fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppStatus>>>;
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderStatus>>>;
     fn has_folders(&self) -> BoxFuture<'_, R<bool>>;
     fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>>;
-    fn list_installed(&self) -> BoxFuture<'_, R<Vec<(String, String, String)>>>;
-    fn app_config(&self, app_id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>>;
-    fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<(Vec<String>, Vec<String>)>>;
-    fn notification_settings(&self, app_id: String) -> BoxFuture<'_, R<NotificationSettings>>;
+    fn list_installed(&self) -> BoxFuture<'_, R<Vec<InstalledAppRow>>>;
+    fn app_config(&self, app_id: String) -> BoxFuture<'_, R<AppConfigSnapshot>>;
+    fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<ResolvedApp>>;
+    fn notification_recognized(&self, app_id: String) -> BoxFuture<'_, bool>;
     fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>>;
-    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>>;
+    fn recent_files_status(&self) -> BoxFuture<'_, R<RecentFilesStatus>>;
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>>;
-    fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>>;
-    fn grace_until_lock(&self, app_id: String) -> BoxFuture<'_, R<Option<bool>>>;
-    fn unlock_all_on_auth(&self) -> BoxFuture<'_, R<Option<bool>>>;
-    fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>>;
-    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>>;
+    fn global_config(&self) -> BoxFuture<'_, R<GlobalConfigSnapshot>>;
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>>;
-    fn refusals_since_lock(&self) -> BoxFuture<'_, R<Option<LockRefusalSummary>>>;
-    fn faillock_status(&self) -> BoxFuture<'_, R<Option<FaillockStatus>>>;
+    fn refusals_since_lock(&self) -> BoxFuture<'_, R<LockRefusalSummary>>;
+    fn faillock_status(&self) -> BoxFuture<'_, R<FaillockStatus>>;
     fn diagnostics(&self) -> BoxFuture<'_, R<DiagInfo>>;
     fn unlock(&self, app_id: String) -> BoxFuture<'_, R<()>>;
     fn set_protected(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>>;
-    fn set_grace(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>>;
-    fn set_grace_until_lock(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>>;
-    fn set_unlock_all_on_auth(&self, on: bool) -> BoxFuture<'_, R<()>>;
-    fn set_autostart(&self, app_id: String, allow: bool) -> BoxFuture<'_, R<()>>;
-    fn set_relock(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>>;
-    fn set_notification_mode(&self, app_id: String, mode: NotificationMode)
-    -> BoxFuture<'_, R<()>>;
-    fn set_paths(&self, app_id: String, paths: Vec<String>) -> BoxFuture<'_, R<()>>;
-    fn set_clear_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>>;
-    fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>>;
-    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>>;
-    fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>>;
+    fn set_option(&self, app_id: String, option: OptionChange) -> BoxFuture<'_, R<()>>;
     fn lock(
         &self,
         app_id: String,
@@ -93,8 +85,12 @@ pub trait SettingsBackend: Send + Sync + 'static {
     }
 }
 
-fn err(e: impl std::fmt::Display) -> String {
-    i18n::error_text(&e.to_string(), i18n::current())
+fn zbus_err(e: zbus::Error) -> String {
+    i18n::zbus_error_text(&e, i18n::current())
+}
+
+fn io_err(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }
 
 #[derive(Clone, Default)]
@@ -142,11 +138,11 @@ impl Slot {
             Side::System => zbus::connection::Builder::system(),
             Side::Session => zbus::connection::Builder::session(),
         }
-        .map_err(err)?;
+        .map_err(zbus_err)?;
         if let Some(timeout) = timeout {
             builder = builder.method_timeout(timeout);
         }
-        let conn = builder.build().await.map_err(err)?;
+        let conn = builder.build().await.map_err(zbus_err)?;
         let mut slot = self.0.lock().await;
         if let Some(existing) = slot.as_ref()
             && !existing.is_closed()
@@ -188,10 +184,10 @@ impl Bus {
         };
         ManagerProxy::builder(&registration.connection)
             .destination(registration.owner)
-            .map_err(err)?
+            .map_err(zbus_err)?
             .build()
             .await
-            .map_err(err)
+            .map_err(zbus_err)
     }
 }
 
@@ -280,16 +276,18 @@ pub fn spawn_appearance_watch(tx: async_channel::Sender<AppearanceUpdate>) {
 trait WindowAgent {
     fn hidden_apps(&self) -> zbus::Result<HashMap<String, u32>>;
     fn restore_window(&self, app: &str) -> zbus::Result<()>;
-    fn lock_all(&self) -> zbus::Result<LockReport>;
-    fn notifications_status(&self) -> zbus::Result<String>;
-    fn recent_files_status(&self) -> zbus::Result<String>;
+    fn lock_all(&self) -> zbus::Result<WindowLockReport>;
+    fn notifications_status(&self) -> zbus::Result<NotificationFileStatus>;
+    fn reset_notifications(&self) -> zbus::Result<()>;
+    fn recent_files_status(&self) -> zbus::Result<RecentFilesFileStatus>;
+    fn sync_recent_files(&self) -> zbus::Result<()>;
 }
 
 fn lock_all_fallback_allowed(error: &zbus::Error) -> bool {
-    shisa_core::dbus::service_absent(error) || shisa_core::dbus::method_absent(error)
+    service_absent(error)
 }
 
-async fn lock_all_via_agent() -> Option<zbus::Result<LockReport>> {
+async fn lock_all_via_agent() -> Option<zbus::Result<WindowLockReport>> {
     let connection = zbus::connection::Builder::session()
         .ok()?
         .method_timeout(LOCK_ALL_TIMEOUT)
@@ -300,40 +298,7 @@ async fn lock_all_via_agent() -> Option<zbus::Result<LockReport>> {
     Some(agent.lock_all().await)
 }
 
-async fn agent_command(command: &'static str, args: Vec<String>) -> R<String> {
-    smol::unblock(move || {
-        let output = std::process::Command::new("/usr/bin/shisa-agent")
-            .arg(command)
-            .args(args)
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-        }
-        String::from_utf8(output.stdout).map_err(|error| error.to_string())
-    })
-    .await
-}
-
-async fn notification_command(args: Vec<String>) -> R<String> {
-    agent_command("notifications", args).await
-}
-
-async fn recent_files_command(args: Vec<String>) -> R<String> {
-    agent_command("recent-files", args).await
-}
-
-async fn read_notification_status() -> R<NotificationStatus> {
-    let output = notification_command(vec!["status".into(), "--format=toml".into()]).await?;
-    toml::from_str(&output).map_err(|error| error.message().into())
-}
-
-async fn read_recent_files_status() -> R<RecentFilesStatus> {
-    let output = recent_files_command(vec!["status".into(), "--format=toml".into()]).await?;
-    toml::from_str(&output).map_err(|error| error.message().into())
-}
-
-async fn check_lock_windows() -> LockReport {
+async fn check_lock_windows() -> WindowLockReport {
     let checked = async {
         let session = zbus::connection::Builder::session()?
             .method_timeout(Duration::from_secs(5))
@@ -342,13 +307,19 @@ async fn check_lock_windows() -> LockReport {
         let proxy =
             zbus::Proxy::new(&session, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).await?;
         proxy
-            .call::<_, _, LockReport>("VerifyLockReport", &())
+            .call::<_, _, WindowLockReport>("VerifyLockReport", &())
             .await
     }
     .await;
     match checked {
         Ok(reply) => reply,
-        Err(_) => (LOCK_UNCONFIRMED, 0, 0, 0, Vec::new()),
+        Err(_) => WindowLockReport {
+            status: LOCK_UNCONFIRMED,
+            generation: 0,
+            matched: 0,
+            hidden: 0,
+            missed: Vec::new(),
+        },
     }
 }
 
@@ -433,7 +404,7 @@ async fn watch_lock(
     retains_authorization: &(dyn Fn() -> bool + Send + Sync),
     on_lock: &(dyn Fn() + Send + Sync),
 ) -> Result<WatchOutcome, String> {
-    let conn = builder.map_err(err)?.build().await.map_err(err)?;
+    let conn = builder.map_err(zbus_err)?.build().await.map_err(zbus_err)?;
     let outcome = watch_lock_connection(bus, &conn, retains_authorization, on_lock).await;
     bus.clear_registration();
     let _ = conn.close().await;
@@ -446,17 +417,17 @@ async fn watch_lock_connection(
     retains_authorization: &(dyn Fn() -> bool + Send + Sync),
     on_lock: &(dyn Fn() + Send + Sync),
 ) -> Result<WatchOutcome, String> {
-    let manager = ManagerProxy::new(conn).await.map_err(err)?;
+    let manager = ManagerProxy::new(conn).await.map_err(zbus_err)?;
     let mut owners =
-        zbus::MessageStream::for_match_rule(owner_changes_rule().map_err(err)?, conn, None)
+        zbus::MessageStream::for_match_rule(owner_changes_rule().map_err(zbus_err)?, conn, None)
             .await
-            .map_err(err)?;
+            .map_err(zbus_err)?;
     let Some(current) = name_owner(conn, BUS_NAME).await else {
         return Ok(WatchOutcome::Rewatch(LOCK_RETRY_DELAY));
     };
-    let generation = manager.settings_generation().await.map_err(err)?;
-    let mut locked = manager.receive_settings_locked().await.map_err(err)?;
-    manager.register_settings().await.map_err(err)?;
+    let generation = manager.settings_generation().await.map_err(zbus_err)?;
+    let mut locked = manager.receive_settings_locked().await.map_err(zbus_err)?;
+    manager.register_settings().await.map_err(zbus_err)?;
     let still_current = matches!(manager.settings_generation().await, Ok(gen_after) if gen_after == generation)
         && name_owner(conn, BUS_NAME).await.as_deref() == Some(current.as_str());
     if !still_current {
@@ -546,19 +517,66 @@ impl LiveBackend {
 
     fn changed(&self, result: zbus::Result<()>) -> R<()> {
         self.retained.store(true, Ordering::Release);
-        result.map_err(err)
+        result.map_err(zbus_err)
     }
 
-    /// Read a status document from the resident agent. None when the session
-    /// agent is not reachable; callers then use the CLI.
-    async fn agent_status(&self, recent: bool) -> Option<zbus::Result<String>> {
+    async fn session_agent(&self) -> Option<WindowAgentProxy<'static>> {
         let connection = self.links.session().await.ok()?;
-        let agent = WindowAgentProxy::new(&connection).await.ok()?;
-        Some(if recent {
-            agent.recent_files_status().await
-        } else {
-            agent.notifications_status().await
-        })
+        WindowAgentProxy::new(&connection).await.ok()
+    }
+
+    async fn read_notification_file_status(&self) -> R<NotificationStatus> {
+        if let Some(agent) = self.session_agent().await {
+            match agent.notifications_status().await {
+                Ok(status) => return Ok(status.into()),
+                Err(error) if service_absent(&error) => {}
+                Err(error) => return Err(zbus_err(error)),
+            }
+        }
+        smol::unblock(shisa_core::notifications::status)
+            .await
+            .map(NotificationStatus::from)
+            .map_err(io_err)
+    }
+
+    async fn reset_notification_files(&self) -> R<()> {
+        if let Some(agent) = self.session_agent().await {
+            match agent.reset_notifications().await {
+                Ok(()) => return Ok(()),
+                Err(error) if service_absent(&error) => {}
+                Err(error) => return Err(zbus_err(error)),
+            }
+        }
+        smol::unblock(shisa_core::notifications::reset)
+            .await
+            .map_err(io_err)
+    }
+
+    async fn read_recent_files_file_status(&self) -> R<RecentFilesStatus> {
+        if let Some(agent) = self.session_agent().await {
+            match agent.recent_files_status().await {
+                Ok(status) => return Ok(status.into()),
+                Err(error) if service_absent(&error) => {}
+                Err(error) => return Err(zbus_err(error)),
+            }
+        }
+        smol::unblock(shisa_core::recent_files::status)
+            .await
+            .map(RecentFilesStatus::from)
+            .map_err(io_err)
+    }
+
+    async fn sync_recent_files(&self) -> R<()> {
+        if let Some(agent) = self.session_agent().await {
+            match agent.sync_recent_files().await {
+                Ok(()) => return Ok(()),
+                Err(error) if service_absent(&error) => {}
+                Err(error) => return Err(zbus_err(error)),
+            }
+        }
+        smol::unblock(shisa_core::recent_files::sync_now)
+            .await
+            .map_err(io_err)
     }
 }
 
@@ -572,7 +590,7 @@ impl SettingsBackend for LiveBackend {
     }
 
     fn set_ui_language(&self, language: Language) -> R<()> {
-        i18n::save(language).map_err(err)
+        i18n::save(language).map_err(io_err)
     }
 
     fn agent_status(&self) -> BoxFuture<'_, R<bool>> {
@@ -595,308 +613,203 @@ impl SettingsBackend for LiveBackend {
         })
     }
 
-    fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppRow>>> {
+    fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppStatus>>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.list_apps().await.map_err(err)
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.list_apps().await.map_err(zbus_err)
         })
     }
 
     fn has_folders(&self) -> BoxFuture<'_, R<bool>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.has_folders().await {
-                Ok(has_folders) => Ok(has_folders),
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(false),
-                Err(error) => Err(err(error)),
-            }
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.has_folders().await.map_err(zbus_err)
         })
     }
 
-    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderRow>>> {
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderStatus>>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.list_folders().await.map_err(err)
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.list_folders().await.map_err(zbus_err)
         })
     }
 
     fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let manager = self.change_manager().await?;
-            manager.folder(action, &path).await.map_err(err)
+            manager.folder(action, &path).await.map_err(zbus_err)
         })
     }
 
-    fn list_installed(&self) -> BoxFuture<'_, R<Vec<(String, String, String)>>> {
+    fn list_installed(&self) -> BoxFuture<'_, R<Vec<InstalledAppRow>>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.list_installed().await.map_err(err)
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.list_installed().await.map_err(zbus_err)
         })
     }
 
-    fn app_config(&self, app_id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>> {
+    fn app_config(&self, app_id: String) -> BoxFuture<'_, R<AppConfigSnapshot>> {
         Box::pin(async move {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.app_config(&app_id).await.map_err(err)
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.get_app_config(&app_id).await.map_err(zbus_err)
         })
     }
 
-    fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<(Vec<String>, Vec<String>)>> {
+    fn resolve_app(&self, app_id: String) -> BoxFuture<'_, R<ResolvedApp>> {
         Box::pin(async move {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.resolve_app(&app_id).await.map_err(err)
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.resolve_app(&app_id).await.map_err(zbus_err)
         })
     }
 
-    fn notification_settings(&self, app_id: String) -> BoxFuture<'_, R<NotificationSettings>> {
+    fn notification_recognized(&self, app_id: String) -> BoxFuture<'_, bool> {
         Box::pin(async move {
-            let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            let apps = manager.notification_hiding().await.map_err(err)?;
-            let mode = apps
-                .iter()
-                .find(|(id, _)| id == &app_id)
-                .map(|(_, always)| {
-                    if *always {
-                        NotificationMode::Always
-                    } else {
-                        NotificationMode::WithWindows
-                    }
-                })
-                .unwrap_or(NotificationMode::Off);
-            let recognized =
-                smol::unblock(move || plasma_notifications::recognized_apps().contains(&app_id))
-                    .await;
-            Ok(NotificationSettings { mode, recognized })
+            smol::unblock(move || plasma_notifications::recognized_apps().contains(&app_id)).await
         })
     }
 
     fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>> {
         Box::pin(async {
-            let mut status: NotificationStatus = match self.agent_status(false).await {
-                Some(Ok(text)) => match toml::from_str(&text) {
-                    Ok(status) => status,
-                    Err(_) => read_notification_status().await?,
-                },
-                _ => read_notification_status().await?,
-            };
+            let mut status = self.read_notification_file_status().await?;
             if !status.undo_pending {
                 let conn = self.links.system().await?;
-                let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-                status.undo_pending = !manager.notification_hiding().await.map_err(err)?.is_empty();
+                let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+                status.undo_pending = !manager
+                    .get_agent_snapshot()
+                    .await
+                    .map_err(zbus_err)?
+                    .notification_hiding
+                    .is_empty();
             }
             Ok(status)
         })
     }
 
-    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>> {
+    fn recent_files_status(&self) -> BoxFuture<'_, R<RecentFilesStatus>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            let disabled = match manager.disable_recent_files().await {
-                Ok(disabled) => disabled,
-                Err(error) if shisa_core::dbus::method_absent(&error) => return Ok(None),
-                Err(error) => return Err(err(error)),
-            };
-            let mut status: RecentFilesStatus = match self.agent_status(true).await {
-                Some(Ok(text)) => match toml::from_str(&text) {
-                    Ok(status) => status,
-                    Err(_) => read_recent_files_status().await?,
-                },
-                _ => read_recent_files_status().await?,
-            };
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            let disabled = manager
+                .get_global_config()
+                .await
+                .map_err(zbus_err)?
+                .disable_recent_files;
+            let mut status = self.read_recent_files_file_status().await?;
             status.pending |= disabled;
-            Ok(Some(status))
+            Ok(status)
         })
     }
 
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         Box::pin(async {
-            let status = read_notification_status().await?;
+            let status = self.read_notification_file_status().await?;
             if let Some(error) = status.config_error {
                 return Err(error);
             }
             let manager = self.change_manager().await?;
             self.changed(manager.disable_notification_hiding().await)?;
-            notification_command(vec!["reset".into(), "--apply".into()]).await?;
-            match manager.disable_recent_files().await {
-                Ok(disabled) => {
-                    let saved = read_recent_files_status().await?;
-                    if disabled || saved.pending {
-                        if disabled {
-                            self.changed(
-                                manager
-                                    .set_option(
-                                        "",
-                                        "disable_recent_files",
-                                        zbus::zvariant::Value::from(false),
-                                    )
-                                    .await,
-                            )?;
-                        }
-                        recent_files_command(vec!["sync".into()]).await?;
-                    }
+            self.reset_notification_files().await?;
+            let disabled = manager
+                .get_global_config()
+                .await
+                .map_err(zbus_err)?
+                .disable_recent_files;
+            let saved = self.read_recent_files_file_status().await?;
+            if disabled || saved.pending {
+                if disabled {
+                    self.changed(
+                        manager
+                            .set_option(
+                                "",
+                                "disable_recent_files",
+                                zbus::zvariant::Value::from(false),
+                            )
+                            .await,
+                    )?;
                 }
-                Err(error) if shisa_core::dbus::method_absent(&error) => {}
-                Err(error) => return Err(err(error)),
+                self.sync_recent_files().await?;
             }
             Ok(())
         })
     }
 
-    fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>> {
+    fn global_config(&self) -> BoxFuture<'_, R<GlobalConfigSnapshot>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.global_config().await.map_err(err)
-        })
-    }
-
-    fn grace_until_lock(&self, app_id: String) -> BoxFuture<'_, R<Option<bool>>> {
-        Box::pin(async move {
-            let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.grace_until_lock(&app_id).await {
-                Ok(on) => Ok(Some(on)),
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
-                Err(error) => Err(err(error)),
-            }
-        })
-    }
-
-    fn unlock_all_on_auth(&self) -> BoxFuture<'_, R<Option<bool>>> {
-        Box::pin(async {
-            let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.unlock_all_on_auth().await {
-                Ok(on) => Ok(Some(on)),
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
-                Err(error) => Err(err(error)),
-            }
-        })
-    }
-
-    fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>> {
-        Box::pin(async {
-            let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.clear_clipboard_on_lock().await {
-                Ok(on) => Ok(Some(on)),
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
-                Err(error) => Err(err(error)),
-            }
-        })
-    }
-
-    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>> {
-        Box::pin(async {
-            let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.disable_recent_files().await {
-                Ok(on) => Ok(Some(on)),
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
-                Err(error) => Err(err(error)),
-            }
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.get_global_config().await.map_err(zbus_err)
         })
     }
 
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            let (rows, requests, allowed, denied) = manager.recent_launches().await.map_err(err)?;
-            let entries = rows
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            let history = manager.recent_launches().await.map_err(zbus_err)?;
+            let entries = history
+                .rows
                 .into_iter()
-                .map(|(id, at, app, pid, kind, until, resolved_at)| LaunchEntry {
-                    id,
-                    at,
-                    app,
-                    pid,
-                    kind,
-                    until,
-                    resolved_at,
+                .map(|row| LaunchEntry {
+                    id: row.id,
+                    at: row.at_ms,
+                    app: row.app_id,
+                    pid: row.pid,
+                    kind: row.kind,
+                    until: row.deadline_ms,
+                    resolved_at: row.resolved_ms,
                 })
                 .collect();
-            Ok((entries, requests, allowed, denied))
+            Ok((entries, history.requests, history.allowed, history.denied))
         })
     }
 
-    fn refusals_since_lock(&self) -> BoxFuture<'_, R<Option<LockRefusalSummary>>> {
+    fn refusals_since_lock(&self) -> BoxFuture<'_, R<LockRefusalSummary>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.refusals_since_lock().await {
-                Ok((generation, count, apps)) => Ok(Some(LockRefusalSummary {
-                    generation,
-                    count,
-                    apps,
-                })),
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
-                Err(error) => Err(err(error)),
-            }
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager
+                .refusals_since_lock()
+                .await
+                .map(LockRefusalSummary::from)
+                .map_err(zbus_err)
         })
     }
 
-    fn faillock_status(&self) -> BoxFuture<'_, R<Option<FaillockStatus>>> {
+    fn faillock_status(&self) -> BoxFuture<'_, R<FaillockStatus>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            match manager.faillock_status().await {
-                Ok((known, locked, failures, deny, remaining_seconds)) => {
-                    Ok(Some(FaillockStatus {
-                        known,
-                        locked,
-                        failures,
-                        deny,
-                        remaining_seconds,
-                    }))
-                }
-                Err(error) if shisa_core::dbus::method_absent(&error) => Ok(None),
-                Err(error) => Err(err(error)),
-            }
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager
+                .faillock_status()
+                .await
+                .map(FaillockStatus::from)
+                .map_err(zbus_err)
         })
     }
 
     fn diagnostics(&self) -> BoxFuture<'_, R<DiagInfo>> {
         Box::pin(async {
             let conn = self.links.system().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            let (
-                version,
-                started,
-                reloaded,
-                failed,
-                apps,
-                marked,
-                config,
-                admin_ready,
-                config_failed,
-            ) = manager.diagnostics().await.map_err(err)?;
-            Ok(DiagInfo {
-                version,
-                started,
-                reloaded,
-                failed,
-                apps,
-                marked,
-                config,
-                admin_ready,
-                config_failed,
-            })
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager
+                .diagnostics()
+                .await
+                .map(DiagInfo::from)
+                .map_err(zbus_err)
         })
     }
 
     fn unlock(&self, app_id: String) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let conn = self.links.system_auth().await?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.unlock(&app_id).await.map_err(err)
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.unlock(&app_id).await.map_err(zbus_err)
         })
     }
 
@@ -907,151 +820,18 @@ impl SettingsBackend for LiveBackend {
         })
     }
 
-    fn set_grace(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
+    fn set_option(&self, app_id: String, option: OptionChange) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
+            let sync_recent = matches!(option, OptionChange::DisableRecentFiles(_));
+            let key = option.key();
+            let owned = option.to_owned_value();
+            let value = zbus::zvariant::Value::from(owned);
             let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(
-                        &app_id,
-                        "grace_seconds",
-                        zbus::zvariant::Value::from(seconds),
-                    )
-                    .await,
-            )
-        })
-    }
-
-    fn set_grace_until_lock(&self, app_id: String, on: bool) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(&app_id, "grace_until_lock", zbus::zvariant::Value::from(on))
-                    .await,
-            )
-        })
-    }
-
-    fn set_unlock_all_on_auth(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option("", "unlock_all_on_auth", zbus::zvariant::Value::from(on))
-                    .await,
-            )
-        })
-    }
-
-    fn set_autostart(&self, app_id: String, allow: bool) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(&app_id, "autostart", zbus::zvariant::Value::from(allow))
-                    .await,
-            )
-        })
-    }
-
-    fn set_relock(&self, app_id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(
-                        &app_id,
-                        "relock_after_unfocus_seconds",
-                        zbus::zvariant::Value::from(seconds),
-                    )
-                    .await,
-            )
-        })
-    }
-
-    fn set_notification_mode(
-        &self,
-        app_id: String,
-        mode: NotificationMode,
-    ) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(
-                        &app_id,
-                        "notification_hiding",
-                        zbus::zvariant::Value::from(mode.as_str()),
-                    )
-                    .await,
-            )
-        })
-    }
-
-    fn set_paths(&self, app_id: String, paths: Vec<String>) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(&app_id, "paths", zbus::zvariant::Value::from(paths))
-                    .await,
-            )
-        })
-    }
-
-    fn set_clear_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option("", "clear_on_screen_lock", zbus::zvariant::Value::from(on))
-                    .await,
-            )
-        })
-    }
-
-    fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(
-                        "",
-                        "clear_clipboard_on_lock",
-                        zbus::zvariant::Value::from(on),
-                    )
-                    .await,
-            )
-        })
-    }
-
-    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option("", "disable_recent_files", zbus::zvariant::Value::from(on))
-                    .await,
-            )?;
-            agent_command("recent-files", vec!["sync".into()])
-                .await
-                .map(|_| ())
-        })
-    }
-
-    fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>> {
-        Box::pin(async move {
-            let manager = self.change_manager().await?;
-            self.changed(
-                manager
-                    .set_option(
-                        "",
-                        "prompt_timeout_seconds",
-                        zbus::zvariant::Value::from(seconds),
-                    )
-                    .await,
-            )
+            self.changed(manager.set_option(&app_id, key, value).await)?;
+            if sync_recent {
+                self.sync_recent_files().await?;
+            }
+            Ok(())
         })
     }
 
@@ -1068,12 +848,12 @@ impl SettingsBackend for LiveBackend {
                 match result {
                     Ok(report) => return Ok(Some(LockResult::from_reply(&report, lang))),
                     Err(error) if lock_all_fallback_allowed(&error) => {}
-                    Err(error) => return Err(err(error)),
+                    Err(error) => return Err(zbus_err(error)),
                 }
             }
-            let conn = zbus::Connection::system().await.map_err(err)?;
-            let manager = ManagerProxy::new(&conn).await.map_err(err)?;
-            manager.lock(&app_id).await.map_err(err)?;
+            let conn = zbus::Connection::system().await.map_err(zbus_err)?;
+            let manager = ManagerProxy::new(&conn).await.map_err(zbus_err)?;
+            manager.lock(&app_id).await.map_err(zbus_err)?;
             if !app_id.is_empty() {
                 return Ok(None);
             }
@@ -1085,16 +865,16 @@ impl SettingsBackend for LiveBackend {
     fn hidden_apps(&self) -> BoxFuture<'_, R<HashMap<String, u32>>> {
         Box::pin(async {
             let connection = self.links.session().await?;
-            let agent = WindowAgentProxy::new(&connection).await.map_err(err)?;
-            agent.hidden_apps().await.map_err(err)
+            let agent = WindowAgentProxy::new(&connection).await.map_err(zbus_err)?;
+            agent.hidden_apps().await.map_err(zbus_err)
         })
     }
 
     fn restore_hidden(&self, app_id: String) -> BoxFuture<'_, R<()>> {
         Box::pin(async move {
             let connection = self.links.session().await?;
-            let agent = WindowAgentProxy::new(&connection).await.map_err(err)?;
-            let apps = agent.hidden_apps().await.map_err(err)?;
+            let agent = WindowAgentProxy::new(&connection).await.map_err(zbus_err)?;
+            let apps = agent.hidden_apps().await.map_err(zbus_err)?;
             if apps.get(&app_id).copied().unwrap_or_default() == 0 {
                 return Err(match i18n::current() {
                     Language::ZhCn => "这个窗口已不在列表中".into(),
@@ -1102,22 +882,23 @@ impl SettingsBackend for LiveBackend {
                 });
             }
             let system = self.links.system_auth().await?;
-            let manager = ManagerProxy::new(&system).await.map_err(err)?;
+            let manager = ManagerProxy::new(&system).await.map_err(zbus_err)?;
             if !manager
-                .window_states()
+                .get_agent_snapshot()
                 .await
-                .map_err(err)?
+                .map_err(zbus_err)?
+                .window_allowed
                 .contains(&app_id)
             {
-                let (restored, generations) = manager.unhide(&app_id).await.map_err(err)?;
-                if !restored {
+                let unhide = manager.unhide(&app_id).await.map_err(zbus_err)?;
+                if !unhide.restored {
                     manager
-                        .unlock_if_current(&app_id, generations)
+                        .unlock_if_current(&app_id, (unhide.user_generation, unhide.app_generation))
                         .await
-                        .map_err(err)?;
+                        .map_err(zbus_err)?;
                 }
             }
-            agent.restore_window(&app_id).await.map_err(err)
+            agent.restore_window(&app_id).await.map_err(zbus_err)
         })
     }
 
@@ -1178,12 +959,12 @@ mod tests {
         for name in [
             "org.freedesktop.DBus.Error.ServiceUnknown",
             "org.freedesktop.DBus.Error.NameHasNoOwner",
-            "org.freedesktop.DBus.Error.UnknownMethod",
-            "org.freedesktop.DBus.Error.UnknownInterface",
         ] {
             assert!(lock_all_fallback_allowed(&error(name)), "{name}");
         }
         for name in [
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
             "org.freedesktop.DBus.Error.Failed",
             "org.freedesktop.DBus.Error.NoReply",
             "org.freedesktop.DBus.Error.TimedOut",
@@ -1203,24 +984,54 @@ mod tests {
 
     #[test]
     fn a_lock_report_carries_the_summary_and_when_to_wait_for_inventory() {
-        let full = LockResult::from_reply(&(LOCK_CONFIRMED, 7, 2, 2, Vec::new()), Language::ZhCn);
+        let full = LockResult::from_reply(
+            &WindowLockReport {
+                status: LOCK_CONFIRMED,
+                generation: 7,
+                matched: 2,
+                hidden: 2,
+                missed: Vec::new(),
+            },
+            Language::ZhCn,
+        );
         assert_eq!(full.summary, "已锁定。已隐藏 2 个窗口。");
         assert!(full.wait_for_inventory);
 
         for report in [
-            (LOCK_CONFIRMED, 7, 0, 0, Vec::new()),
-            (LOCK_NO_LAYER, 0, 0, 0, Vec::new()),
-            (
-                LOCK_PARTIAL,
-                8,
-                1,
-                0,
-                vec![("shisa.test.missing".into(), 1)],
-            ),
+            WindowLockReport {
+                status: LOCK_CONFIRMED,
+                generation: 7,
+                matched: 0,
+                hidden: 0,
+                missed: Vec::new(),
+            },
+            WindowLockReport {
+                status: LOCK_NO_LAYER,
+                generation: 0,
+                matched: 0,
+                hidden: 0,
+                missed: Vec::new(),
+            },
+            WindowLockReport {
+                status: LOCK_PARTIAL,
+                generation: 8,
+                matched: 1,
+                hidden: 0,
+                missed: vec![("shisa.test.missing".into(), 1)],
+            },
         ] {
             assert!(!LockResult::from_reply(&report, Language::En).wait_for_inventory);
         }
-        let unknown = LockResult::from_reply(&(99, 0, 0, 0, Vec::new()), Language::En);
+        let unknown = LockResult::from_reply(
+            &WindowLockReport {
+                status: 99,
+                generation: 0,
+                matched: 0,
+                hidden: 0,
+                missed: Vec::new(),
+            },
+            Language::En,
+        );
         assert!(unknown.wait_for_inventory);
         assert_eq!(
             unknown.summary,

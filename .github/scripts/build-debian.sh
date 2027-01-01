@@ -8,7 +8,7 @@ apt-get update
 apt-get install -y --no-install-recommends \
     ca-certificates curl tar gzip build-essential pkg-config \
     dbus libdbus-1-dev \
-    libxcb1-dev libxkbcommon-x11-dev libxkbcommon-dev \
+    libxkbcommon-dev \
     libwayland-dev libfontconfig-dev libssl-dev
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

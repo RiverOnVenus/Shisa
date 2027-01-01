@@ -11,7 +11,7 @@ name = "shisa-agent"
 path = "src/main.rs"
 
 [dependencies]
-shisa-core.workspace = true
+shisa-core = { workspace = true, features = ["session-files"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 async-io = "2"
@@ -25,8 +25,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json = "1"
 toml.workspace = true
-sha2 = "0.10"
-tempfile = "3"
 
 [dev-dependencies]
 proptest = "1"
+tempfile = "3"

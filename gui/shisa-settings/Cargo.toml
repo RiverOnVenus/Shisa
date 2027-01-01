@@ -7,8 +7,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-shisa-core = { workspace = true }
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+shisa-core = { workspace = true, features = ["session-files"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 image-extras = { version = "0.1.1", default-features = false, features = ["xpm"] }
 zbus = { workspace = true }
@@ -21,4 +21,4 @@ async-io = "2"
 smol = "2"
 
 [dev-dependencies]
-gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "test-support"] }

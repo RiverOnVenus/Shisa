@@ -41,8 +41,13 @@ fn tray(ticketed: Option<TicketCounts>) -> Mutex<TrayState> {
     })
 }
 
-fn row(app: &str, unlocked: bool) -> AppRow {
-    (app.to_owned(), unlocked, Vec::new(), Vec::new())
+fn row(app: &str, unlocked: bool) -> AppStatus {
+    AppStatus {
+        id: app.to_owned(),
+        unlocked,
+        configured_paths: Vec::new(),
+        effective_paths: Vec::new(),
+    }
 }
 
 fn ids(apps: &[&str]) -> Vec<String> {
@@ -83,14 +88,14 @@ impl Pause {
 /// slow reply carrying the older state would.
 #[derive(Default)]
 struct FakeDaemon {
-    apps: Mutex<Vec<AppRow>>,
+    apps: Mutex<Vec<AppStatus>>,
     allowed: Mutex<Vec<String>>,
     pause: Mutex<Option<Pause>>,
     fail_snapshot: AtomicBool,
 }
 
 impl FakeDaemon {
-    fn with_apps(apps: Vec<AppRow>) -> Self {
+    fn with_apps(apps: Vec<AppStatus>) -> Self {
         let daemon = Self::default();
         *daemon.apps.lock().unwrap() = apps;
         daemon
@@ -106,7 +111,7 @@ impl DaemonReads for FakeDaemon {
         Ok(false)
     }
 
-    fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
+    fn list_apps(&self) -> zbus::Result<Vec<AppStatus>> {
         let answer = self.apps.lock().unwrap().clone();
         let pause = self.pause.lock().unwrap().take();
         if let Some(pause) = pause {
@@ -115,23 +120,20 @@ impl DaemonReads for FakeDaemon {
         Ok(answer)
     }
 
-    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>> {
-        Ok(Vec::new())
-    }
-
-    fn snapshot(&self) -> zbus::Result<shisa_core::dbus::WindowSnapshot> {
+    fn agent_snapshot(&self) -> zbus::Result<shisa_core::dbus::AgentSnapshot> {
         if self.fail_snapshot.load(Ordering::Relaxed) {
             return Err(zbus::Error::Failure("snapshot failed".into()));
         }
         let apps = self.apps.lock().unwrap();
-        Ok((
-            apps.iter().map(|row| row.0.clone()).collect(),
-            self.allowed.lock().unwrap().clone(),
-        ))
+        Ok(shisa_core::dbus::AgentSnapshot {
+            protected_apps: apps.iter().map(|row| row.id.clone()).collect(),
+            window_allowed: self.allowed.lock().unwrap().clone(),
+            ..Default::default()
+        })
     }
 
-    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
-        Ok((0, 0, Vec::new()))
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusalReport> {
+        Ok(LockRefusalReport::default())
     }
 }
 

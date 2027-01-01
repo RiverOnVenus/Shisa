@@ -3,7 +3,8 @@ mod registry;
 
 use linux::Linux;
 use registry::Registry;
-use shisa_core::dbus::FolderRow;
+use shisa_core::dbus::FolderStatus;
+use shisa_core::error::{ErrorCode, ShisaError};
 use shisad::folders::{MAX_PATH, SOCKET, STORE, TIMEOUT};
 use shisad::notify::Notify;
 use std::fs;
@@ -12,9 +13,12 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
-fn execute(uid: u32, action: &str, path: &str) -> io::Result<Vec<FolderRow>> {
+fn execute(uid: u32, action: &str, path: &str) -> io::Result<Vec<FolderStatus>> {
     if uid == 0 {
-        return Err(Error::other("root folders are unsupported"));
+        return Err(Error::other(ShisaError::new(
+            ErrorCode::FolderInvalidPath,
+            "root folders are unsupported",
+        )));
     }
     let file = Path::new(STORE).join(uid.to_string());
     Registry::load(&file)?.apply(&Linux { uid }, action, path)
@@ -38,12 +42,26 @@ fn serve(mut socket: UnixStream) -> io::Result<()> {
     };
     match execute(uid, action, path) {
         Ok(rows) => {
-            for (path, status) in rows {
-                writeln!(socket, "{status}\t{path}")?;
+            for row in rows {
+                writeln!(socket, "{}\t{}", row.state, row.path)?;
             }
             writeln!(socket, "ok")
         }
-        Err(error) => writeln!(socket, "error\t{error}"),
+        Err(error) => {
+            let (code, detail) =
+                if let Some(shisa) = error.get_ref().and_then(|e| e.downcast_ref::<ShisaError>()) {
+                    (
+                        shisa.code.wire_code(),
+                        shisa.detail.replace(['\r', '\n'], " "),
+                    )
+                } else {
+                    (
+                        ErrorCode::IoFailed.wire_code(),
+                        error.to_string().replace(['\r', '\n'], " "),
+                    )
+                };
+            writeln!(socket, "error\t{code}\t{detail}")
+        }
     }
 }
 

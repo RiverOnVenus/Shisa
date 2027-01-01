@@ -5,6 +5,7 @@
 //! answer the request that was waiting.
 
 use crate::policy::Change;
+use shisa_core::error::ErrorCode;
 use std::io;
 use std::os::fd::RawFd;
 use std::sync::Mutex;
@@ -23,7 +24,7 @@ pub enum Event {
     /// The authentication for this request ended without a result the user
     /// can retry, for example a polkit error. What waited is refused now
     /// instead of sitting until the wait limit.
-    Failed { request: u64, why: &'static str },
+    Failed { request: u64, code: ErrorCode },
     /// The system bus connection went away. The daemon cannot authenticate
     /// anything any more, so the main loop shuts down and systemd restarts it.
     BusLost,

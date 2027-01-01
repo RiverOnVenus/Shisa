@@ -4,7 +4,7 @@
 //! [`Procs`] and time is passed in, so the whole decision is unit tested.
 
 use crate::procfs::{FileId, ProcId, Procs};
-use shisa_core::dbus::AppRow;
+use shisa_core::dbus::{AgentSnapshot, AppConfigSnapshot, AppStatus, GlobalConfigSnapshot};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -471,7 +471,7 @@ impl State {
 
     /// What `ListApps` reports for one user.
     /// App id, ticket state, configured paths and the paths actually marked.
-    pub fn list_apps(&self, uid: u32, now: Instant) -> Vec<AppRow> {
+    pub fn list_apps(&self, uid: u32, now: Instant) -> Vec<AppStatus> {
         let Some(user) = self.policy.users.get(&uid) else {
             return Vec::new();
         };
@@ -484,19 +484,94 @@ impl State {
                 let unlocked = tickets
                     .and_then(|apps| apps.get(&a.id))
                     .is_some_and(|t| t.valid_at(now));
-                let (paths, effective) = match formatted.and_then(|list| list.get(idx)) {
-                    Some((paths, effective)) => (paths.clone(), effective.clone()),
-                    None => (
-                        a.paths.iter().map(|p| p.display().to_string()).collect(),
-                        a.effective
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect(),
-                    ),
-                };
-                (a.id.clone(), unlocked, paths, effective)
+                let (configured_paths, effective_paths) =
+                    match formatted.and_then(|list| list.get(idx)) {
+                        Some((paths, effective)) => (paths.clone(), effective.clone()),
+                        None => (
+                            a.paths.iter().map(|p| p.display().to_string()).collect(),
+                            a.effective
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect(),
+                        ),
+                    };
+                AppStatus {
+                    id: a.id.clone(),
+                    unlocked,
+                    configured_paths,
+                    effective_paths,
+                }
             })
             .collect()
+    }
+
+    /// Global settings snapshot for `GetGlobalConfig` (`a{sv}`).
+    pub fn global_config_snapshot(&self, uid: u32) -> GlobalConfigSnapshot {
+        let (grace_seconds, clear_on_screen_lock, prompt_timeout_seconds) = self.global_config(uid);
+        GlobalConfigSnapshot {
+            grace_seconds,
+            grace_until_lock: self.grace_until_lock(uid, ""),
+            clear_on_screen_lock,
+            prompt_timeout_seconds,
+            unlock_all_on_auth: self.unlock_all_on_auth(uid),
+            clear_clipboard_on_lock: self.clear_clipboard_on_lock(uid),
+            disable_recent_files: self.disable_recent_files(uid),
+        }
+    }
+
+    /// Effective per-app settings snapshot for `GetAppConfig` (`a{sv}`).
+    pub fn app_config_snapshot(&self, uid: u32, app: &str) -> AppConfigSnapshot {
+        let (grace_seconds, autostart, protected, relock_after_unfocus_seconds) =
+            self.app_config(uid, app);
+        let notification_hiding = self
+            .policy
+            .users
+            .get(&uid)
+            .and_then(|user| {
+                self.app_index
+                    .get(&uid)
+                    .and_then(|apps| apps.get(app))
+                    .map(|&index| &user.apps[index])
+            })
+            .map(|entry| {
+                if entry.mute_notifications {
+                    "always"
+                } else if entry.hide_notifications {
+                    "with_windows"
+                } else {
+                    "off"
+                }
+            })
+            .unwrap_or("off")
+            .to_string();
+        AppConfigSnapshot {
+            grace_seconds,
+            grace_until_lock: self.grace_until_lock(uid, app),
+            autostart,
+            protected,
+            relock_after_unfocus_seconds,
+            notification_hiding,
+        }
+    }
+
+    /// Atomic snapshot for the session agent (`GetAgentSnapshot`).
+    pub fn agent_snapshot(&self, uid: u32) -> AgentSnapshot {
+        let protected_apps = self
+            .policy
+            .users
+            .get(&uid)
+            .into_iter()
+            .flat_map(|user| &user.apps)
+            .map(|app| app.id.clone())
+            .collect();
+        AgentSnapshot {
+            protected_apps,
+            window_allowed: self.window_allowed(uid),
+            relock_seconds: self.relock_seconds(uid),
+            notification_hiding: self.notification_hiding(uid),
+            clear_clipboard_on_lock: self.clear_clipboard_on_lock(uid),
+            disable_recent_files: self.disable_recent_files(uid),
+        }
     }
 
     /// Grace period, autostart flag, protection state and unfocus relock
@@ -1793,14 +1868,22 @@ mod tests {
         let apps = s.list_apps(UID, t0);
         assert_eq!(
             apps[0],
-            (
-                "app".to_string(),
-                true,
-                vec!["/usr/bin/app".to_string(), "/opt/missing".to_string()],
-                vec!["/usr/bin/app".to_string()]
-            )
+            AppStatus {
+                id: "app".to_string(),
+                unlocked: true,
+                configured_paths: vec!["/usr/bin/app".to_string(), "/opt/missing".to_string()],
+                effective_paths: vec!["/usr/bin/app".to_string()],
+            }
         );
-        assert_eq!(apps[1], ("once".to_string(), false, vec![], vec![]));
+        assert_eq!(
+            apps[1],
+            AppStatus {
+                id: "once".to_string(),
+                unlocked: false,
+                configured_paths: vec![],
+                effective_paths: vec![],
+            }
+        );
         assert!(s.list_apps(1001, t0).is_empty());
         assert_eq!(s.app_config(UID, "app"), (300, false, true, 0));
         assert_eq!(s.app_config(UID, "once"), (0, false, true, 0));
@@ -1820,8 +1903,8 @@ mod tests {
             s.grant(UID, "app", t0).map(|g| g.grace),
             Some(Grace::Timed(Duration::from_secs(300)))
         );
-        assert!(s.list_apps(UID, t0 + Duration::from_secs(299))[0].1);
-        assert!(!s.list_apps(UID, t0 + Duration::from_secs(300))[0].1);
+        assert!(s.list_apps(UID, t0 + Duration::from_secs(299))[0].unlocked);
+        assert!(!s.list_apps(UID, t0 + Duration::from_secs(300))[0].unlocked);
         // The read does not consume the ticket.
         assert!(s.has_ticket(UID, "app", t0 + Duration::from_secs(299)));
     }
@@ -2185,7 +2268,7 @@ mod tests {
         assert_eq!(grant.grace, Grace::UntilLock);
         let far_future = t0 + Duration::from_secs(365 * 24 * 3600);
         assert!(s.has_ticket(UID, "app", far_future));
-        assert!(s.list_apps(UID, far_future)[0].1);
+        assert!(s.list_apps(UID, far_future)[0].unlocked);
         assert!(s.prune(&procs(), far_future).is_empty());
         assert_eq!(
             s.decide(&procs(), APP_BIN, 200, far_future).why,

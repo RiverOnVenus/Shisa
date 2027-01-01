@@ -74,7 +74,7 @@ The policy-core rules on this page are cataloged with their checks in
 [Policy invariants](../invariants.md).
 
 [Resolver tests](../../crates/shisa-core/src/desktop/tests.rs) cover
-entry points and path selection. The [verification log](../testing.md#verification-log)
+entry points and path selection. The [verification log](../verification-log.md)
 records real kernel, Flatpak, and Portable runs. The
 [Arch packaging reference](../packaging.md#installation-and-upgrade-verification)
 records upgrade re-marking. [`tests/portable-gate.sh`](../../tests/portable-gate.sh)

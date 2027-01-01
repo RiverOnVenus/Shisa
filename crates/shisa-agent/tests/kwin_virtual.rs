@@ -5,9 +5,10 @@
 
 use futures_channel::oneshot;
 use shisa_core::dbus::{
-    AppRow, BUS_NAME, INTERFACE, LOCK_CONFIRMED, LockReport, OBJECT_PATH, WINDOW_BUS_NAME,
-    WINDOW_INTERFACE, WINDOW_PATH, WindowSnapshot, lock_status,
+    AgentSnapshot, AppStatus, BUS_NAME, INTERFACE, LOCK_CONFIRMED, OBJECT_PATH, UnhideResult,
+    WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH, WindowLockReport, lock_status,
 };
+use shisa_core::error::{ErrorCode, ShisaError};
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsString;
@@ -71,7 +72,7 @@ timer.start();
 
 #[derive(Default)]
 struct ManagerState {
-    apps: Vec<AppRow>,
+    apps: Vec<AppStatus>,
     allowed: Vec<String>,
     notification_hiding: Vec<(String, bool)>,
     ticket: bool,
@@ -85,32 +86,36 @@ struct FakeManager {
 
 #[zbus::interface(name = "io.github.RiverOnVenus.Shisa.Manager")]
 impl FakeManager {
-    fn list_apps(&self) -> Vec<AppRow> {
+    fn list_apps(&self) -> Vec<AppStatus> {
         self.state.lock().unwrap().apps.clone()
     }
 
-    fn window_states(&self) -> Vec<String> {
-        self.state.lock().unwrap().allowed.clone()
-    }
-
-    fn window_snapshot(&self) -> WindowSnapshot {
+    fn get_agent_snapshot(&self) -> AgentSnapshot {
         let state = self.state.lock().unwrap();
-        (
-            state.apps.iter().map(|row| row.0.clone()).collect(),
-            state.allowed.clone(),
-        )
+        AgentSnapshot {
+            protected_apps: state.apps.iter().map(|row| row.id.clone()).collect(),
+            window_allowed: state.allowed.clone(),
+            relock_seconds: Vec::new(),
+            notification_hiding: state.notification_hiding.clone(),
+            clear_clipboard_on_lock: false,
+            disable_recent_files: false,
+        }
     }
 
-    fn unhide(&self, app: &str) -> (bool, (u64, u64)) {
+    fn unhide(&self, app: &str) -> UnhideResult {
         let mut state = self.state.lock().unwrap();
         let restored = state.ticket;
         if restored {
             state.allowed.push(app.to_string());
         }
-        (restored, (0, 0))
+        UnhideResult {
+            restored,
+            user_generation: 0,
+            app_generation: 0,
+        }
     }
 
-    async fn unlock_if_current(&self, app: &str, _seen: (u64, u64)) -> zbus::fdo::Result<()> {
+    async fn unlock_if_current(&self, app: &str, _seen: (u64, u64)) -> Result<(), ShisaError> {
         let (reply, decision) = oneshot::channel();
         {
             let mut state = self.state.lock().unwrap();
@@ -121,16 +126,11 @@ impl FakeManager {
             self.state.lock().unwrap().allowed.push(app.to_string());
             Ok(())
         } else {
-            Err(zbus::fdo::Error::Failed("simulated cancellation".into()))
+            Err(ShisaError::new(
+                ErrorCode::AuthCancelled,
+                "simulated cancellation",
+            ))
         }
-    }
-
-    fn relock_seconds(&self) -> Vec<(String, u64)> {
-        Vec::new()
-    }
-
-    fn notification_hiding(&self) -> Vec<(String, bool)> {
-        self.state.lock().unwrap().notification_hiding.clone()
     }
 
     fn register_agent(&self) {}
@@ -268,7 +268,12 @@ impl Harness {
         }
 
         let manager = Arc::new(Mutex::new(ManagerState {
-            apps: vec![("test.parent".to_string(), false, Vec::new(), Vec::new())],
+            apps: vec![AppStatus {
+                id: "test.parent".to_string(),
+                unlocked: false,
+                configured_paths: Vec::new(),
+                effective_paths: Vec::new(),
+            }],
             notification_hiding: vec![("test.parent".to_string(), false)],
             ..ManagerState::default()
         }));
@@ -683,11 +688,11 @@ workspace.activeWindow = parent;
             let conn = zbus::blocking::connection::Builder::session()
                 .and_then(|builder| builder.method_timeout(Duration::from_secs(5)).build())
                 .map_err(|e| e.to_string())?;
-            let report: LockReport =
+            let report: WindowLockReport =
                 Proxy::new(&conn, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE)
                     .and_then(|proxy| proxy.call("VerifyLockReport", &()))
                     .map_err(|e| format!("checking a lock while authentication is pending: {e}"))?;
-            if lock_status(&report) != LOCK_CONFIRMED || report.2 == 0 {
+            if lock_status(&report) != LOCK_CONFIRMED || report.matched == 0 {
                 return Err(format!(
                     "unexpected pending-authentication lock report: {report:?}"
                 ));

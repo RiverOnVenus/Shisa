@@ -39,25 +39,13 @@ mkdir -p "$XDG_CONFIG_HOME"
 build_helper
 [ -x "$FAKE" ] || { echo "fake polkit missing"; exit 1; }
 
-# The window-state calls of the window layer. It no longer authenticates on
+# The atomic snapshot call of the window layer. It no longer authenticates on
 # its own; the tray and the exec gate are the only places a box comes from.
-ws() {
+snapshot() {
   gdbus call --address "$DBUS_SYSTEM_BUS_ADDRESS" \
     --dest io.github.RiverOnVenus.Shisa \
     --object-path /io/github/RiverOnVenus/Shisa/Manager \
-    --method io.github.RiverOnVenus.Shisa.Manager.WindowStates
-}
-rs() {
-  gdbus call --address "$DBUS_SYSTEM_BUS_ADDRESS" \
-    --dest io.github.RiverOnVenus.Shisa \
-    --object-path /io/github/RiverOnVenus/Shisa/Manager \
-    --method io.github.RiverOnVenus.Shisa.Manager.RelockSeconds
-}
-nh() {
-  gdbus call --address "$DBUS_SYSTEM_BUS_ADDRESS" \
-    --dest io.github.RiverOnVenus.Shisa \
-    --object-path /io/github/RiverOnVenus/Shisa/Manager \
-    --method io.github.RiverOnVenus.Shisa.Manager.NotificationHiding
+    --method io.github.RiverOnVenus.Shisa.Manager.GetAgentSnapshot
 }
 recent() {
   gdbus call --address "$DBUS_SYSTEM_BUS_ADDRESS" \
@@ -178,19 +166,20 @@ say "== T7 window state =="
 # a launch must not take the window permission away.
 control allow
 expect 0 "unlock" unlock auth-app
-ws | grep -q 'auth-app' && say "  ok    the window is allowed" \
-  || { say "  FAIL  the window state is missing"; FAILED=$((FAILED + 1)); }
-rs | grep -q 'auth-app' && say "  ok    the unfocus delay is reported" \
-  || { say "  FAIL  the unfocus delay is missing"; FAILED=$((FAILED + 1)); }
-nh | grep -q "'auth-app', false" && ! nh | grep -q 'auth-other' \
+snapshot > "$W/snapshot.txt" 2>&1
+grep -q "\['auth-app'\]" "$W/snapshot.txt" && say "  ok    the window is allowed" \
+  || { say "  FAIL  the window state is missing: $(cat "$W/snapshot.txt")"; FAILED=$((FAILED + 1)); }
+grep -q "('auth-app', uint64 5)" "$W/snapshot.txt" && say "  ok    the unfocus delay is reported" \
+  || { say "  FAIL  the unfocus delay is missing: $(cat "$W/snapshot.txt")"; FAILED=$((FAILED + 1)); }
+grep -q "('auth-app', false)" "$W/snapshot.txt" && ! grep -q "('auth-other', " "$W/snapshot.txt" \
   && say "  ok    only auth-app hides its notifications" \
-  || { say "  FAIL  the notification option is not reported as configured"; FAILED=$((FAILED + 1)); }
+  || { say "  FAIL  the notification option is not reported as configured: $(cat "$W/snapshot.txt")"; FAILED=$((FAILED + 1)); }
 expect 0 "launch uses the ticket" "$W/target-bin" 0.1
-ws | grep -q 'auth-app' && say "  ok    a used ticket does not hide the window" \
+snapshot | grep -q "\['auth-app'\]" && say "  ok    a used ticket does not hide the window" \
   || { say "  FAIL  the window was hidden when the ticket was used"; FAILED=$((FAILED + 1)); }
 expect 0 "lock" "$CLI" lock auth-app
-ws | grep -q 'auth-app' && { say "  FAIL  the window state survived the lock"; FAILED=$((FAILED + 1)); } \
-  || say "  ok    the lock dropped the window state"
+snapshot | grep -q "@as \[\]" && say "  ok    the lock dropped the window state" \
+  || { say "  FAIL  the window state survived the lock"; FAILED=$((FAILED + 1)); }
 
 say "== T8 stopping shisad removes the protection =="
 stop_shisad

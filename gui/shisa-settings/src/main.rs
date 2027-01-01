@@ -84,7 +84,7 @@ fn follow_theme(cx: &mut App) {
 fn main() {
     let launch = Launch::from_args(std::env::args_os().skip(1));
     let (requests, activations, guard) = match single_instance::acquire(launch) {
-        SingleInstance::ActivatedExisting | SingleInstance::AlreadyRunning => return,
+        SingleInstance::ActivatedExisting => return,
         SingleInstance::Failed(error) => {
             eprintln!("Shisa: {error}");
             std::process::exit(1);
@@ -133,17 +133,10 @@ fn main() {
             cx.spawn(async move |cx| {
                 let _guard = guard;
                 let mut handles: [Option<AnyWindowHandle>; 2] = [None, None];
-                let mut pending = match launch {
-                    Launch::Background => None,
-                    Launch::Settings => Some(Activation {
-                        restore: false,
-                        reply: None,
-                    }),
-                    Launch::Restore => Some(Activation {
-                        restore: true,
-                        reply: None,
-                    }),
-                };
+                let mut pending = Some(Activation {
+                    restore: matches!(launch, Launch::Restore),
+                    reply: None,
+                });
                 loop {
                     let request = match pending.take() {
                         Some(request) => request,

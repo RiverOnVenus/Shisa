@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-use shisa_core::files::read_small_file;
-use shisa_core::plasma_notifications::{
+use crate::files::read_small_file;
+use crate::plasma_notifications::{
     CONFIG_FILE, Groups, application_groups, config_groups, plain_group_name,
 };
+use sha2::{Digest, Sha256};
 
 use super::invalid;
 use super::state::{LIMIT, check_inode, check_size, ensure_dir, remove_if_present, sync_dir};

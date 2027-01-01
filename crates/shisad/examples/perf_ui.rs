@@ -155,14 +155,14 @@ fn main() -> std::process::ExitCode {
     );
     let app = installed
         .first()
-        .map(|row| row.0.clone())
+        .map(|row| row.id.clone())
         .unwrap_or_else(|| "shisa.test.missing".into());
     let start = Instant::now();
     let resolved = manager.resolve_app(&app).expect("resolve app");
     println!(
         "resolve_app cold: {:.1} us, {} paths",
         start.elapsed().as_secs_f64() * 1e6,
-        resolved.0.len()
+        resolved.paths.len()
     );
     report(
         "resolve_app_warm",
@@ -172,7 +172,7 @@ fn main() -> std::process::ExitCode {
     );
     let other = installed
         .get(1)
-        .map(|row| row.0.clone())
+        .map(|row| row.id.clone())
         .unwrap_or_else(|| app.clone());
     report(
         "resolve_app_other_app",

@@ -19,6 +19,7 @@ use load::Marks;
 use policy::{Change, Policy, State, Why};
 use procfs::{Procs, RealProcs};
 use shisa_core::dbus::{POLKIT_CHANGE, POLKIT_LAUNCH};
+use shisa_core::error::{ErrorCode, ShisaError, ShisaResult};
 use shisad::{
     activity, bus, diag, events, folders, gate, load, logind, notify, policy, polkit, procfs,
 };
@@ -177,21 +178,24 @@ fn apply_change(
     change: &Change,
     revocation: (u64, u64),
     settings_revocation: u64,
-) -> Result<(), String> {
-    let name = shisa_core::users::name(uid).ok_or("unknown user")?;
+) -> ShisaResult<()> {
+    let name = shisa_core::users::name(uid)
+        .ok_or_else(|| ShisaError::from_code(ErrorCode::UnknownUser))?;
     let mut config = load::read_user(dir, &name)?;
     load::apply(&mut config, app, change, |id| {
         // Only a new protection needs the desktop files. Reading the
         // session environment scans /proc, and an option change must not
         // fail just because the account has no home directory.
-        let env = shisa_core::desktop::Env::for_user(uid).ok_or("no home directory")?;
-        let found = shisa_core::desktop::resolve(id, &env).map_err(|e| e.to_string())?;
+        let env = shisa_core::desktop::Env::for_user(uid)
+            .ok_or_else(|| ShisaError::from_code(ErrorCode::NoHomeDirectory))?;
+        let found = shisa_core::desktop::resolve(id, &env)
+            .map_err(|e| ShisaError::new(ErrorCode::DesktopNotFound, e.to_string()))?;
         if found.paths.is_empty() {
             let language = env.language();
             let notes: Vec<String> = found.notes.iter().map(|n| n.message(language)).collect();
-            return Err(format!(
-                "{id} has no usable protected path. {}",
-                notes.join(" ")
+            return Err(ShisaError::new(
+                ErrorCode::NoUsableProtectedPath,
+                format!("{id} has no usable protected path. {}", notes.join(" ")),
             ));
         }
         Ok(found.paths)
@@ -207,15 +211,24 @@ fn apply_change(
             if state.revocation(uid, app) != revocation
                 || state.settings_revocation(uid) != settings_revocation
             {
-                return Err("locked before the change was applied".to_string());
+                return Err(ShisaError::from_code(ErrorCode::LockedBeforeChangeApplied));
             }
         }
-        load::write_user(dir, &name, &config).map_err(|e| e.to_string())?;
+        load::write_user(dir, &name, &config).map_err(|e| {
+            let code = if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string().contains("larger than")
+            {
+                ErrorCode::ConfigTooLarge
+            } else {
+                ErrorCode::IoFailed
+            };
+            ShisaError::new(code, e.to_string())
+        })?;
         if matches!(change, Change::DisableNotificationHiding) {
             // The caller can discard its only backup after this reply.
             std::fs::File::open(dir)
                 .and_then(|directory| directory.sync_all())
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| ShisaError::new(ErrorCode::IoFailed, error.to_string()))?;
         }
     }
     reload(gate, dir, state, marks, diag, bus);
@@ -519,7 +532,7 @@ enum Ending {
     /// polkit answered that the user is not authorized.
     Denied,
     /// The check could not run or broke off.
-    Failed(&'static str),
+    Failed(ErrorCode),
 }
 
 impl Ending {
@@ -533,12 +546,13 @@ impl Ending {
     }
 
     /// What a waiting caller is told over the bus.
-    fn message(&self) -> &str {
-        match self {
-            Ending::Cancelled => "authentication cancelled",
-            Ending::Denied => "authentication was rejected",
-            Ending::Failed(why) => why,
-        }
+    fn error(&self) -> ShisaError {
+        let code = match self {
+            Ending::Cancelled => ErrorCode::AuthCancelled,
+            Ending::Denied => ErrorCode::AuthRejected,
+            Ending::Failed(code) => *code,
+        };
+        ShisaError::from_code(code)
     }
 }
 
@@ -583,13 +597,13 @@ fn refuse(
     for change in take(changes, |c| c.id == request) {
         let _ = bus.send(Msg::ChangeDone {
             id: change.id,
-            result: Err(ending.message().to_string()),
+            result: Err(ending.error()),
         });
     }
     for unlock in take(unlocks, |u| u.id == request) {
         let _ = bus.send(Msg::ChangeDone {
             id: unlock.id,
-            result: Err(ending.message().to_string()),
+            result: Err(ending.error()),
         });
     }
 }
@@ -862,10 +876,10 @@ fn main() {
             pinged = Instant::now();
         }
         let now = Instant::now();
-        let fail = |id: u64, why: &str| {
+        let fail = |id: u64, code: ErrorCode| {
             let _ = bus_tx.send(Msg::ChangeDone {
                 id,
-                result: Err(why.to_string()),
+                result: Err(ShisaError::from_code(code)),
             });
         };
         for held in take(&mut pending, |p| p.deadline <= now) {
@@ -874,10 +888,10 @@ fn main() {
             held.deny();
         }
         for change in take(&mut changes, |c| c.deadline <= now) {
-            fail(change.id, "authentication timed out");
+            fail(change.id, ErrorCode::AuthTimedOut);
         }
         for unlock in take(&mut unlocks, |u| u.deadline <= now) {
-            fail(unlock.id, "authentication timed out");
+            fail(unlock.id, ErrorCode::AuthTimedOut);
         }
         for event in events.drain() {
             match event {
@@ -905,7 +919,7 @@ fn main() {
                         &bus_tx,
                     );
                 }
-                Event::Failed { request, why } => {
+                Event::Failed { request, code } => {
                     // A polkit error closes the box, so nothing can answer
                     // this request any more. Refuse it now instead of leaving
                     // the caller held until the wait limit.
@@ -916,7 +930,7 @@ fn main() {
                         &mut unlocks,
                         &activity,
                         request,
-                        Ending::Failed(why),
+                        Ending::Failed(code),
                         &bus_tx,
                     );
                 }
@@ -936,7 +950,7 @@ fn main() {
                     // Every change is authenticated on its own. A ticket
                     // lets an app start, it does not let settings change.
                     if auth_crowded(&changes, &unlocks, uid) {
-                        fail(id, "too many pending authentication requests");
+                        fail(id, ErrorCode::TooManyPendingAuth);
                         continue;
                     }
                     let timeout = state
@@ -978,7 +992,7 @@ fn main() {
                     revocation,
                 } => {
                     if auth_crowded(&changes, &unlocks, uid) {
-                        fail(id, "too many pending authentication requests");
+                        fail(id, ErrorCode::TooManyPendingAuth);
                         continue;
                     }
                     let (timeout, unlock_all) = {
@@ -1056,15 +1070,21 @@ fn main() {
                             if revoked {
                                 let _ = bus_tx.send(Msg::ChangeDone {
                                     id,
-                                    result: Err(
-                                        "locked before the authorization completed".to_string()
-                                    ),
+                                    result: Err(ShisaError::from_code(
+                                        ErrorCode::LockedBeforeAuthComplete,
+                                    )),
                                 });
                                 continue;
                             }
                             let (result, also_unlocked) = match granted {
                                 Some(grant) => (Ok(()), grant.also_unlocked),
-                                None => (Err("app is no longer protected".to_string()), Vec::new()),
+                                None => (
+                                    Err(ShisaError::new(
+                                        ErrorCode::AppNotProtected,
+                                        "app is no longer protected",
+                                    )),
+                                    Vec::new(),
+                                ),
                             };
                             let _ = bus_tx.send(Msg::ChangeDone { id, result });
                             let unlocked =
@@ -1237,10 +1257,16 @@ mod tests {
     fn an_ending_names_the_activity_kind_and_the_caller_message() {
         assert_eq!(Ending::Cancelled.kind(), activity::CANCELLED);
         assert_eq!(Ending::Denied.kind(), activity::DENIED);
-        assert_eq!(Ending::Failed("boom").kind(), activity::FAILED);
-        assert_eq!(Ending::Cancelled.message(), "authentication cancelled");
-        assert_eq!(Ending::Denied.message(), "authentication was rejected");
-        assert_eq!(Ending::Failed("boom").message(), "boom");
+        assert_eq!(
+            Ending::Failed(ErrorCode::PolkitFailed).kind(),
+            activity::FAILED
+        );
+        assert_eq!(Ending::Cancelled.error().code, ErrorCode::AuthCancelled);
+        assert_eq!(Ending::Denied.error().code, ErrorCode::AuthRejected);
+        assert_eq!(
+            Ending::Failed(ErrorCode::PolkitFailed).error().code,
+            ErrorCode::PolkitFailed
+        );
     }
 
     #[test]

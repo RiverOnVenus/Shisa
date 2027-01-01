@@ -4,7 +4,10 @@ use super::kwin::{KWinOwner, MAX_SNAPSHOT_BYTES, Ready, SNAPSHOT_FILE, parse_cou
 use super::{WindowEvent, WindowEvents};
 use crate::{Action, ActionSender, media};
 use futures_channel::oneshot;
-use shisa_core::dbus::{LockReport, WINDOW_BUS_NAME, WINDOW_PATH};
+use shisa_core::dbus::{
+    NotificationFileStatus, RecentFilesFileStatus, WINDOW_BUS_NAME, WINDOW_PATH, WindowLockReport,
+};
+use shisa_core::error::{ErrorCode, ShisaError};
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
@@ -60,36 +63,39 @@ impl WindowService {
         self.events.hidden_apps()
     }
 
-    async fn notifications_status(&self) -> zbus::fdo::Result<String> {
-        status_off_executor(crate::notifications::status_toml).await
+    async fn notifications_status(&self) -> Result<NotificationFileStatus, ShisaError> {
+        run_off_executor(shisa_core::notifications::status).await
     }
 
-    async fn recent_files_status(&self) -> zbus::fdo::Result<String> {
-        status_off_executor(crate::recent_files::status_toml).await
+    async fn reset_notifications(&self) -> Result<(), ShisaError> {
+        run_off_executor(shisa_core::notifications::reset).await
     }
 
-    fn restore_window(&self, app: String) -> zbus::fdo::Result<()> {
-        self.actions.queue_restore(app).map_err(action_error)
+    async fn recent_files_status(&self) -> Result<RecentFilesFileStatus, ShisaError> {
+        run_off_executor(shisa_core::recent_files::status).await
+    }
+
+    async fn sync_recent_files(&self) -> Result<(), ShisaError> {
+        run_off_executor(shisa_core::recent_files::sync_now).await
+    }
+
+    fn restore_window(&self, app: String) -> Result<(), ShisaError> {
+        self.actions.queue_restore(app)
     }
 
     /// The result of this call's fresh window check, for the panel and CLI.
-    async fn verify_lock_report(&self) -> zbus::fdo::Result<LockReport> {
+    async fn verify_lock_report(&self) -> Result<WindowLockReport, ShisaError> {
         let (reply, wait) = oneshot::channel();
-        self.actions
-            .send(Action::VerifyLockReport(reply))
-            .map_err(action_error)?;
+        self.actions.send(Action::VerifyLockReport(reply))?;
         wait.await
-            .map_err(|_| zbus::fdo::Error::Failed("window check dropped".into()))
+            .map_err(|_| ShisaError::from_code(ErrorCode::WindowCheckDropped))
     }
 
-    async fn lock_all(&self) -> zbus::fdo::Result<LockReport> {
+    async fn lock_all(&self) -> Result<WindowLockReport, ShisaError> {
         let (reply, wait) = oneshot::channel();
-        self.actions
-            .send(Action::LockAllWithReply(reply))
-            .map_err(action_error)?;
+        self.actions.send(Action::LockAllWithReply(reply))?;
         wait.await
-            .map_err(|_| zbus::fdo::Error::Failed("lock result dropped".into()))?
-            .map_err(zbus::fdo::Error::Failed)
+            .map_err(|_| ShisaError::from_code(ErrorCode::LockResultDropped))?
     }
 
     fn window_state(&self) -> String {
@@ -119,16 +125,11 @@ impl WindowService {
         app: String,
         #[zbus(header)] hdr: Header<'_>,
         #[zbus(connection)] conn: &AsyncConnection,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), ShisaError> {
         if !self.kwin_owner.matches(conn, &hdr).await {
-            return Err(zbus::fdo::Error::Failed(
-                "only KWin may restore a hidden window".into(),
-            ));
+            return Err(ShisaError::from_code(ErrorCode::OnlyKwinAllowed));
         }
-        self.events
-            .trusted_actions
-            .queue_restore(app)
-            .map_err(action_error)
+        self.events.trusted_actions.queue_restore(app)
     }
 
     /// The script waits for this write before changing a newly concealed window.
@@ -264,20 +265,18 @@ impl WindowService {
     }
 }
 
-fn action_error(error: &str) -> zbus::fdo::Error {
-    zbus::fdo::Error::Failed(error.to_owned())
-}
-
-/// Status reads open and lock user state files, so keep them off the executor
-/// that serves KWin's window reports.
-async fn status_off_executor(read: fn() -> std::io::Result<String>) -> zbus::fdo::Result<String> {
+/// Status reads and file resets open and lock user state files, so keep them
+/// off the executor that serves KWin's window reports.
+async fn run_off_executor<T: Send + 'static>(
+    work: fn() -> std::io::Result<T>,
+) -> Result<T, ShisaError> {
     let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(read());
+        let _ = tx.send(work());
     });
     rx.await
-        .map_err(|_| zbus::fdo::Error::Failed("status read dropped".into()))?
-        .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+        .map_err(|_| ShisaError::from_code(ErrorCode::RequestDropped))?
+        .map_err(|error| ShisaError::new(ErrorCode::IoFailed, error.to_string()))
 }
 
 #[cfg(test)]
@@ -388,14 +387,20 @@ mod tests {
                 .unwrap();
             let proxy =
                 Proxy::new(&connection, WINDOW_BUS_NAME, WINDOW_PATH, WINDOW_INTERFACE).unwrap();
-            proxy.call::<_, _, LockReport>("LockAll", &())
+            proxy.call::<_, _, WindowLockReport>("LockAll", &())
         });
         let Action::LockAllWithReply(reply) =
             requests.recv_timeout(Duration::from_secs(3)).unwrap()
         else {
             panic!("LockAll must ask the action loop to perform the lock");
         };
-        let report = (0, 3, 1, 1, Vec::new());
+        let report = WindowLockReport {
+            status: 0,
+            generation: 3,
+            matched: 1,
+            hidden: 1,
+            missed: Vec::new(),
+        };
         reply.send(Ok(report.clone())).unwrap();
         assert_eq!(caller.join().unwrap().unwrap(), report);
     }

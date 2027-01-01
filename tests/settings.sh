@@ -55,9 +55,12 @@ start_fake
 trap cleanup EXIT
 start_shisad
 
-say "== T0 GlobalConfig reports the file =="
-gcall GlobalConfig > "$W/global.txt" 2>&1
-grep -q 'uint64 300, true, uint64 5' "$W/global.txt" && say "  ok    300, true, 5" \
+say "== T0 GetGlobalConfig reports the file =="
+gcall GetGlobalConfig > "$W/global.txt" 2>&1
+grep -q "'grace_seconds': <uint64 300>" "$W/global.txt" \
+  && grep -q "'clear_on_screen_lock': <true>" "$W/global.txt" \
+  && grep -q "'prompt_timeout_seconds': <uint64 5>" "$W/global.txt" \
+  && say "  ok    300, true, 5" \
   || { say "  FAIL  unexpected answer: $(cat "$W/global.txt")"; FAILED=$((FAILED + 1)); }
 
 say "== T1 resolve needs no authentication =="
@@ -137,22 +140,22 @@ grep -q "$APP" "$W/status.txt" \
 say "== T5 SetOption follows the same rule =="
 control allow
 expect 0 "set the global grace" gcall SetOption "" grace_seconds "<uint64 42>"
-gcall GlobalConfig > "$W/global.txt" 2>&1
-grep -q 'uint64 42,' "$W/global.txt" && say "  ok    grace changed to 42" \
+gcall GetGlobalConfig > "$W/global.txt" 2>&1
+grep -q "'grace_seconds': <uint64 42>" "$W/global.txt" && say "  ok    grace changed to 42" \
   || { say "  FAIL  unexpected answer: $(cat "$W/global.txt")"; FAILED=$((FAILED + 1)); }
 control deny
 gcall SetOption "" grace_seconds "<uint64 99>" >>"$OUT" 2>&1 \
   && { say "  FAIL  a refused option was written"; FAILED=$((FAILED + 1)); } \
   || say "  ok    refused option rejected"
-gcall GlobalConfig > "$W/global.txt" 2>&1
-grep -q 'uint64 42,' "$W/global.txt" && say "  ok    grace still 42" \
+gcall GetGlobalConfig > "$W/global.txt" 2>&1
+grep -q "'grace_seconds': <uint64 42>" "$W/global.txt" && say "  ok    grace still 42" \
   || { say "  FAIL  the refused value landed: $(cat "$W/global.txt")"; FAILED=$((FAILED + 1)); }
 
 say "== T6 notification hiding has three per-app modes =="
 control allow
 expect 0 "protect $APP again" timeout 30 "$CLI" protect "$APP"
 expect 0 "select with_windows" gcall SetOption "$APP" notification_hiding '<"with_windows">'
-gcall NotificationHiding > "$W/hide.txt" 2>&1
+gcall GetAgentSnapshot > "$W/hide.txt" 2>&1
 grep -q "('$APP', false)" "$W/hide.txt" && say "  ok    the app hides with its windows" \
   || { say "  FAIL  unexpected answer: $(cat "$W/hide.txt")"; FAILED=$((FAILED + 1)); }
 sudo grep -q '^hide_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the mode is in the file" \
@@ -168,7 +171,7 @@ sudo grep -q '^hide_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the
   || { say "  FAIL  the refused mode landed"; FAILED=$((FAILED + 1)); }
 control allow
 expect 0 "select always" gcall SetOption "$APP" notification_hiding '<"always">'
-gcall NotificationHiding > "$W/hide.txt" 2>&1
+gcall GetAgentSnapshot > "$W/hide.txt" 2>&1
 grep -q "('$APP', true)" "$W/hide.txt" && say "  ok    the app hides while visible" \
   || { say "  FAIL  unexpected answer: $(cat "$W/hide.txt")"; FAILED=$((FAILED + 1)); }
 sudo grep -q '^mute_notifications = true$' "$W/etc/$ME.toml" && say "  ok    the always mode is in the file" \
@@ -177,8 +180,8 @@ sudo grep -q '^hide_notifications' "$W/etc/$ME.toml" \
   && { say "  FAIL  the window mode is also written"; FAILED=$((FAILED + 1)); } \
   || say "  ok    the window mode is left out"
 expect 0 "select off" gcall SetOption "$APP" notification_hiding '<"off">'
-gcall NotificationHiding > "$W/hide.txt" 2>&1
-grep -q '(@a(sb) \[\],)' "$W/hide.txt" && say "  ok    no app is listed" \
+gcall GetAgentSnapshot > "$W/hide.txt" 2>&1
+grep -q '@a(sb) \[\]' "$W/hide.txt" && say "  ok    no app is listed" \
   || { say "  FAIL  unexpected answer: $(cat "$W/hide.txt")"; FAILED=$((FAILED + 1)); }
 sudo grep -qE '^(hide|mute)_notifications' "$W/etc/$ME.toml" \
   && { say "  FAIL  a default mode is still written"; FAILED=$((FAILED + 1)); } \

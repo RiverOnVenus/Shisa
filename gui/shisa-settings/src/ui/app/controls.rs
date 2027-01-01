@@ -74,7 +74,7 @@ impl SettingsView {
             {
                 (
                     self.config.grace,
-                    self.config.grace_until_lock.unwrap_or(false),
+                    self.config.grace_until_lock,
                     0..=31536000,
                     Change::Grace,
                 )
@@ -89,7 +89,7 @@ impl SettingsView {
                 } else if self.custom_default {
                     (
                         global.grace,
-                        global.grace_until_lock.unwrap_or(false),
+                        global.grace_until_lock,
                         0..=31536000,
                         Change::DefaultGrace,
                     )
@@ -228,7 +228,7 @@ impl SettingsView {
         }
 
         let colors = palette(cx);
-        let (seconds, grace_until_lock, custom, field) = if global {
+        let (seconds, until_lock, custom, field) = if global {
             let g = self.global.as_ref().unwrap();
             (
                 g.grace,
@@ -244,7 +244,6 @@ impl SettingsView {
                 &self.grace,
             )
         };
-        let until_lock = grace_until_lock.unwrap_or(false);
         let pending = if global {
             self.pending_global()
                 .and_then(|pending| match pending.control {
@@ -281,9 +280,7 @@ impl SettingsView {
             .into_iter()
             .map(|(value, label)| (GraceChoice::Timed(value), label))
             .collect();
-        if grace_until_lock.is_some() {
-            options.push((GraceChoice::UntilLock, t(self.lang, "grace.untilLock")));
-        }
+        options.push((GraceChoice::UntilLock, t(self.lang, "grace.untilLock")));
         options.push((GraceChoice::Custom, t(self.lang, "general.custom")));
         let selected = if custom {
             GraceChoice::Custom

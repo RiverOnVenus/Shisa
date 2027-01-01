@@ -1,4 +1,5 @@
-use shisa_core::dbus::FolderRow;
+use shisa_core::dbus::FolderStatus;
+use shisa_core::error::{ErrorCode, ShisaError};
 use shisa_core::files::{WriteDurability, read_small_text, write_atomic};
 use shisad::folders::{LIMIT, MAX_PATH, valid_path};
 use std::fs;
@@ -35,7 +36,7 @@ pub struct Registry<'a> {
 }
 
 fn invalid() -> Error {
-    Error::other("invalid folder registry")
+    Error::other(ShisaError::from_code(ErrorCode::FolderRegistryInvalid))
 }
 
 impl<'a> Registry<'a> {
@@ -82,7 +83,9 @@ impl<'a> Registry<'a> {
         if self.entries.iter().any(|other| {
             Path::new(path).starts_with(&other.path) || Path::new(&other.path).starts_with(path)
         }) {
-            return Err(Error::other("folder already protected or overlapping"));
+            return Err(Error::other(ShisaError::from_code(
+                ErrorCode::FolderAlreadyProtected,
+            )));
         }
         Ok(())
     }
@@ -118,7 +121,7 @@ impl<'a> Registry<'a> {
         mounts: &impl Mounts,
         action: &str,
         path: &str,
-    ) -> io::Result<Vec<FolderRow>> {
+    ) -> io::Result<Vec<FolderStatus>> {
         if action == "list" {
             return Ok(self
                 .entries
@@ -129,7 +132,10 @@ impl<'a> Registry<'a> {
                         Ok(false) => "unlocked",
                         Err(_) => "unavailable",
                     };
-                    (entry.path.clone(), status.into())
+                    FolderStatus {
+                        path: entry.path.clone(),
+                        state: status.into(),
+                    }
                 })
                 .collect());
         }
@@ -146,20 +152,23 @@ impl<'a> Registry<'a> {
                 }
             }
             if failed != 0 {
-                return Err(Error::other(format!(
-                    "{action} failed for {failed} folder(s)"
+                return Err(Error::other(ShisaError::new(
+                    ErrorCode::FolderLockAllFailed,
+                    format!("{action} failed for {failed} folder(s)"),
                 )));
             }
             return Ok(Vec::new());
         }
         if !valid_path(path) {
-            return Err(Error::other("invalid folder path"));
+            return Err(Error::other(ShisaError::from_code(
+                ErrorCode::FolderInvalidPath,
+            )));
         }
         if action == "protect" {
             self.check_overlap(path)?;
             let slot = (0..LIMIT)
                 .find(|slot| self.entries.iter().all(|entry| entry.slot != *slot))
-                .ok_or_else(|| Error::other("too many protected folders"))?;
+                .ok_or_else(|| Error::other(ShisaError::from_code(ErrorCode::FolderTooMany)))?;
             let id = mounts.identify(path)?;
             self.entries.push(Entry {
                 path: path.into(),
@@ -169,7 +178,10 @@ impl<'a> Registry<'a> {
             self.save()?;
             let entry = self.entries.last().ok_or_else(invalid)?;
             mounts.change(entry, true).map_err(|error| {
-                Error::other(format!("folder registered but lock failed: {error}"))
+                Error::other(ShisaError::new(
+                    ErrorCode::FolderLockFailed,
+                    format!("folder registered but lock failed: {error}"),
+                ))
             })?;
             return Ok(Vec::new());
         }
@@ -177,7 +189,7 @@ impl<'a> Registry<'a> {
             .entries
             .iter()
             .position(|entry| entry.path == path)
-            .ok_or_else(|| Error::other("folder is not protected"))?;
+            .ok_or_else(|| Error::other(ShisaError::from_code(ErrorCode::FolderNotProtected)))?;
         let entry = &self.entries[index];
         match action {
             "lock" => mounts.change(entry, true)?,
@@ -187,7 +199,11 @@ impl<'a> Registry<'a> {
                 self.entries.remove(index);
                 self.save()?;
             }
-            _ => return Err(Error::other("unknown folder action")),
+            _ => {
+                return Err(Error::other(ShisaError::from_code(
+                    ErrorCode::FolderUnknownAction,
+                )));
+            }
         }
         Ok(Vec::new())
     }

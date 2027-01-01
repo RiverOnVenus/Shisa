@@ -1,5 +1,6 @@
 use futures_channel::oneshot;
-use shisa_core::dbus::LockReport;
+use shisa_core::dbus::WindowLockReport;
+use shisa_core::error::{ErrorCode, ShisaError, ShisaResult};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -7,9 +8,9 @@ use std::thread;
 
 pub(super) enum Action {
     LockAll,
-    LockAllWithReply(oneshot::Sender<Result<LockReport, String>>),
+    LockAllWithReply(oneshot::Sender<ShisaResult<WindowLockReport>>),
     /// A caller needs the report for this check, not only the notification.
-    VerifyLockReport(oneshot::Sender<LockReport>),
+    VerifyLockReport(oneshot::Sender<WindowLockReport>),
     Unlock(RestoreRequest),
     /// The last window of a protected app closed. The agent drops its window
     /// permission while keeping its ticket.
@@ -59,7 +60,7 @@ impl ActionSender {
         Self { tx, queued, limit }
     }
 
-    pub(super) fn queue_restore(&self, app: String) -> Result<(), &'static str> {
+    pub(super) fn queue_restore(&self, app: String) -> ShisaResult<()> {
         let generation = {
             let mut queue = self.queued.lock().unwrap();
             if !queue.restores.insert(app.clone()) {
@@ -74,14 +75,16 @@ impl ActionSender {
         }))
     }
 
-    pub(super) fn send(&self, action: Action) -> Result<(), &'static str> {
+    pub(super) fn send(&self, action: Action) -> ShisaResult<()> {
         // The check and the claim happen under one lock, so an untrusted
         // flood cannot race past its limit and take a reserved slot. The
         // channel's own bound is the hard cap.
         {
             let mut queued = self.queued.lock().unwrap();
             if queued.pending >= self.limit {
-                return Err("too many pending window actions");
+                return Err(ShisaError::from_code(
+                    ErrorCode::TooManyPendingWindowActions,
+                ));
             }
             queued.pending += 1;
         }
@@ -89,11 +92,16 @@ impl ActionSender {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.queued.lock().unwrap().pending -= 1;
-                Err("too many pending window actions")
+                Err(ShisaError::from_code(
+                    ErrorCode::TooManyPendingWindowActions,
+                ))
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.queued.lock().unwrap().pending -= 1;
-                Err("window action loop stopped")
+                Err(ShisaError::new(
+                    ErrorCode::WorkerFailed,
+                    "window action loop stopped",
+                ))
             }
         }
     }

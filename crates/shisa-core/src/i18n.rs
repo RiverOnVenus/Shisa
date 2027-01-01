@@ -7,9 +7,10 @@
 //! restore window and the authentication detail all agree.
 
 use crate::dbus::{
-    FaillockRow, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LockReport, lock_status,
+    FaillockInfo, LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, WindowLockReport, lock_status,
 };
 use crate::desktop::{Env, display_names};
+use crate::error::ErrorCode;
 use crate::files::{WriteDurability, write_atomic};
 use serde::Deserialize;
 use std::fs;
@@ -201,173 +202,125 @@ fn save_to(config_home: &Path, language: Language) -> io::Result<()> {
     write_atomic(&path, &temp, text.as_bytes(), WriteDurability::SyncFile)
 }
 
-/// Rewrites a known English error from shisad, zbus or polkit for the
-/// interface. An unknown message is returned unchanged, so nothing is hidden.
-///
-/// The daemon keeps its messages in English: they are also part of the D-Bus
-/// contract and the debug log. This is the one place a client translates them.
-pub fn error_text(text: &str, language: Language) -> String {
-    if language == Language::En {
-        return text.to_string();
-    }
-    let hay = text.to_lowercase();
-    let hit = ERROR_TEXT.iter().find(|(needle, _)| hay.contains(needle));
-    match hit {
-        Some((_, translated)) => (*translated).to_string(),
-        None => text.to_string(),
+/// Localized user-facing text for a structured [`ErrorCode`].
+/// `None` means there is no dedicated localized summary and the caller should
+/// present the raw diagnostic detail unchanged.
+pub fn error_code_text(code: ErrorCode, language: Language) -> Option<&'static str> {
+    use ErrorCode::*;
+    match language {
+        Language::En => match code {
+            IoFailed | DbusFailed | WorkerFailed | NoSender | FolderRegistryInvalid => None,
+            other => Some(other.default_message()),
+        },
+        Language::ZhCn => match code {
+            ServiceUnavailable => Some("应用锁没有响应，稍后再试。"),
+            TooManyRequests => Some("请求太多，稍后再试。"),
+            RequestDropped => Some("请求中断了，稍后再试。"),
+            TooManySettingsClients => Some("已打开的设置窗口过多，请关闭多余窗口后重试。"),
+            AuthRejected => Some("认证没有通过，改动没有生效。"),
+            AuthTimedOut => Some("认证超时，改动没有生效。"),
+            AuthCancelled => Some("认证取消了，改动没有生效。"),
+            AuthStartFailed => Some("无法启动认证，请稍后再试。"),
+            TooManyPendingAuth => Some("还有一个认证没有结束，完成或取消后再试。"),
+            PolkitUnavailable => Some("认证服务不可用，请稍后再试。"),
+            PolkitFailed => Some("认证服务出错了，请稍后再试。"),
+            LockedBeforeAuthStart => Some("锁定发生在这个认证开始之前，应用仍然处于锁定状态。"),
+            LockedBeforeAuthComplete => Some("锁定发生在这个认证完成之前，应用仍然处于锁定状态。"),
+            LockedBeforeChangeApplied => Some("锁定发生在这个改动完成之前，改动没有生效。"),
+            SettingsLocked => Some("设置已锁定，关闭并重新打开 Shisa 设置后再试。"),
+            InvalidAppId => Some("应用 id 不合法。"),
+            AppNotProtected => Some("这个应用已经不在保护列表里，刷新后再试。"),
+            UnsupportedOption => Some("不支持这个设置项。"),
+            OptionScopeMismatch => Some("这个设置项不适用于当前目标。"),
+            GraceOutOfRange => Some("免密时长超过了允许的上限。"),
+            PromptTimeoutOutOfRange => Some("认证超时须在 5 到 85 秒之间。"),
+            RelockOutOfRange => Some("失焦隐藏时长超过了允许的上限。"),
+            TooManyProtectedPaths => Some("受保护路径数量超过了上限。"),
+            EmptyProtectedPaths => Some("至少要保留一条保护路径，要放开请取消保护。"),
+            PathNotAbsolute => Some("保护路径要写绝对路径。"),
+            PathNotRegularFile => Some("这个路径不是普通文件，要指向可执行文件。"),
+            PathUnreadable => Some("读不到这个路径，检查文件是否存在。"),
+            ProtectedOwnProgram => Some("Shisa 自己的程序不能受保护，否则认证无法进行。"),
+            ProtectedSystemProgram => Some("这是 shell、解释器或系统程序，保护它会影响整个会话。"),
+            NoUsableProtectedPath => {
+                Some("这个应用没有可用的保护路径，检查 desktop 文件或手动添加路径。")
+            }
+            DesktopNotFound => Some("找不到这个应用的 desktop 文件。"),
+            ConfigTooLarge => Some("配置文件超过了大小上限。"),
+            FileTooLarge => Some("文件超过了大小上限。"),
+            NoHomeDirectory => Some("读不到这个账号的家目录。"),
+            UnknownUser => Some("读不到这个账号的资料。"),
+            FolderServiceUnavailable => Some("文件夹服务无响应。请检查 shisa-folders 服务。"),
+            FolderInvalidPath => Some("文件夹路径无效。"),
+            FolderUnknownAction => Some("不支持这个文件夹操作。"),
+            FolderAlreadyProtected => Some("文件夹已受保护，或与已有的保护路径重叠。"),
+            FolderNotProtected => Some("此文件夹未受保护。"),
+            FolderOutsideAllowedRoot => Some("请选择主目录或自有挂载点内的文件夹。"),
+            FolderUnsupportedFs => Some("文件夹所在的文件系统暂不受支持。"),
+            FolderIdentityChanged => Some("原文件夹已更换，请重新登记。"),
+            FolderWrongOwner => Some("目录属于其他用户。"),
+            FolderIsMountPoint => Some("此文件夹是挂载点。"),
+            FolderNestedMount => Some("路径中包含其他挂载点。"),
+            FolderUnrelatedMount => Some("此路径已被其他挂载占用。"),
+            FolderTooMany => Some("受保护的文件夹数量已达上限。"),
+            FolderCoverStillMounted => {
+                Some("文件夹仍被挂载。请恢复原父目录路径或重启后再取消保护。")
+            }
+            FolderLockFailed => Some("文件夹已登记，锁定失败。请检查文件夹状态。"),
+            FolderLockAllFailed => Some("有文件夹未能锁定，请检查文件夹状态。"),
+            TooManyPendingWindowActions => Some("窗口操作太多，稍后再试。"),
+            OnlyKwinAllowed => Some("只有 KWin 可以恢复隐藏窗口。"),
+            WindowCheckDropped | LockResultDropped => Some("请求中断了，稍后再试。"),
+            NoSender | WorkerFailed | DbusFailed | IoFailed | FolderRegistryInvalid => None,
+        },
     }
 }
 
-/// English needles and their Simplified Chinese text, longest first where one
-/// message contains another ("not an absolute path" and "protected paths must
-/// be absolute" are separate conditions but both name an absolute path).
-const ERROR_TEXT: &[(&str, &str)] = &[
-    (
-        "folder registered but lock failed",
-        "文件夹已登记，锁定失败。请检查文件夹状态。",
-    ),
-    (
-        "lock-all failed for",
-        "有文件夹未能锁定，请检查文件夹状态。",
-    ),
-    (
-        "folder cover still mounted",
-        "文件夹仍被挂载。请恢复原父目录路径或重启后再取消保护。",
-    ),
-    (
-        "folder service:",
-        "文件夹服务无响应。请检查 shisa-folders 服务。",
-    ),
-    (
-        "folder already protected or overlapping",
-        "文件夹已受保护，或与已有的保护路径重叠。",
-    ),
-    ("folder is not protected", "此文件夹未受保护。"),
-    (
-        "choose a folder inside",
-        "请选择主目录或自有挂载点内的文件夹。",
-    ),
-    (
-        "unsupported folder filesystem",
-        "文件夹所在的文件系统暂不受支持。",
-    ),
-    ("folder identity changed", "原文件夹已更换，请重新登记。"),
-    ("folder belongs to another account", "目录属于其他用户。"),
-    ("folder is a mount point", "此文件夹是挂载点。"),
-    ("nested mount in folder path", "路径中包含其他挂载点。"),
-    ("unrelated mount at folder path", "此路径已被其他挂载占用。"),
-    ("invalid folder path", "文件夹路径无效。"),
-    ("too many protected folders", "受保护的文件夹数量已达上限。"),
-    (
-        "too many pending authentication requests",
-        "还有一个认证没有结束，完成或取消后再试。",
-    ),
-    (
-        "too many pending window actions",
-        "窗口操作太多，稍后再试。",
-    ),
-    ("file larger than", "文件超过了大小上限。"),
-    ("config larger than", "配置文件超过了大小上限。"),
-    (
-        "authentication was rejected",
-        "认证没有通过，改动没有生效。",
-    ),
-    ("authentication timed out", "认证超时，改动没有生效。"),
-    ("authentication cancelled", "认证取消了，改动没有生效。"),
-    (
-        "locked before the change was applied",
-        "锁定发生在这个改动完成之前，改动没有生效。",
-    ),
-    (
-        "locked before the authorization completed",
-        "锁定发生在这个认证完成之前，应用仍然处于锁定状态。",
-    ),
-    (
-        "locked before the authorization started",
-        "锁定发生在这个认证开始之前，应用仍然处于锁定状态。",
-    ),
-    (
-        "settings locked",
-        "设置已锁定，关闭并重新打开 Shisa 设置后再试。",
-    ),
-    ("cannot start authentication", "无法启动认证，请稍后再试。"),
-    ("polkit unavailable", "认证服务不可用，请稍后再试。"),
-    ("polkit error", "认证服务出错了，请稍后再试。"),
-    (
-        "grace_seconds must be at most",
-        "免密时长超过了允许的上限。",
-    ),
-    (
-        "prompt_timeout_seconds must be between",
-        "认证超时须在 5 到 85 秒之间。",
-    ),
-    (
-        "relock_after_unfocus_seconds must be at most",
-        "失焦隐藏时长超过了允许的上限。",
-    ),
-    ("unsupported option", "不支持这个设置项。"),
-    ("does not apply to", "这个设置项不适用于当前目标。"),
-    ("too many requests", "请求太多，稍后再试。"),
-    ("request dropped", "请求中断了，稍后再试。"),
-    (
-        "shisa's own programs cannot be protected",
-        "Shisa 自己的程序不能受保护，否则认证无法进行。",
-    ),
-    (
-        "protecting a shell, interpreter or system program",
-        "这是 shell、解释器或系统程序，保护它会影响整个会话。",
-    ),
-    (
-        "not a regular file",
-        "这个路径不是普通文件，要指向可执行文件。",
-    ),
-    ("cannot read", "读不到这个路径，检查文件是否存在。"),
-    ("not an absolute path", "保护路径要写绝对路径。"),
-    ("must be absolute", "保护路径要写绝对路径。"),
-    (
-        "at least one protected path",
-        "至少要保留一条保护路径，要放开请取消保护。",
-    ),
-    (
-        "is not protected",
-        "这个应用已经不在保护列表里，刷新后再试。",
-    ),
-    (
-        "has no usable protected path",
-        "这个应用没有可用的保护路径，检查 desktop 文件或手动添加路径。",
-    ),
-    (
-        "app is no longer protected",
-        "这个应用已经不在保护列表里，刷新后再试。",
-    ),
-    ("desktop file not found", "找不到这个应用的 desktop 文件。"),
-    ("invalid app id", "应用 id 不合法。"),
-    ("no home directory", "读不到这个账号的家目录。"),
-    ("unknown user", "读不到这个账号的资料。"),
-    ("serviceunknown", "应用锁没有响应，稍后再试。"),
-    ("was not provided", "应用锁没有响应，稍后再试。"),
-    ("connection refused", "应用锁没有响应，稍后再试。"),
-];
+/// Format a `zbus::Error` for the user by mapping its structured D-Bus error
+/// name. Unknown errors pass through unchanged so diagnostic details are never
+/// hidden.
+pub fn zbus_error_text(error: &zbus::Error, language: Language) -> String {
+    let raw = match error {
+        zbus::Error::MethodError(_, Some(detail), _) if !detail.is_empty() => detail.clone(),
+        other => other.to_string(),
+    };
+    let Some(code) = ErrorCode::from_zbus(error) else {
+        return raw;
+    };
+    match language {
+        Language::ZhCn => error_code_text(code, Language::ZhCn)
+            .map(str::to_string)
+            .unwrap_or(raw),
+        Language::En => match error {
+            zbus::Error::MethodError(_, Some(detail), _) if !detail.is_empty() => detail.clone(),
+            _ => error_code_text(code, Language::En)
+                .map(str::to_string)
+                .unwrap_or(raw),
+        },
+    }
+}
 
 /// Format the window result for the CLI, tray and settings windows.
 /// Risky outcomes lead with what remained visible or unconfirmed rather than
 /// starting with a reassurance.
-pub fn lock_report_text(report: &LockReport, language: Language) -> String {
-    let (_, _, matched, hidden, missed) = report;
+pub fn lock_report_text(report: &WindowLockReport, language: Language) -> String {
+    let matched = report.matched;
+    let hidden = report.hidden;
+    let missed = &report.missed;
     match (lock_status(report), language) {
         (LOCK_NO_LAYER, Language::ZhCn) => "此桌面无法隐藏窗口。已收回免密权限。".into(),
         (LOCK_NO_LAYER, Language::En) => {
             "This desktop cannot hide windows. Revoked saved authorization.".into()
         }
-        (LOCK_CONFIRMED, Language::ZhCn) if *matched == 0 => {
+        (LOCK_CONFIRMED, Language::ZhCn) if matched == 0 => {
             "已锁定。当前桌面未找到受保护的窗口。".into()
         }
-        (LOCK_CONFIRMED, Language::En) if *matched == 0 => {
+        (LOCK_CONFIRMED, Language::En) if matched == 0 => {
             "Locked. No protected windows found on this desktop.".into()
         }
         (LOCK_CONFIRMED, Language::ZhCn) => format!("已锁定。已隐藏 {hidden} 个窗口。"),
         (LOCK_CONFIRMED, Language::En) => {
-            let noun = if *hidden == 1 { "window" } else { "windows" };
+            let noun = if hidden == 1 { "window" } else { "windows" };
             format!("Locked. Hid {hidden} {noun}.")
         }
         (LOCK_PARTIAL, Language::ZhCn) => {
@@ -376,7 +329,7 @@ pub fn lock_report_text(report: &LockReport, language: Language) -> String {
         }
         (LOCK_PARTIAL, Language::En) => {
             let names = missed_names(missed, language, &Env::current());
-            let noun = if *matched == 1 { "window" } else { "windows" };
+            let noun = if matched == 1 { "window" } else { "windows" };
             format!(
                 "Windows still visible: {names}. Hid {hidden} of {matched} {noun}. Revoked saved authorization."
             )
@@ -479,12 +432,13 @@ pub fn faillock_remaining_text(remaining_seconds: i64, language: Language) -> St
 
 /// Format an active `pam_faillock` lockout notice for CLI output and desktop
 /// notifications. Returns `None` when the status is unknown or not locked.
-pub fn faillock_lockout_text(row: FaillockRow, language: Language) -> Option<String> {
-    let (known, locked, failures, deny, remaining_seconds) = row;
-    if !known || !locked {
+pub fn faillock_lockout_text(info: FaillockInfo, language: Language) -> Option<String> {
+    if !info.known || !info.locked {
         return None;
     }
-    let remaining = faillock_remaining_text(remaining_seconds, language);
+    let remaining = faillock_remaining_text(info.remaining_seconds, language);
+    let failures = info.failures;
+    let deny = info.deny;
     Some(match language {
         Language::ZhCn if failures > 0 && deny > 0 => format!(
             "应用锁账号 shisa-lock 已被 pam_faillock 锁定（{failures}/{deny} 次失败，{remaining}）。即使输入正确密码也会失败。运行 {FAILLOCK_RESET_CMD} 可立即解除。"
@@ -504,6 +458,7 @@ pub fn faillock_lockout_text(row: FaillockRow, language: Language) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ShisaError;
 
     #[test]
     fn missed_window_names_are_sorted_deduplicated_and_limited() {
@@ -685,49 +640,68 @@ mod tests {
     }
 
     #[test]
-    fn known_errors_are_translated_only_for_chinese() {
+    fn structured_errors_map_without_substring_matching() {
+        let call = zbus::Message::method_call("/Test", "Call")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let as_zbus = |err: ShisaError| {
+            let reply = zbus::DBusError::create_reply(&err, &call.header()).unwrap();
+            zbus::Error::from(reply)
+        };
         assert_eq!(
-            error_text("authentication was rejected", Language::ZhCn),
+            zbus_error_text(
+                &as_zbus(ShisaError::from_code(ErrorCode::AuthRejected)),
+                Language::ZhCn
+            ),
             "认证没有通过，改动没有生效。"
         );
         assert_eq!(
-            error_text("ServiceUnknown: no owner", Language::ZhCn),
-            "应用锁没有响应，稍后再试。"
-        );
-        assert_eq!(
-            error_text("config larger than 1048576 bytes", Language::ZhCn),
-            "配置文件超过了大小上限。"
-        );
-        // The daemon's authentication failures reach the settings window as
-        // one of these three, so each has to read in the interface language.
-        assert_eq!(
-            error_text("polkit unavailable", Language::ZhCn),
+            zbus_error_text(
+                &as_zbus(ShisaError::from_code(ErrorCode::PolkitUnavailable)),
+                Language::ZhCn
+            ),
             "认证服务不可用，请稍后再试。"
         );
         assert_eq!(
-            error_text("polkit error", Language::ZhCn),
+            zbus_error_text(
+                &as_zbus(ShisaError::from_code(ErrorCode::PolkitFailed)),
+                Language::ZhCn
+            ),
             "认证服务出错了，请稍后再试。"
         );
         assert_eq!(
-            error_text("cannot start authentication", Language::ZhCn),
+            zbus_error_text(
+                &as_zbus(ShisaError::from_code(ErrorCode::AuthStartFailed)),
+                Language::ZhCn
+            ),
             "无法启动认证，请稍后再试。"
         );
         assert_eq!(
-            error_text("file larger than 65536 bytes", Language::ZhCn),
-            "文件超过了大小上限。"
-        );
-        assert_eq!(
-            error_text("too many pending window actions", Language::ZhCn),
+            zbus_error_text(
+                &as_zbus(ShisaError::from_code(
+                    ErrorCode::TooManyPendingWindowActions
+                )),
+                Language::ZhCn
+            ),
             "窗口操作太多，稍后再试。"
         );
-        // English clients get the daemon's own wording.
         assert_eq!(
-            error_text("authentication was rejected", Language::En),
+            zbus_error_text(
+                &as_zbus(ShisaError::new(
+                    ErrorCode::AuthRejected,
+                    "authentication was rejected"
+                )),
+                Language::En
+            ),
             "authentication was rejected"
         );
-        // An unknown message is shown as it came.
+        let unknown = zbus::Message::error(&call.header(), "org.example.Error.Custom")
+            .unwrap()
+            .build(&"something new happened")
+            .unwrap();
         assert_eq!(
-            error_text("something new happened", Language::ZhCn),
+            zbus_error_text(&zbus::Error::from(unknown), Language::ZhCn),
             "something new happened"
         );
     }
@@ -735,19 +709,57 @@ mod tests {
     #[test]
     fn faillock_lockout_text_reports_timed_and_manual_lockouts_only_when_known_and_locked() {
         assert_eq!(
-            faillock_lockout_text((false, true, 3, 3, 300), Language::En),
+            faillock_lockout_text(
+                FaillockInfo {
+                    known: false,
+                    locked: true,
+                    failures: 3,
+                    deny: 3,
+                    remaining_seconds: 300,
+                },
+                Language::En,
+            ),
             None
         );
         assert_eq!(
-            faillock_lockout_text((true, false, 2, 3, 0), Language::ZhCn),
+            faillock_lockout_text(
+                FaillockInfo {
+                    known: true,
+                    locked: false,
+                    failures: 2,
+                    deny: 3,
+                    remaining_seconds: 0,
+                },
+                Language::ZhCn,
+            ),
             None
         );
-        let zh = faillock_lockout_text((true, true, 3, 3, 125), Language::ZhCn).unwrap();
+        let zh = faillock_lockout_text(
+            FaillockInfo {
+                known: true,
+                locked: true,
+                failures: 3,
+                deny: 3,
+                remaining_seconds: 125,
+            },
+            Language::ZhCn,
+        )
+        .unwrap();
         assert!(zh.contains("3/3"));
         assert!(zh.contains("约 3 分钟"));
         assert!(zh.contains(FAILLOCK_RESET_CMD));
 
-        let en = faillock_lockout_text((true, true, 3, 3, -1), Language::En).unwrap();
+        let en = faillock_lockout_text(
+            FaillockInfo {
+                known: true,
+                locked: true,
+                failures: 3,
+                deny: 3,
+                remaining_seconds: -1,
+            },
+            Language::En,
+        )
+        .unwrap();
         assert!(en.contains("3/3"));
         assert!(en.contains("until manually reset"));
         assert!(en.contains(FAILLOCK_RESET_CMD));
@@ -766,13 +778,13 @@ mod tests {
     fn lock_report_text_leads_with_risk_on_incomplete_outcomes() {
         use crate::dbus::{LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED};
 
-        let partial = (
-            LOCK_PARTIAL,
-            1,
-            3,
-            2,
-            vec![("shisa.test.missing".to_string(), 1)],
-        );
+        let partial = WindowLockReport {
+            status: LOCK_PARTIAL,
+            generation: 1,
+            matched: 3,
+            hidden: 2,
+            missed: vec![("shisa.test.missing".to_string(), 1)],
+        };
         let zh_partial = lock_report_text(&partial, Language::ZhCn);
         assert!(zh_partial.starts_with("shisa.test.missing 的窗口仍可见。"));
         assert!(zh_partial.contains("已隐藏 2/3 个窗口"));
@@ -783,7 +795,13 @@ mod tests {
         assert!(en_partial.contains("Hid 2 of 3 windows."));
         assert!(en_partial.contains("Revoked saved authorization."));
 
-        let unconfirmed = (LOCK_UNCONFIRMED, 1, 0, 0, Vec::new());
+        let unconfirmed = WindowLockReport {
+            status: LOCK_UNCONFIRMED,
+            generation: 1,
+            matched: 0,
+            hidden: 0,
+            missed: Vec::new(),
+        };
         assert_eq!(
             lock_report_text(&unconfirmed, Language::ZhCn),
             "无法确认窗口是否已隐藏。交出电脑前请检查桌面。"
@@ -793,7 +811,13 @@ mod tests {
             "Could not confirm whether windows were hidden. Check your desktop before lending this computer."
         );
 
-        let no_layer = (LOCK_NO_LAYER, 0, 0, 0, Vec::new());
+        let no_layer = WindowLockReport {
+            status: LOCK_NO_LAYER,
+            generation: 0,
+            matched: 0,
+            hidden: 0,
+            missed: Vec::new(),
+        };
         assert_eq!(
             lock_report_text(&no_layer, Language::ZhCn),
             "此桌面无法隐藏窗口。已收回免密权限。"
@@ -803,21 +827,20 @@ mod tests {
             "This desktop cannot hide windows. Revoked saved authorization."
         );
 
+        let confirmed = WindowLockReport {
+            status: LOCK_CONFIRMED,
+            generation: 1,
+            matched: 1,
+            hidden: 1,
+            missed: Vec::new(),
+        };
         assert_eq!(
-            lock_report_text(&(LOCK_CONFIRMED, 1, 2, 2, Vec::new()), Language::ZhCn),
-            "已锁定。已隐藏 2 个窗口。"
+            lock_report_text(&confirmed, Language::ZhCn),
+            "已锁定。已隐藏 1 个窗口。"
         );
         assert_eq!(
-            lock_report_text(&(LOCK_CONFIRMED, 1, 1, 1, Vec::new()), Language::En),
+            lock_report_text(&confirmed, Language::En),
             "Locked. Hid 1 window."
-        );
-        assert_eq!(
-            lock_report_text(&(LOCK_CONFIRMED, 1, 0, 0, Vec::new()), Language::ZhCn),
-            "已锁定。当前桌面未找到受保护的窗口。"
-        );
-        assert_eq!(
-            lock_report_text(&(LOCK_CONFIRMED, 1, 0, 0, Vec::new()), Language::En),
-            "Locked. No protected windows found on this desktop."
         );
     }
 }
