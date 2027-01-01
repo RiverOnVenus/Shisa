@@ -119,9 +119,10 @@ Other UI-facing paths measured on the same day:
   one notification per batch instead of one task and one notification per
   row. Cold lookup cost is unchanged (~306 µs per unique icon over 112 icons);
   the thread burst and repeated repaints are gone.
-- The extensions status card reads from the resident agent over the session
-  bus and falls back to the CLI when the agent is absent, avoiding two process
-  spawns (about 0.4 ms each) on focus and poll.
+- The extensions status card reads `FileChangesStatus` from the resident agent
+  over the session bus and falls back to in-process `shisa-core` readers when
+  the agent is absent, avoiding process spawns (about 0.4 ms each) on focus
+  and poll.
 - The ten-second poll, the activity view, and the extensions card skip
   repaints when their data did not change.
 

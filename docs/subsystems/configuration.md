@@ -146,7 +146,7 @@ the settings app until it restarts.
 
 ## Session D-Bus
 
-[`WindowService`](../../crates/shisa-agent/src/window.rs) defines the
+[`WindowService`](../../crates/shisa-agent/src/window/service.rs) defines the
 agent's service. Window reports, journal writes, and activation restores
 from the script are accepted only from the current KWin bus owner. A
 restore acknowledgment means the request is queued or already pending.

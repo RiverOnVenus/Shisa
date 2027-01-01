@@ -685,6 +685,161 @@ proptest! {
             revs = revocations(&state);
         }
     }
+
+    // TK-2, TK-9, LK-8: an until-lock ticket survives time advance and prune,
+    // obeys clear_on_lock on screen lock, drops on grace reload while keeping
+    // the window allowance, and clears on a manual lock.
+    #[test]
+    fn until_lock_ticket_survives_advance_and_prune_until_locked_or_reloaded(
+        offset_secs in 0u64..=MAX_GRACE,
+        clear_on_lock in any::<bool>(),
+        replacement_grace in prop_oneof![Just(0u64), 1u64..=3600],
+    ) {
+        let t0 = Instant::now();
+        let mut app = app_policy(APP, Duration::ZERO, &[APP_FILE], false);
+        app.grace = Grace::UntilLock;
+        let mut state = State::default();
+        state.set_policy(Policy {
+            users: HashMap::from([(UID, user_policy(clear_on_lock, vec![app]))]),
+        });
+
+        prop_assert_eq!(state.grant(UID, APP, t0).map(|g| g.grace), Some(Grace::UntilLock));
+        let later = t0 + Duration::from_secs(offset_secs);
+        let mut procs = FakeProcs::default();
+        procs.add(200, 1, UID);
+        prop_assert!(state.prune(&procs, later).is_empty());
+        prop_assert!(state.has_ticket(UID, APP, later));
+        prop_assert_eq!(state.decide(&procs, APP_FILE, 200, later).why, Why::Ticket);
+
+        let cleared = state.screen_locked(UID);
+        if clear_on_lock {
+            prop_assert_eq!(cleared, vec![APP.to_string()]);
+            prop_assert!(!state.has_ticket(UID, APP, later));
+            prop_assert!(!state.is_window_allowed(UID, APP));
+            prop_assert!(state.grant(UID, APP, later).is_some());
+        } else {
+            prop_assert!(cleared.is_empty());
+            prop_assert!(state.has_ticket(UID, APP, later));
+            prop_assert!(state.is_window_allowed(UID, APP));
+        }
+
+        // Changing effective grace drops the ticket but keeps window allowance (LK-8).
+        let mut next_policy = state.policy().clone();
+        next_policy.users.get_mut(&UID).expect("test user").apps[0].grace =
+            Grace::Timed(Duration::from_secs(replacement_grace));
+        prop_assert_eq!(state.install_policy(next_policy), vec![(UID, APP.to_string())]);
+        prop_assert!(!state.has_ticket(UID, APP, later));
+        prop_assert!(state.is_window_allowed(UID, APP));
+
+        // Restoring UntilLock and manually locking clears ticket and window.
+        let mut until_policy = state.policy().clone();
+        until_policy.users.get_mut(&UID).expect("test user").apps[0].grace = Grace::UntilLock;
+        state.set_policy(until_policy);
+        prop_assert!(state.grant(UID, APP, later).is_some());
+        prop_assert_eq!(state.clear_tickets(UID), vec![APP.to_string()]);
+        prop_assert!(!state.has_ticket(UID, APP, later));
+        prop_assert!(!state.is_window_allowed(UID, APP));
+    }
+
+    // TK-13, WA-1: unlock_all_on_auth grants tickets to same-user non-zero
+    // siblings only, skips zero-grace siblings, leaves sibling windows closed,
+    // and never crosses users.
+    #[test]
+    fn unlock_all_on_auth_grants_only_non_zero_siblings_without_opening_windows(
+        unlock_all in any::<bool>(),
+        held_exec in any::<bool>(),
+        target in 0usize..4,
+        kinds in prop::array::uniform4(0u8..3),
+    ) {
+        let to_grace = |kind: u8| match kind {
+            0 => Grace::Timed(Duration::ZERO),
+            1 => Grace::Timed(Duration::from_secs(30)),
+            _ => Grace::UntilLock,
+        };
+        let apps: Vec<AppPolicy> = (0..4)
+            .map(|index| {
+                let mut entry = app_policy(
+                    &format!("app{index}"),
+                    Duration::ZERO,
+                    &[FileId {
+                        dev: 9,
+                        ino: 100 + index as u64,
+                    }],
+                    false,
+                );
+                entry.grace = to_grace(kinds[index]);
+                entry
+            })
+            .collect();
+        let mut user = user_policy(true, apps);
+        user.unlock_all_on_auth = unlock_all;
+
+        let mut other_app = app_policy(
+            "other0",
+            Duration::ZERO,
+            &[FileId { dev: 9, ino: 200 }],
+            false,
+        );
+        other_app.grace = Grace::UntilLock;
+        let other_user = user_policy(true, vec![other_app]);
+
+        let mut state = State::default();
+        state.set_policy(Policy {
+            users: HashMap::from([(UID, user), (OTHER_UID, other_user)]),
+        });
+
+        let t0 = Instant::now();
+        let target_id = format!("app{target}");
+        let grant = if held_exec {
+            state.grant_for_held_exec(UID, &target_id, t0)
+        } else {
+            state.grant(UID, &target_id, t0)
+        }
+        .expect("target app is protected");
+
+        let target_grace = to_grace(kinds[target]);
+        prop_assert_eq!(grant.grace, target_grace);
+        prop_assert!(state.is_window_allowed(UID, &target_id));
+        match target_grace {
+            Grace::Timed(d) if d.is_zero() => {
+                prop_assert_eq!(state.has_ticket(UID, &target_id, t0), !held_exec);
+            }
+            Grace::Timed(_) => {
+                prop_assert!(state.has_ticket(UID, &target_id, t0 + Duration::from_secs(29)));
+                prop_assert!(!state.has_ticket(UID, &target_id, t0 + Duration::from_secs(30)));
+            }
+            Grace::UntilLock => {
+                prop_assert!(state.has_ticket(UID, &target_id, t0 + Duration::from_secs(3600)));
+            }
+        }
+
+        let mut expected_also = Vec::new();
+        for (index, &kind) in kinds.iter().enumerate() {
+            if index == target {
+                continue;
+            }
+            let id = format!("app{index}");
+            let grace = to_grace(kind);
+            prop_assert!(!state.is_window_allowed(UID, &id));
+            if unlock_all && !grace.is_zero() {
+                expected_also.push(id.clone());
+                match grace {
+                    Grace::UntilLock => {
+                        prop_assert!(state.has_ticket(UID, &id, t0 + Duration::from_secs(3600)));
+                    }
+                    Grace::Timed(_) => {
+                        prop_assert!(state.has_ticket(UID, &id, t0 + Duration::from_secs(29)));
+                        prop_assert!(!state.has_ticket(UID, &id, t0 + Duration::from_secs(30)));
+                    }
+                }
+            } else {
+                prop_assert!(!state.has_ticket(UID, &id, t0));
+            }
+        }
+        prop_assert_eq!(grant.also_unlocked, expected_also);
+        prop_assert!(!state.has_ticket(OTHER_UID, "other0", t0));
+        prop_assert!(!state.is_window_allowed(OTHER_UID, "other0"));
+    }
 }
 
 #[test]

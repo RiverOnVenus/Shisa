@@ -4,7 +4,7 @@ The [user guide](../../README.md#folder-protection) covers Settings, Dolphin and
 
 ## Registration and access
 
-The [manager](../../crates/shisad/src/bus.rs) derives the UID from the system bus. `Folder(action, path)` accepts four operations for that account.
+The [manager](../../crates/shisad/src/bus/iface.rs) derives the UID from the system bus. `Folder(action, path)` accepts four operations for that account.
 
 | Operation   | Authorization    | Effect                                                            |
 | ----------- | ---------------- | ----------------------------------------------------------------- |
