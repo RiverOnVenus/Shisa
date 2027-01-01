@@ -3,7 +3,11 @@
 //! authentication requests to the registered agent.
 
 use shisa_core::config::MAX_PROTECTED_PATHS;
-use shisa_core::dbus::ManagerProxyBlocking;
+use shisa_core::dbus::{
+    AppConfigSnapshot, AppStatus, GlobalConfigSnapshot, LaunchHistory, LockRefusalReport,
+    ManagerProxyBlocking,
+};
+use shisa_core::error::{ErrorCode, ShisaError};
 use shisad::activity;
 use shisad::bus::{self, Msg};
 use shisad::diag::Diag;
@@ -165,37 +169,45 @@ fn interface_and_settings_changes() {
     let apps = manager.list_apps().unwrap();
     assert_eq!(
         apps,
-        vec![(
-            "app".to_string(),
-            false,
-            vec!["/usr/bin/app".to_string()],
-            vec!["/usr/bin/app".to_string()]
-        )]
+        vec![AppStatus {
+            id: "app".to_string(),
+            unlocked: false,
+            configured_paths: vec!["/usr/bin/app".to_string()],
+            effective_paths: vec!["/usr/bin/app".to_string()],
+        }]
     );
     // The activity page asks for the caller's launches; a fresh daemon has
     // none.
-    assert_eq!(manager.recent_launches().unwrap(), (vec![], 0, 0, 0));
+    assert_eq!(manager.recent_launches().unwrap(), LaunchHistory::default());
     // The diagnostics card reads the daemon's own numbers. The counts are the
     // caller's policy, the config file is the one that policy came from, and
     // the account check only says whether it could read /etc/shadow.
     let diag = manager.diagnostics().unwrap();
-    assert_eq!(diag.0, env!("CARGO_PKG_VERSION"));
-    assert_eq!((diag.2, diag.3), (0, 0));
-    assert_eq!((diag.4, diag.5), (1, 1));
-    assert_eq!(diag.6, "/etc/shisa/users/tester.toml");
-    assert_eq!(diag.8, 0);
+    assert_eq!(diag.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!((diag.reloaded_ms, diag.failed_ms), (0, 0));
+    assert_eq!((diag.apps, diag.marked), (1, 1));
+    assert_eq!(diag.config_path, "/etc/shisa/users/tester.toml");
+    assert_eq!(diag.config_failed_ms, 0);
 
     let wait = Duration::from_secs(60);
     let deadline = activity::after(wait);
     log.record(uid(), 1, "app", 42, activity::ASKED, deadline, 0);
-    let (pending, _, _, _) = manager.recent_launches().unwrap();
-    assert_eq!((pending[0].5, pending[0].6), (deadline, 0));
+    let pending = manager.recent_launches().unwrap().rows;
+    assert_eq!(
+        (pending[0].deadline_ms, pending[0].resolved_ms),
+        (deadline, 0)
+    );
     log.resolve(1, activity::GRANTED);
-    let (resolved, _, _, _) = manager.recent_launches().unwrap();
-    assert_eq!(resolved[0].5, 0);
+    let resolved = manager.recent_launches().unwrap().rows;
+    assert_eq!(resolved[0].deadline_ms, 0);
     let after = wall_clock_seconds();
     let observed_seconds = before.min(after)..=before.max(after);
-    for timestamp in [diag.1, pending[0].1, resolved[0].6, deadline - 60_000] {
+    for timestamp in [
+        diag.started_ms,
+        pending[0].at_ms,
+        resolved[0].resolved_ms,
+        deadline - 60_000,
+    ] {
         assert!(
             observed_seconds.contains(&(timestamp / 1_000)),
             "expected a Unix millisecond timestamp, got {timestamp}"
@@ -204,17 +216,34 @@ fn interface_and_settings_changes() {
 
     manager.lock("app").unwrap();
     manager.lock("").unwrap();
-    assert_eq!(manager.global_config().unwrap(), (300, true, 5));
-    assert!(!manager.grace_until_lock("").unwrap());
-    assert!(!manager.grace_until_lock("app").unwrap());
-    assert!(!manager.unlock_all_on_auth().unwrap());
-    assert!(manager.clear_clipboard_on_lock().unwrap());
-    assert!(!manager.disable_recent_files().unwrap());
+    assert_eq!(
+        manager.get_global_config().unwrap(),
+        GlobalConfigSnapshot {
+            grace_seconds: 300,
+            grace_until_lock: false,
+            clear_on_screen_lock: true,
+            prompt_timeout_seconds: 5,
+            unlock_all_on_auth: false,
+            clear_clipboard_on_lock: true,
+            disable_recent_files: false,
+        }
+    );
+    assert_eq!(
+        manager.get_app_config("app").unwrap(),
+        AppConfigSnapshot {
+            grace_seconds: 300,
+            grace_until_lock: false,
+            autostart: false,
+            protected: true,
+            relock_after_unfocus_seconds: 0,
+            notification_hiding: "off".to_string(),
+        }
+    );
     // Unprivileged tests may not have permission on /run/faillock/shisa-lock,
     // so only require that the method answers and never claims locked when
     // unreadable.
-    let (faillock_known, faillock_locked, _, _, _) = manager.faillock_status().unwrap();
-    assert!(faillock_known || !faillock_locked);
+    let faillock = manager.faillock_status().unwrap();
+    assert!(faillock.known || !faillock.locked);
 
     // A settings change waits until the event loop reports the result.
     let (result_tx, result_rx) = mpsc::channel();
@@ -360,14 +389,16 @@ fn interface_and_settings_changes() {
     let (id, ..) = wait_change(&events);
     tx.send(Msg::ChangeDone {
         id,
-        result: Err("not now".into()),
+        result: Err(ShisaError::new(ErrorCode::AuthRejected, "not now")),
     })
     .unwrap();
-    assert!(
-        result_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .is_err()
+    let refused = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        ErrorCode::from_zbus(&refused),
+        Some(ErrorCode::AuthRejected)
     );
 
     // Unsupported options are refused without reaching the event loop.
@@ -516,26 +547,16 @@ fn window_states_and_relock_seconds_follow_the_policy() {
     let (_events, _tx) = start_daemon(&bus, state);
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
-    assert_eq!(manager.window_states().unwrap(), vec!["app"]);
-    assert_eq!(
-        manager.window_snapshot().unwrap(),
-        (vec!["app".into()], vec!["app".into()])
-    );
-    assert_eq!(
-        manager.relock_seconds().unwrap(),
-        vec![("app".to_string(), 300)]
-    );
+    let snapshot = manager.get_agent_snapshot().unwrap();
+    assert_eq!(snapshot.protected_apps, vec!["app"]);
+    assert_eq!(snapshot.window_allowed, vec!["app"]);
+    assert_eq!(snapshot.relock_seconds, vec![("app".to_string(), 300)]);
     // Locking drops the window allowance, not the relock setting.
     manager.lock("").unwrap();
-    assert!(manager.window_states().unwrap().is_empty());
-    assert_eq!(
-        manager.window_snapshot().unwrap(),
-        (vec!["app".into()], vec![])
-    );
-    assert_eq!(
-        manager.relock_seconds().unwrap(),
-        vec![("app".to_string(), 300)]
-    );
+    let snapshot = manager.get_agent_snapshot().unwrap();
+    assert_eq!(snapshot.protected_apps, vec!["app"]);
+    assert!(snapshot.window_allowed.is_empty());
+    assert_eq!(snapshot.relock_seconds, vec![("app".to_string(), 300)]);
 }
 
 #[test]
@@ -546,7 +567,13 @@ fn notification_hiding_lists_each_mode() {
     let (_events, _tx) = start_daemon(&bus, state.clone());
     let conn = Connection::system().unwrap();
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
-    assert!(manager.notification_hiding().unwrap().is_empty());
+    assert!(
+        manager
+            .get_agent_snapshot()
+            .unwrap()
+            .notification_hiding
+            .is_empty()
+    );
 
     let set = |hide: bool, mute: bool| {
         let mut state = state.lock().unwrap();
@@ -558,27 +585,41 @@ fn notification_hiding_lists_each_mode() {
     };
     set(true, false);
     assert_eq!(
-        manager.notification_hiding().unwrap(),
+        manager.get_agent_snapshot().unwrap().notification_hiding,
         vec![("app".to_string(), false)]
+    );
+    assert_eq!(
+        manager.get_app_config("app").unwrap().notification_hiding,
+        "with_windows"
     );
     set(false, true);
     assert_eq!(
-        manager.notification_hiding().unwrap(),
+        manager.get_agent_snapshot().unwrap().notification_hiding,
         vec![("app".to_string(), true)]
+    );
+    assert_eq!(
+        manager.get_app_config("app").unwrap().notification_hiding,
+        "always"
     );
     set(true, true);
     assert_eq!(
-        manager.notification_hiding().unwrap(),
+        manager.get_agent_snapshot().unwrap().notification_hiding,
         vec![("app".to_string(), true)]
     );
     // The option is a setting, so a lock leaves it in place.
     manager.lock("").unwrap();
     assert_eq!(
-        manager.notification_hiding().unwrap(),
+        manager.get_agent_snapshot().unwrap().notification_hiding,
         vec![("app".to_string(), true)]
     );
     set(false, false);
-    assert!(manager.notification_hiding().unwrap().is_empty());
+    assert!(
+        manager
+            .get_agent_snapshot()
+            .unwrap()
+            .notification_hiding
+            .is_empty()
+    );
 }
 
 #[test]
@@ -631,9 +672,21 @@ fn hide_keeps_the_ticket_and_unhide_requires_it() {
     // Without a ticket, hiding drops the window permission and restoring it
     // has to ask for authentication.
     manager.hide("app").unwrap();
-    assert!(manager.window_states().unwrap().is_empty());
-    assert!(!manager.unhide("app").unwrap().0);
-    assert!(manager.window_states().unwrap().is_empty());
+    assert!(
+        manager
+            .get_agent_snapshot()
+            .unwrap()
+            .window_allowed
+            .is_empty()
+    );
+    assert!(!manager.unhide("app").unwrap().restored);
+    assert!(
+        manager
+            .get_agent_snapshot()
+            .unwrap()
+            .window_allowed
+            .is_empty()
+    );
 
     // A ticket survives the hide, and unhide uses it instead of a prompt.
     state.lock().unwrap().grant(uid(), "app", Instant::now());
@@ -643,16 +696,25 @@ fn hide_keeps_the_ticket_and_unhide_requires_it() {
             .list_apps()
             .unwrap()
             .iter()
-            .any(|row| row.0 == "app" && row.1)
+            .any(|row| row.id == "app" && row.unlocked)
     );
-    assert!(manager.unhide("app").unwrap().0);
-    assert_eq!(manager.window_states().unwrap(), vec!["app"]);
+    assert!(manager.unhide("app").unwrap().restored);
+    assert_eq!(
+        manager.get_agent_snapshot().unwrap().window_allowed,
+        vec!["app"]
+    );
 
     // A manual lock still drops the ticket, so unhide cannot bypass it.
     manager.hide("app").unwrap();
     manager.lock("app").unwrap();
-    assert!(!manager.unhide("app").unwrap().0);
-    assert!(manager.window_states().unwrap().is_empty());
+    assert!(!manager.unhide("app").unwrap().restored);
+    assert!(
+        manager
+            .get_agent_snapshot()
+            .unwrap()
+            .window_allowed
+            .is_empty()
+    );
 
     // Only Lock addresses every app.
     assert!(manager.hide("").is_err());
@@ -673,21 +735,29 @@ fn a_restore_pinned_before_a_lock_cannot_register_after_it() {
     // A restore reads its generations with the ticket check and is then held
     // up until after a lock. The pinned request must be refused without a
     // prompt, so the lock's revocation cannot be undone.
-    let (restored, seen) = manager.unhide("app").unwrap();
-    assert!(!restored);
+    let seen = manager.unhide("app").unwrap();
+    assert!(!seen.restored);
     manager.lock("").unwrap();
-    assert!(manager.unlock_if_current("app", seen).is_err());
+    let err = manager
+        .unlock_if_current("app", (seen.user_generation, seen.app_generation))
+        .unwrap_err();
+    assert_eq!(
+        ErrorCode::from_zbus(&err),
+        Some(ErrorCode::LockedBeforeAuthStart)
+    );
     assert!(events.drain().is_empty());
 
     // Generations read after the lock are current, so the request registers
     // like a plain unlock.
-    let (restored, current) = manager.unhide("app").unwrap();
-    assert!(!restored);
+    let current = manager.unhide("app").unwrap();
+    assert!(!current.restored);
     let (result_tx, result_rx) = mpsc::channel();
     let caller = conn.clone();
     std::thread::spawn(move || {
         let manager = ManagerProxyBlocking::new(&caller).unwrap();
-        let _ = result_tx.send(manager.unlock_if_current("app", current));
+        let _ = result_tx.send(
+            manager.unlock_if_current("app", (current.user_generation, current.app_generation)),
+        );
     });
     let (id, _, app) = wait_unlock(&events);
     assert_eq!(app, "app");
@@ -744,13 +814,19 @@ fn hide_reports_the_ticket_it_keeps() {
     };
     // The hide removed the window permission, not the ticket it reports.
     assert_eq!(seen, ("app".to_string(), true));
-    assert!(manager.window_states().unwrap().is_empty());
+    assert!(
+        manager
+            .get_agent_snapshot()
+            .unwrap()
+            .window_allowed
+            .is_empty()
+    );
     assert!(
         manager
             .list_apps()
             .unwrap()
             .iter()
-            .any(|row| row.0 == "app" && row.1)
+            .any(|row| row.id == "app" && row.unlocked)
     );
     watcher.join().unwrap();
 }
@@ -862,10 +938,10 @@ fn folder_authentication_cannot_commit_after_a_lock() {
     replies
         .send(Msg::ChangeDone { id, result: Ok(()) })
         .unwrap();
-    let error = pending.join().unwrap().unwrap_err().to_string();
-    assert!(
-        error.contains("locked before the authorization completed"),
-        "{error}"
+    let error = pending.join().unwrap().unwrap_err();
+    assert_eq!(
+        ErrorCode::from_zbus(&error),
+        Some(ErrorCode::LockedBeforeAuthComplete)
     );
 }
 
@@ -992,7 +1068,10 @@ fn a_global_or_screen_lock_ends_registered_settings_windows() {
     let refused = result_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("the change was not refused");
-    assert!(refused.unwrap_err().to_string().contains("settings locked"));
+    assert_eq!(
+        ErrorCode::from_zbus(&refused.unwrap_err()),
+        Some(ErrorCode::SettingsLocked)
+    );
 
     let screen_observer = zbus::blocking::connection::Builder::system()
         .unwrap()
@@ -1007,12 +1086,9 @@ fn a_global_or_screen_lock_ends_registered_settings_windows() {
     // thread cannot extend the window's retained settings authorization.
     let (deferred, messages) = mpsc::channel();
     bus::screen_locked(&state, &settings, &commit, &deferred, &bus.folders(), uid());
-    assert!(
-        manager
-            .set_protected("app", false)
-            .unwrap_err()
-            .to_string()
-            .contains("settings locked")
+    assert_eq!(
+        ErrorCode::from_zbus(&manager.set_protected("app", false).unwrap_err()),
+        Some(ErrorCode::SettingsLocked)
     );
     assert_eq!(manager.settings_generation().unwrap(), generation + 1);
     let (seen_tx, seen_rx) = mpsc::channel();
@@ -1053,17 +1129,38 @@ fn refusals_since_lock_tracks_only_global_locks() {
     let manager = ManagerProxyBlocking::new(&conn).unwrap();
 
     // No global lock has happened yet, and an app-scoped lock does not start one.
-    assert_eq!(manager.refusals_since_lock().unwrap(), (0, 0, vec![]));
+    assert_eq!(
+        manager.refusals_since_lock().unwrap(),
+        LockRefusalReport {
+            generation: 0,
+            count: 0,
+            app_ids: vec![],
+        }
+    );
     log.record(uid(), 1, "app", 10, activity::DENIED, 0, 0);
     manager.lock("app").unwrap();
     log.record(uid(), 2, "app", 11, activity::ASKED, 0, 0);
-    assert_eq!(manager.refusals_since_lock().unwrap(), (0, 0, vec![]));
+    assert_eq!(
+        manager.refusals_since_lock().unwrap(),
+        LockRefusalReport {
+            generation: 0,
+            count: 0,
+            app_ids: vec![],
+        }
+    );
 
     // A global lock starts generation 1; pre-lock prompts revoked after it do
     // not appear as post-lock refusals.
     manager.lock("").unwrap();
     log.resolve(2, activity::REVOKED);
-    assert_eq!(manager.refusals_since_lock().unwrap(), (1, 0, vec![]));
+    assert_eq!(
+        manager.refusals_since_lock().unwrap(),
+        LockRefusalReport {
+            generation: 1,
+            count: 0,
+            app_ids: vec![],
+        }
+    );
 
     log.record(uid(), 3, "wechat", 12, activity::ASKED, 0, 1);
     log.resolve(3, activity::DENIED);
@@ -1073,12 +1170,23 @@ fn refusals_since_lock_tracks_only_global_locks() {
     manager.lock("app").unwrap();
     assert_eq!(
         manager.refusals_since_lock().unwrap(),
-        (1, 2, vec!["wechat".into(), "telegram".into()])
+        LockRefusalReport {
+            generation: 1,
+            count: 2,
+            app_ids: vec!["wechat".into(), "telegram".into()],
+        }
     );
 
     // Another global lock resets the summary for the next lending session.
     manager.lock("").unwrap();
-    assert_eq!(manager.refusals_since_lock().unwrap(), (2, 0, vec![]));
+    assert_eq!(
+        manager.refusals_since_lock().unwrap(),
+        LockRefusalReport {
+            generation: 2,
+            count: 0,
+            app_ids: vec![],
+        }
+    );
 }
 
 #[test]

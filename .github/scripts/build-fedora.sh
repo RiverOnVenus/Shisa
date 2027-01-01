@@ -6,7 +6,7 @@ set -euo pipefail
 dnf install -y --setopt=install_weak_deps=False \
     ca-certificates curl tar gzip \
     dbus dbus-daemon dbus-devel gcc gcc-c++ make pkgconf-pkg-config \
-    libxcb-devel libxkbcommon-devel libxkbcommon-x11-devel \
+    libxkbcommon-devel \
     wayland-devel fontconfig-devel openssl-devel
 
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

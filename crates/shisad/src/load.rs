@@ -7,6 +7,8 @@ use shisa_core::config::{
     App, Autostart, MAX_GRACE, MAX_PROMPT_TIMEOUT, MAX_PROTECTED_PATHS, MAX_RELOCK_SECONDS,
     MIN_PROMPT_TIMEOUT, UserConfig, valid_app_id,
 };
+use shisa_core::desktop::Unsuitable;
+use shisa_core::error::{ErrorCode, ShisaError, ShisaResult};
 use shisa_core::files::{WriteDurability, write_atomic};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -77,21 +79,34 @@ fn read_config_with(
 
 /// The account name comes from NSS and must not reshape the path it is joined
 /// onto. A name that is empty, `.`, `..`, has a slash, or has a NUL is refused.
-fn config_file_name(name: &str) -> Result<String, String> {
+fn config_file_name(name: &str) -> ShisaResult<String> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
-        return Err(format!("invalid account name {name:?}"));
+        return Err(ShisaError::new(
+            ErrorCode::UnknownUser,
+            format!("invalid account name {name:?}"),
+        ));
     }
     Ok(format!("{name}.toml"))
 }
 
 /// Read one user's config for a settings change. A missing file means the
 /// user has none yet, which is not an error here.
-pub fn read_user(dir: &Path, name: &str) -> Result<UserConfig, String> {
+pub fn read_user(dir: &Path, name: &str) -> ShisaResult<UserConfig> {
     let path = dir.join(config_file_name(name)?);
     match read_config(&path) {
-        Ok(text) => UserConfig::parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => UserConfig::parse(&text)
+            .map_err(|e| ShisaError::new(ErrorCode::IoFailed, format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(UserConfig::default()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => {
+            let code = if e.kind() == io::ErrorKind::InvalidData
+                && e.to_string().contains("larger than")
+            {
+                ErrorCode::FileTooLarge
+            } else {
+                ErrorCode::IoFailed
+            };
+            Err(ShisaError::new(code, format!("{}: {e}", path.display())))
+        }
     }
 }
 
@@ -109,8 +124,8 @@ fn write_user_with(
     config: &UserConfig,
     owner: fn(&Path, &fs::Metadata) -> io::Result<()>,
 ) -> io::Result<()> {
-    let file =
-        config_file_name(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let file = config_file_name(name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.detail))?;
     fs::create_dir_all(dir)?;
     // This file is written as root. A directory that is not root's, or that
     // another account can write, would let that account choose what gets
@@ -142,17 +157,24 @@ fn write_user_with(
 /// directory, a missing file or the authentication agent itself would leave
 /// the app listed as protected while nothing was watched, or lock
 /// authentication out.
-fn usable_path(path: &Path) -> Result<(), String> {
+fn usable_path(path: &Path) -> ShisaResult<()> {
     if !path.is_absolute() {
-        return Err("not an absolute path".into());
+        return Err(ShisaError::from_code(ErrorCode::PathNotAbsolute));
     }
     if let Some(why) = shisa_core::desktop::unsuitable(path) {
-        return Err(why.message().into());
+        let code = match why {
+            Unsuitable::OwnProgram => ErrorCode::ProtectedOwnProgram,
+            Unsuitable::SystemProgram => ErrorCode::ProtectedSystemProgram,
+        };
+        return Err(ShisaError::new(code, why.message()));
     }
     match fs::metadata(path) {
         Ok(meta) if meta.is_file() => Ok(()),
-        Ok(_) => Err("not a regular file".into()),
-        Err(e) => Err(format!("cannot read: {e}")),
+        Ok(_) => Err(ShisaError::from_code(ErrorCode::PathNotRegularFile)),
+        Err(e) => Err(ShisaError::new(
+            ErrorCode::PathUnreadable,
+            format!("cannot read: {e}"),
+        )),
     }
 }
 
@@ -234,32 +256,38 @@ fn remark_policy(marker: &dyn Marker, old: &Policy, marks: &mut Marks) -> Policy
 /// Refuse values the daemon would not use as written. Checked when the
 /// request arrives, so the user is not asked for a password first, and again
 /// when the change is applied.
-pub fn check_range(change: &Change) -> Result<(), String> {
+pub fn check_range(change: &Change) -> ShisaResult<()> {
     match change {
-        Change::Grace(seconds) if *seconds > MAX_GRACE => {
-            Err(format!("grace_seconds must be at most {MAX_GRACE}"))
-        }
+        Change::Grace(seconds) if *seconds > MAX_GRACE => Err(ShisaError::new(
+            ErrorCode::GraceOutOfRange,
+            format!("grace_seconds must be at most {MAX_GRACE}"),
+        )),
         Change::PromptTimeout(seconds)
             if !(MIN_PROMPT_TIMEOUT..=MAX_PROMPT_TIMEOUT).contains(seconds) =>
         {
-            Err(format!(
-                "prompt_timeout_seconds must be between {MIN_PROMPT_TIMEOUT} and {MAX_PROMPT_TIMEOUT}"
+            Err(ShisaError::new(
+                ErrorCode::PromptTimeoutOutOfRange,
+                format!(
+                    "prompt_timeout_seconds must be between {MIN_PROMPT_TIMEOUT} and {MAX_PROMPT_TIMEOUT}"
+                ),
             ))
         }
-        Change::Relock(seconds) if *seconds > MAX_RELOCK_SECONDS => Err(format!(
-            "relock_after_unfocus_seconds must be at most {MAX_RELOCK_SECONDS}"
+        Change::Relock(seconds) if *seconds > MAX_RELOCK_SECONDS => Err(ShisaError::new(
+            ErrorCode::RelockOutOfRange,
+            format!("relock_after_unfocus_seconds must be at most {MAX_RELOCK_SECONDS}"),
         )),
         // Cheap checks only: this runs on the bus thread. Whether a path is
         // a markable file is checked on the reload thread, after the
         // authentication.
-        Change::Paths(paths) if paths.len() > MAX_PROTECTED_PATHS => {
-            Err(format!("at most {MAX_PROTECTED_PATHS} protected paths"))
-        }
+        Change::Paths(paths) if paths.len() > MAX_PROTECTED_PATHS => Err(ShisaError::new(
+            ErrorCode::TooManyProtectedPaths,
+            format!("at most {MAX_PROTECTED_PATHS} protected paths"),
+        )),
         Change::Paths(paths) if paths.is_empty() => {
-            Err("keep at least one protected path, or turn off protection instead".into())
+            Err(ShisaError::from_code(ErrorCode::EmptyProtectedPaths))
         }
         Change::Paths(paths) if paths.iter().any(|p| !p.is_absolute()) => {
-            Err("protected paths must be absolute".into())
+            Err(ShisaError::from_code(ErrorCode::PathNotAbsolute))
         }
         _ => Ok(()),
     }
@@ -270,14 +298,15 @@ pub fn apply(
     config: &mut UserConfig,
     app: &str,
     change: &Change,
-    resolve: impl FnOnce(&str) -> Result<Vec<PathBuf>, String>,
-) -> Result<(), String> {
-    fn entry<'a>(config: &'a mut UserConfig, app: &str) -> Result<&'a mut App, String> {
-        config
-            .apps
-            .iter_mut()
-            .find(|a| a.id == app)
-            .ok_or_else(|| format!("{app} is not protected"))
+    resolve: impl FnOnce(&str) -> ShisaResult<Vec<PathBuf>>,
+) -> ShisaResult<()> {
+    fn entry<'a>(config: &'a mut UserConfig, app: &str) -> ShisaResult<&'a mut App> {
+        config.apps.iter_mut().find(|a| a.id == app).ok_or_else(|| {
+            ShisaError::new(
+                ErrorCode::AppNotProtected,
+                format!("{app} is not protected"),
+            )
+        })
     }
     check_range(change)?;
     match change {
@@ -286,15 +315,22 @@ pub fn apply(
                 return Ok(());
             }
             if !valid_app_id(app) {
-                return Err(format!("invalid app id {app:?}"));
+                return Err(ShisaError::new(
+                    ErrorCode::InvalidAppId,
+                    format!("invalid app id {app:?}"),
+                ));
             }
             let paths = resolve(app)?;
             if paths.is_empty() {
-                return Err(format!("{app} has no usable protected path"));
+                return Err(ShisaError::new(
+                    ErrorCode::NoUsableProtectedPath,
+                    format!("{app} has no usable protected path"),
+                ));
             }
             if paths.len() > MAX_PROTECTED_PATHS {
-                return Err(format!(
-                    "{app} has more than {MAX_PROTECTED_PATHS} protected paths"
+                return Err(ShisaError::new(
+                    ErrorCode::TooManyProtectedPaths,
+                    format!("{app} has more than {MAX_PROTECTED_PATHS} protected paths"),
                 ));
             }
             for path in &paths {
@@ -878,7 +914,7 @@ mod tests {
         );
         assert!(
             apply(&mut config, "app", &Change::Protected(true), |_| Err(
-                "boom".into()
+                ShisaError::new(ErrorCode::DesktopNotFound, "boom")
             ))
             .is_err()
         );

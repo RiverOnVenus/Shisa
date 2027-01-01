@@ -125,9 +125,7 @@ overrides:
     depends:
       - polkitd
       - dbus
-      - libxcb1
       - libxkbcommon0
-      - libxkbcommon-x11-0
       - libwayland-client0
       - libfontconfig1
       - libvulkan1
@@ -141,9 +139,7 @@ overrides:
     depends:
       - polkit
       - dbus
-      - libxcb
       - libxkbcommon
-      - libxkbcommon-x11
       - libwayland-client
       - fontconfig
       - vulkan-loader

@@ -9,7 +9,7 @@
 //! Verified against Linux-PAM 1.7.3 on Arch Linux (`pam 1.7.3-1`).
 
 use crate::diag::ADMIN_USER;
-use shisa_core::dbus::FaillockRow;
+use shisa_core::dbus::FaillockInfo;
 use shisa_core::files::{read_small_file, read_small_text};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,14 +75,14 @@ impl FaillockStatus {
         }
     }
 
-    pub const fn into_row(self) -> FaillockRow {
-        (
-            self.known,
-            self.locked,
-            self.failures,
-            self.deny,
-            self.remaining_seconds,
-        )
+    pub const fn into_info(self) -> FaillockInfo {
+        FaillockInfo {
+            known: self.known,
+            locked: self.locked,
+            failures: self.failures,
+            deny: self.deny,
+            remaining_seconds: self.remaining_seconds,
+        }
     }
 }
 

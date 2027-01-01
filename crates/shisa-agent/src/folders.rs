@@ -467,7 +467,7 @@ fn read_locked_folders() -> Result<BTreeSet<String>, String> {
     let rows = manager.list_folders().map_err(|error| error.to_string())?;
     Ok(rows
         .into_iter()
-        .filter_map(|(path, status)| (status == "locked").then_some(path))
+        .filter_map(|row| (row.state == "locked").then_some(row.path))
         .collect())
 }
 

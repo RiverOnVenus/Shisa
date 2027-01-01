@@ -1,6 +1,6 @@
 mod redact;
 
-use shisa_core::dbus::LaunchRow;
+use shisa_core::dbus::LaunchDecision;
 use shisa_core::i18n::Language;
 use std::env;
 use std::fs::{self, OpenOptions, Permissions};
@@ -10,7 +10,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{doctor, shown, text};
+use crate::{doctor, shown_zbus, text};
 use redact::redact_line;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -104,7 +104,7 @@ fn collect(language: Language) -> String {
     let daemon = findings
         .daemon
         .as_ref()
-        .map(|row| row.0.clone())
+        .map(|row| row.version.clone())
         .map_err(|error| match error {
             doctor::DaemonError::Absent => t("服务未运行", "service is not running").into(),
             doctor::DaemonError::Other(error) => error.clone(),
@@ -185,14 +185,14 @@ fn collect(language: Language) -> String {
     lines.extend(launch_lines(
         doctor::connect()
             .and_then(|manager| manager.recent_launches())
-            .map(|(rows, _, _, _)| rows)
-            .map_err(|error| shown(error, language)),
+            .map(|history| history.rows)
+            .map_err(|error| shown_zbus(&error, language)),
         language,
     ));
     lines.join("\n")
 }
 
-fn launch_lines(result: Result<Vec<LaunchRow>, String>, language: Language) -> Vec<String> {
+fn launch_lines(result: Result<Vec<LaunchDecision>, String>, language: Language) -> Vec<String> {
     let t = |zh, en| text(language, zh, en);
     match result {
         Ok(rows) if rows.is_empty() => {
@@ -206,10 +206,10 @@ fn launch_lines(result: Result<Vec<LaunchRow>, String>, language: Language) -> V
         }
         Ok(rows) => rows
             .into_iter()
-            .map(|(_, timestamp, app, _, outcome, _, _)| {
-                let time = local_timestamp(timestamp)
+            .map(|row| {
+                let time = local_timestamp(row.at_ms)
                     .unwrap_or_else(|| t("时间未知", "unknown time").into());
-                format!("{time} app={app:?} outcome={outcome}")
+                format!("{time} app={:?} outcome={}", row.app_id, row.kind)
             })
             .collect(),
         Err(error) => vec![format!(
@@ -330,16 +330,14 @@ mod tests {
 
     #[test]
     fn recent_launches_report_only_time_app_and_outcome_in_order() {
-        let row = |timestamp, outcome: &str| {
-            (
-                999,
-                timestamp,
-                "org.example.App".into(),
-                1000,
-                outcome.into(),
-                3000,
-                4000,
-            )
+        let row = |at_ms, kind: &str| LaunchDecision {
+            id: 999,
+            at_ms,
+            app_id: "org.example.App".into(),
+            pid: 1000,
+            kind: kind.into(),
+            deadline_ms: 3000,
+            resolved_ms: 4000,
         };
         let rows = vec![
             row(1_123, "granted"),

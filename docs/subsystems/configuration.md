@@ -33,12 +33,12 @@ session (see [Lock protected apps](window-management.md#lock-protected-apps-and-
 `grace_until_lock` (in `[global]` or per `[[apps]]`) and `unlock_all_on_auth`
 (in `[global]`) are likewise omitted when false for downgrade compatibility.
 When `grace_until_lock = true`, granted tickets do not expire on a timer and
-remain valid until locked, changed, or restarted; an explicit per-app
+remain valid until locked, changed, or restarted. An explicit per-app
 `grace_seconds` overrides a global `grace_until_lock`. When
 `unlock_all_on_auth = true`, authenticating one protected app also grants
 tickets (without revealing hidden windows) to every other protected app whose
-effective grace is non-zero. Both are exposed on the system bus through
-`GraceUntilLock(app_id)`, `UnlockAllOnAuth()`, and `SetOption`.
+effective grace is non-zero. Both are returned in `GetGlobalConfig` and
+`GetAppConfig` (`a{sv}` dictionaries) and updated through `SetOption`.
 
 `disable_recent_files` is omitted when false. Enabling it makes the settings
 window ask the agent to sync the user configuration after the authenticated
@@ -73,33 +73,48 @@ type before reading, even when the daemon reads on behalf of the account.
 The choice changes Shisa's text. Desktop entry names and polkit action
 templates continue to follow the session locale. The restore window reads
 the choice at open time. The tray can refresh it while running. D-Bus errors
-stay in English, with known errors translated at the CLI and settings edges.
+carry stable `io.github.RiverOnVenus.Shisa.Error.*` names defined in
+[`shisa_core::error`](../../crates/shisa-core/src/error.rs) alongside an
+English diagnostic string, and clients map the structured error code directly
+to Chinese or English text in [`shisa_core::i18n`](../../crates/shisa-core/src/i18n.rs).
 
 ### Settings interface
 
 The [settings view](../../gui/shisa-settings/src/ui/app.rs) and
 [component tests](../../gui/shisa-settings/src/ui/app/tests.rs) define the
 controls, focus behavior, and search. Inactive coverage remains visible when
-advanced controls are folded. The notification control is available when the
-daemon supports `NotificationHiding`.
+advanced controls are folded. Per-app and global settings load from
+`GetAppConfig` and `GetGlobalConfig` and write through `SetOption`.
 
 ## System D-Bus
 
-The shared [`Manager` proxy and row types](../../crates/shisa-core/src/dbus.rs)
-define the client contract. [`ManagerIface`](../../crates/shisad/src/bus.rs)
+The shared [`Manager` proxy and structured types](../../crates/shisa-core/src/dbus.rs)
+define the client contract. [`ManagerIface`](../../crates/shisad/src/bus/iface.rs)
 defines the daemon's introspection data and scopes state to the caller's bus
 credentials.
 
-- `ListApps` exposes both configured and successfully marked paths so a
-  configured app with no effective coverage is distinguishable from an
+- `ListApps` exposes both configured and successfully marked paths (`AppStatus`)
+  so a configured app with no effective coverage is distinguishable from an
   unprotected app.
-- `DisableRecentFiles` returns the caller's recent-files setting.
-  `SetOption("", "disable_recent_files", bool)` changes it through the same
-  authentication as other settings. The settings window then asks the agent
-  to sync the user configuration.
-- `HasFolders` checks for a per-UID registry. `ListFolders` returns path and
-  state pairs. `Folder` changes a registration or its lock state. The agent
-  refreshes on `FoldersChanged`. [Folder registrations](folder-protection.md)
+- `GetGlobalConfig` returns the caller's global settings as an `a{sv}`
+  dictionary (`GlobalConfigSnapshot`), including `grace_seconds`,
+  `grace_until_lock`, `clear_on_screen_lock`, `prompt_timeout_seconds`,
+  `unlock_all_on_auth`, `clear_clipboard_on_lock`, and `disable_recent_files`.
+- `GetAppConfig(app_id)` returns the caller's effective per-app settings as an
+  `a{sv}` dictionary (`AppConfigSnapshot`), including `grace_seconds`,
+  `grace_until_lock`, `autostart`, `protected`, `relock_after_unfocus_seconds`,
+  and `notification_hiding`.
+- `GetAgentSnapshot` returns an atomic snapshot (`AgentSnapshot`) of
+  `protected_apps`, `window_allowed`, `relock_seconds`, `notification_hiding`,
+  `clear_clipboard_on_lock`, and `disable_recent_files` under one policy lock.
+- `SetOption(app_id, key, value)` changes one option through the same
+  authentication as other settings. After changing `disable_recent_files`, the
+  settings window asks the session agent to sync user files via
+  `SyncRecentFiles` (or runs the shared locked library helper in-process when
+  the agent is absent).
+- `HasFolders` checks for a per-UID registry. `ListFolders` returns
+  `FolderStatus` entries. `Folder` changes a registration or its lock state.
+  The agent refreshes on `FoldersChanged`. [Folder registrations](folder-protection.md)
   live separately from the app policy in `/var/lib/shisa-folders`.
 - A launch ticket cannot authorize settings. The settings window must
   register against the daemon instance it will call. A global or screen lock
@@ -107,19 +122,19 @@ credentials.
   [Authentication](authentication.md#policy-and-identity).
 - `Lock` revokes both the launch ticket and window allowance. A global lock
   also emits `GlobalLocked` to the session agent, which reads
-  `ClearClipboardOnLock` and clears Klipper when the option is enabled.
-  `Hide` keeps the ticket, and `Unhide` requires it. Changing a grace period
-  drops the ticket while preserving the window allowance.
+  `GetAgentSnapshot` and clears Klipper when `clear_clipboard_on_lock` is
+  enabled. `Hide` keeps the ticket, and `Unhide` requires it. Changing a grace
+  period drops the ticket while preserving the window allowance.
 - The CLI's local resolver fallback is reserved for an absent service.
   A timeout or permission error keeps the daemon error path. A lock timeout
   must avoid a second window check or notification.
 
 ### Diagnostics
 
-[`LaunchRow` and `DiagRow`](../../crates/shisa-core/src/dbus.rs) define the
-fields and zero sentinels. The activity history is per caller and lives in
-memory. Diagnostics uses wall-clock timestamps, while the authorization
-wait uses a monotonic deadline.
+[`LaunchDecision`, `LaunchHistory`, and `DaemonDiagnostics`](../../crates/shisa-core/src/dbus.rs)
+define the fields and zero sentinels. The activity history is per caller and
+lives in memory. Diagnostics uses wall-clock timestamps, while the
+authorization wait uses a monotonic deadline.
 
 The password readiness flag reports whether the account hash is set. It
 cannot verify PAM and reports ready if shadow cannot be read. The daemon
@@ -156,8 +171,12 @@ The user reviews the full report before sharing it.
 ### File undo
 
 The settings **Undo changes** action first obtains daemon authorization to
-disable notification hiding and recent-files recording, then invokes the
-agent's offline reset and recent-files sync as the desktop user.
+disable notification hiding and recent-files recording, then invokes
+`ResetNotifications` and `SyncRecentFiles` on the session agent's `Window`
+service. When the session agent is absent, `shisa-settings` runs the same
+locked [`shisa_core::notifications`](../../crates/shisa-core/src/notifications.rs)
+and [`shisa_core::recent_files`](../../crates/shisa-core/src/recent_files.rs)
+routines in-process as the desktop user instead of spawning a subprocess.
 This also works when there are no saved fields or the session agent is
 stopped. See [Undoing file changes](window-management.md#undoing-file-changes)
 for conditional recovery.

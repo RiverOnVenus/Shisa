@@ -11,10 +11,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::dbus::{ManagerProxyBlocking, RecentFilesFileStatus};
+use crate::files::{WriteDurability, read_small_file, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use shisa_core::dbus::{ManagerProxyBlocking, method_absent};
-use shisa_core::files::{WriteDurability, read_small_file, write_atomic};
 use tracing::warn;
 
 const LIMIT: u64 = 1024 * 1024;
@@ -566,7 +566,10 @@ pub fn sync(disabled: bool) -> io::Result<()> {
 
 pub fn sync_from_daemon(connection: &zbus::blocking::Connection) -> io::Result<()> {
     let manager = ManagerProxyBlocking::new(connection).map_err(io::Error::other)?;
-    let disabled = manager.disable_recent_files().map_err(io::Error::other)?;
+    let disabled = manager
+        .get_global_config()
+        .map_err(io::Error::other)?
+        .disable_recent_files;
     sync(disabled)
 }
 
@@ -907,30 +910,27 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-pub(crate) fn status_toml() -> io::Result<String> {
+pub fn status() -> io::Result<RecentFilesFileStatus> {
     let recovery = Recovery::for_user()?;
     let status = recovery.status()?;
-    toml::to_string(&status).map_err(io::Error::other)
+    Ok(RecentFilesFileStatus {
+        pending: status.pending,
+        files: status.files,
+        gsettings: status.gsettings,
+    })
+}
+
+pub fn sync_now() -> io::Result<()> {
+    let connection = zbus::blocking::Connection::system().map_err(io::Error::other)?;
+    sync_from_daemon(&connection)
 }
 
 pub fn command(args: &[String]) -> io::Result<()> {
     match args {
-        [action] if action == "sync" => {
-            let connection = zbus::blocking::Connection::system().map_err(io::Error::other)?;
-            let manager = ManagerProxyBlocking::new(&connection).map_err(io::Error::other)?;
-            let disabled = match manager.disable_recent_files() {
-                Ok(disabled) => disabled,
-                Err(error) if method_absent(&error) => {
-                    return Err(io::Error::other(
-                        "shisad does not support recent-file settings",
-                    ));
-                }
-                Err(error) => return Err(io::Error::other(error)),
-            };
-            sync(disabled)
-        }
+        [action] if action == "sync" => sync_now(),
         [action, format] if action == "status" && format == "--format=toml" => {
-            let text = status_toml()?;
+            let status = status()?;
+            let text = toml::to_string(&status).map_err(io::Error::other)?;
             io::stdout().write_all(text.as_bytes())
         }
         _ => Err(invalid(

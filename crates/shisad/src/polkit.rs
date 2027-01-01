@@ -7,6 +7,7 @@
 
 use crate::bus::{MAX_WAITING_AUTH, MAX_WAITING_AUTH_PER_USER};
 use crate::events::{Event, Events};
+use shisa_core::error::ErrorCode;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -145,7 +146,7 @@ pub fn spawn(checks: &Checks, budget: Budget, request: Request) {
         debug!(id = request.id, "polkit: all checks are busy");
         request.events.push(Event::Failed {
             request: request.id,
-            why: "too many pending authentication requests",
+            code: ErrorCode::TooManyPendingAuth,
         });
         return;
     };
@@ -158,7 +159,7 @@ pub fn spawn(checks: &Checks, budget: Budget, request: Request) {
     if spawned.is_err() {
         on_failure.push(Event::Failed {
             request: id,
-            why: "cannot start authentication",
+            code: ErrorCode::AuthStartFailed,
         });
     }
 }
@@ -186,7 +187,7 @@ fn run(request: Request, guard: Arc<Guard>) {
             warn!(id, "polkit: no system bus: {e}");
             events.push(Event::Failed {
                 request: id,
-                why: "polkit unavailable",
+                code: ErrorCode::PolkitUnavailable,
             });
             return;
         }
@@ -307,7 +308,7 @@ fn run(request: Request, guard: Arc<Guard>) {
             warn!(id, "polkit check: {e}");
             events.push(Event::Failed {
                 request: id,
-                why: "polkit error",
+                code: ErrorCode::PolkitFailed,
             });
         }
     }

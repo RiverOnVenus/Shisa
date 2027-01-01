@@ -1,4 +1,5 @@
 use crate::registry::{Entry, Identity, Mounts};
+use shisa_core::error::{ErrorCode, ShisaError};
 use shisad::folders::STORE;
 use std::ffi::CString;
 use std::fs::{DirBuilder, File, OpenOptions};
@@ -78,7 +79,9 @@ fn supported(file: &File) -> io::Result<()> {
     ) {
         Ok(())
     } else {
-        Err(Error::other("unsupported folder filesystem"))
+        Err(Error::other(ShisaError::from_code(
+            ErrorCode::FolderUnsupportedFs,
+        )))
     }
 }
 
@@ -125,12 +128,11 @@ fn mount_path(field: &[u8]) -> io::Result<String> {
 
 impl Linux {
     fn target(&self, path: &str) -> io::Result<(File, bool)> {
-        let home =
-            shisa_core::users::home(self.uid).ok_or_else(|| Error::other("no home directory"))?;
+        let home = shisa_core::users::home(self.uid)
+            .ok_or_else(|| Error::other(ShisaError::from_code(ErrorCode::NoHomeDirectory)))?;
         let path_ref = Path::new(path);
         let in_home = path_ref.starts_with(&home);
-        let outside =
-            || Error::other("choose a folder inside your home directory or an owned mount");
+        let outside = || Error::other(ShisaError::from_code(ErrorCode::FolderOutsideAllowedRoot));
         if in_home && (home.parent() != Some(Path::new("/home")) || path_ref == home) {
             return Err(outside());
         }
@@ -146,7 +148,9 @@ impl Linux {
                 if prefix == home {
                     supported(&parent)?;
                     if info.stx_uid != self.uid {
-                        return Err(Error::other("folder belongs to another account"));
+                        return Err(Error::other(ShisaError::from_code(
+                            ErrorCode::FolderWrongOwner,
+                        )));
                     }
                     boundary = Some(info.stx_mnt_id);
                 }
@@ -155,10 +159,14 @@ impl Linux {
                         if prefix == path_ref {
                             return Ok((parent, true));
                         }
-                        return Err(Error::other("nested mount in folder path"));
+                        return Err(Error::other(ShisaError::from_code(
+                            ErrorCode::FolderNestedMount,
+                        )));
                     }
                     if info.stx_uid != self.uid {
-                        return Err(Error::other("folder belongs to another account"));
+                        return Err(Error::other(ShisaError::from_code(
+                            ErrorCode::FolderWrongOwner,
+                        )));
                     }
                 }
             } else if let Some(mount_id) = boundary {
@@ -166,18 +174,26 @@ impl Linux {
                     if prefix == path_ref {
                         return Ok((parent, true));
                     }
-                    return Err(Error::other("nested mount in folder path"));
+                    return Err(Error::other(ShisaError::from_code(
+                        ErrorCode::FolderNestedMount,
+                    )));
                 }
                 if info.stx_uid != self.uid {
-                    return Err(Error::other("folder belongs to another account"));
+                    return Err(Error::other(ShisaError::from_code(
+                        ErrorCode::FolderWrongOwner,
+                    )));
                 }
             } else if info.stx_mnt_id != parent_mount {
                 if prefix == path_ref {
-                    return Err(Error::other("folder is a mount point"));
+                    return Err(Error::other(ShisaError::from_code(
+                        ErrorCode::FolderIsMountPoint,
+                    )));
                 }
                 supported(&parent)?;
                 if info.stx_uid != self.uid {
-                    return Err(Error::other("folder belongs to another account"));
+                    return Err(Error::other(ShisaError::from_code(
+                        ErrorCode::FolderWrongOwner,
+                    )));
                 }
                 boundary = Some(info.stx_mnt_id);
             }
@@ -217,10 +233,14 @@ impl Linux {
         let (file, mounted) = self.target(&entry.path)?;
         if mounted {
             if !self.is_cover(entry, &file)? {
-                return Err(Error::other("unrelated mount at folder path"));
+                return Err(Error::other(ShisaError::from_code(
+                    ErrorCode::FolderUnrelatedMount,
+                )));
             }
         } else if identity(&file)? != entry.id {
-            return Err(Error::other("folder identity changed"));
+            return Err(Error::other(ShisaError::from_code(
+                ErrorCode::FolderIdentityChanged,
+            )));
         }
         Ok((file, mounted))
     }
@@ -230,7 +250,9 @@ impl Mounts for Linux {
     fn identify(&self, path: &str) -> io::Result<Identity> {
         let (file, mounted) = self.target(path)?;
         if mounted {
-            return Err(Error::other("folder is a mount point"));
+            return Err(Error::other(ShisaError::from_code(
+                ErrorCode::FolderIsMountPoint,
+            )));
         }
         identity(&file)
     }

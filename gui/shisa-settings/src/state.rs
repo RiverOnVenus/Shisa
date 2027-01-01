@@ -1,7 +1,11 @@
 //! Domain models and local UI state shared across settings and restore views.
 
 use serde::{Deserialize, Serialize};
-use shisa_core::dbus::{LOCK_UNCONFIRMED, LockReport, lock_status};
+use shisa_core::dbus::{
+    AppConfigSnapshot, DaemonDiagnostics, FaillockInfo, GlobalConfigSnapshot, LOCK_UNCONFIRMED,
+    LockRefusalReport, NotificationFileStatus, RecentFilesFileStatus, WindowLockReport,
+    lock_status,
+};
 use shisa_core::i18n::{self, Language};
 use std::path::PathBuf;
 
@@ -45,12 +49,20 @@ impl NotificationMode {
             Self::Always => "always",
         }
     }
+
+    pub fn from_wire(value: &str) -> Self {
+        match value {
+            "always" => Self::Always,
+            "with_windows" => Self::WithWindows,
+            _ => Self::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppConfigState {
     pub grace: u64,
-    pub grace_until_lock: Option<bool>,
+    pub grace_until_lock: bool,
     pub autostart: bool,
     pub relock: u64,
     pub notifications: Option<NotificationSettings>,
@@ -58,25 +70,58 @@ pub struct AppConfigState {
     pub ready: bool,
 }
 
+impl AppConfigState {
+    pub fn from_snapshot(snapshot: AppConfigSnapshot, recognized: bool) -> Self {
+        Self {
+            grace: snapshot.grace_seconds,
+            grace_until_lock: snapshot.grace_until_lock,
+            autostart: snapshot.autostart,
+            relock: snapshot.relock_after_unfocus_seconds,
+            notifications: Some(NotificationSettings {
+                mode: NotificationMode::from_wire(&snapshot.notification_hiding),
+                recognized,
+            }),
+            protected: snapshot.protected,
+            ready: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalConfigState {
     pub grace: u64,
-    pub grace_until_lock: Option<bool>,
-    pub unlock_all_on_auth: Option<bool>,
+    pub grace_until_lock: bool,
+    pub unlock_all_on_auth: bool,
     pub clear_on_lock: bool,
     pub prompt_timeout: u64,
-    pub clipboard_on_lock: Option<bool>,
+    pub clipboard_on_lock: bool,
+    pub disable_recent_files: bool,
 }
 
 impl Default for GlobalConfigState {
     fn default() -> Self {
         Self {
             grace: 300,
-            grace_until_lock: None,
-            unlock_all_on_auth: None,
+            grace_until_lock: false,
+            unlock_all_on_auth: false,
             clear_on_lock: true,
             prompt_timeout: 60,
-            clipboard_on_lock: None,
+            clipboard_on_lock: false,
+            disable_recent_files: false,
+        }
+    }
+}
+
+impl From<GlobalConfigSnapshot> for GlobalConfigState {
+    fn from(snapshot: GlobalConfigSnapshot) -> Self {
+        Self {
+            grace: snapshot.grace_seconds,
+            grace_until_lock: snapshot.grace_until_lock,
+            unlock_all_on_auth: snapshot.unlock_all_on_auth,
+            clear_on_lock: snapshot.clear_on_screen_lock,
+            prompt_timeout: snapshot.prompt_timeout_seconds,
+            clipboard_on_lock: snapshot.clear_clipboard_on_lock,
+            disable_recent_files: snapshot.disable_recent_files,
         }
     }
 }
@@ -94,6 +139,22 @@ pub struct DiagInfo {
     pub config_failed: i64,
 }
 
+impl From<DaemonDiagnostics> for DiagInfo {
+    fn from(d: DaemonDiagnostics) -> Self {
+        Self {
+            version: d.version,
+            started: d.started_ms,
+            reloaded: d.reloaded_ms,
+            failed: d.failed_ms,
+            apps: d.apps,
+            marked: d.marked,
+            config: d.config_path,
+            admin_ready: d.admin_ready,
+            config_failed: d.config_failed_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaillockStatus {
     pub known: bool,
@@ -101,6 +162,18 @@ pub struct FaillockStatus {
     pub failures: u32,
     pub deny: u32,
     pub remaining_seconds: i64,
+}
+
+impl From<FaillockInfo> for FaillockStatus {
+    fn from(info: FaillockInfo) -> Self {
+        Self {
+            known: info.known,
+            locked: info.locked,
+            failures: info.failures,
+            deny: info.deny,
+            remaining_seconds: info.remaining_seconds,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -111,11 +184,32 @@ pub struct NotificationStatus {
     pub config_error: Option<String>,
 }
 
+impl From<NotificationFileStatus> for NotificationStatus {
+    fn from(status: NotificationFileStatus) -> Self {
+        Self {
+            config_path: (!status.config_path.is_empty()).then_some(status.config_path),
+            undo_pending: status.undo_pending,
+            apps: status.apps,
+            config_error: (!status.config_error.is_empty()).then_some(status.config_error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct RecentFilesStatus {
     pub pending: bool,
     pub files: Vec<String>,
     pub gsettings: bool,
+}
+
+impl From<RecentFilesFileStatus> for RecentFilesStatus {
+    fn from(status: RecentFilesFileStatus) -> Self {
+        Self {
+            pending: status.pending,
+            files: status.files,
+            gsettings: status.gsettings,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +219,16 @@ pub struct LockRefusalSummary {
     pub apps: Vec<String>,
 }
 
+impl From<LockRefusalReport> for LockRefusalSummary {
+    fn from(report: LockRefusalReport) -> Self {
+        Self {
+            generation: report.generation,
+            count: report.count,
+            apps: report.app_ids,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockResult {
     pub summary: String,
@@ -132,10 +236,10 @@ pub struct LockResult {
 }
 
 impl LockResult {
-    pub fn from_reply(report: &LockReport, language: Language) -> Self {
+    pub fn from_reply(report: &WindowLockReport, language: Language) -> Self {
         Self {
             summary: i18n::lock_report_text(report, language),
-            wait_for_inventory: report.3 > 0 || lock_status(report) == LOCK_UNCONFIRMED,
+            wait_for_inventory: report.hidden > 0 || lock_status(report) == LOCK_UNCONFIRMED,
         }
     }
 }

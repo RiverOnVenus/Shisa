@@ -27,7 +27,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config libxcb1-dev libxkbcommon-x11-dev libwayland-dev libfontconfig-dev
+          sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config libxkbcommon-dev libwayland-dev libfontconfig-dev
       - name: Check formatting
         run: |
           cargo fmt --all -- --check

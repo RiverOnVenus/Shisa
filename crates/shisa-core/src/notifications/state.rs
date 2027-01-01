@@ -4,9 +4,9 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::files::{WriteDurability, read_small_file, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use shisa_core::files::{WriteDurability, read_small_file, write_atomic};
 
 use super::plasma::Image;
 use super::{KEYS, invalid, plain_group_name, recordable};

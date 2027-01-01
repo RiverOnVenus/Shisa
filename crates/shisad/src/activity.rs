@@ -31,9 +31,8 @@ pub const INSTANCE: &str = "instance";
 pub const AUTOSTART: &str = "autostart";
 pub const SELF_EXEC: &str = "selfexec";
 
-/// A launch decision as the bus hands it out. The shape lives in shisa-core
-/// because the settings window deserializes the same tuple.
-pub type Row = shisa_core::dbus::LaunchRow;
+/// A launch decision as the bus hands it out.
+pub type Row = shisa_core::dbus::LaunchDecision;
 
 struct Launch {
     id: u64,
@@ -221,43 +220,51 @@ impl Log {
     }
 
     /// Refused launches of `uid`'s apps since their last global lock.
-    pub fn refusals_since_lock(&self, uid: u32) -> shisa_core::dbus::LockRefusals {
+    pub fn refusals_since_lock(&self, uid: u32) -> shisa_core::dbus::LockRefusalReport {
         let inner = self.inner.lock().unwrap();
         match inner.since_lock.get(&uid) {
-            Some(since) => (since.generation, since.count, since.apps.clone()),
-            None => (0, 0, Vec::new()),
+            Some(since) => shisa_core::dbus::LockRefusalReport {
+                generation: since.generation,
+                count: since.count,
+                app_ids: since.apps.clone(),
+            },
+            None => shisa_core::dbus::LockRefusalReport::default(),
         }
     }
 
     /// This user's launches, oldest first, and the totals since the daemon
     /// started: requests, allowed, denied.
-    pub fn recent(&self, uid: u32) -> (Vec<Row>, u64, u64, u64) {
+    pub fn recent(&self, uid: u32) -> shisa_core::dbus::LaunchHistory {
         let inner = self.inner.lock().unwrap();
         let rows = inner
             .entries
             .get(&uid)
             .into_iter()
             .flatten()
-            .map(|e| {
-                (
-                    e.id,
-                    e.at,
-                    e.app.clone(),
-                    e.pid,
-                    e.kind.to_string(),
-                    e.until,
-                    e.resolved_at,
-                )
+            .map(|e| Row {
+                id: e.id,
+                at_ms: e.at,
+                app_id: e.app.clone(),
+                pid: e.pid,
+                kind: e.kind.to_string(),
+                deadline_ms: e.until,
+                resolved_ms: e.resolved_at,
             })
             .collect();
         let counts = inner.counts.get(&uid).copied().unwrap_or_default();
-        (rows, counts.requests, counts.allowed, counts.denied)
+        shisa_core::dbus::LaunchHistory {
+            rows,
+            requests: counts.requests,
+            allowed: counts.allowed,
+            denied: counts.denied,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shisa_core::dbus::LockRefusalReport;
 
     #[test]
     fn keeps_only_the_last_entries() {
@@ -265,12 +272,12 @@ mod tests {
         for i in 0..(KEEP as u64 + 10) {
             log.record(1000, i, "app", i as i32, TICKET, 0, 0);
         }
-        let (rows, requests, allowed, denied) = log.recent(1000);
-        assert_eq!(rows.len(), KEEP);
-        assert_eq!(rows.first().unwrap().0, 10);
-        assert_eq!(requests, KEEP as u64 + 10);
-        assert_eq!(allowed, KEEP as u64 + 10);
-        assert_eq!(denied, 0);
+        let history = log.recent(1000);
+        assert_eq!(history.rows.len(), KEEP);
+        assert_eq!(history.rows.first().unwrap().id, 10);
+        assert_eq!(history.requests, KEEP as u64 + 10);
+        assert_eq!(history.allowed, KEEP as u64 + 10);
+        assert_eq!(history.denied, 0);
     }
 
     #[test]
@@ -282,39 +289,45 @@ mod tests {
         for i in 0..3 {
             log.record(2000, i, "theirs", i as i32, TICKET, 0, 0);
         }
-        assert_eq!(log.recent(1000).0.len(), KEEP);
-        assert_eq!(log.recent(2000).0.len(), 3);
+        assert_eq!(log.recent(1000).rows.len(), KEEP);
+        assert_eq!(log.recent(2000).rows.len(), 3);
         // The other account's rows did not evict this one's.
-        assert_eq!(log.recent(1000).0.first().unwrap().0, 5);
+        assert_eq!(log.recent(1000).rows.first().unwrap().id, 5);
     }
 
     #[test]
     fn resolve_moves_a_waiting_row_and_counts_it_once() {
         let log = Log::default();
         log.record(1000, 1, "app", 42, ASKED, after(Duration::from_secs(60)), 0);
-        let (rows, requests, allowed, denied) = log.recent(1000);
-        assert_eq!(rows[0].4, ASKED);
-        assert_eq!((requests, allowed, denied), (1, 0, 0));
+        let history = log.recent(1000);
+        assert_eq!(history.rows[0].kind, ASKED);
+        assert_eq!(
+            (history.requests, history.allowed, history.denied),
+            (1, 0, 0)
+        );
 
         log.resolve(1, GRANTED);
-        let (rows, requests, allowed, denied) = log.recent(1000);
-        assert_eq!(rows[0].4, GRANTED);
-        assert_eq!(rows[0].5, 0);
-        assert!(rows[0].6 > 0);
-        assert_eq!((requests, allowed, denied), (1, 1, 0));
+        let history = log.recent(1000);
+        assert_eq!(history.rows[0].kind, GRANTED);
+        assert_eq!(history.rows[0].deadline_ms, 0);
+        assert!(history.rows[0].resolved_ms > 0);
+        assert_eq!(
+            (history.requests, history.allowed, history.denied),
+            (1, 1, 0)
+        );
 
         // A second answer for the same request is not counted again.
         log.resolve(1, DENIED);
-        assert_eq!(log.recent(1000).2, 1);
+        assert_eq!(log.recent(1000).allowed, 1);
 
         log.record(1000, 2, "app", 43, ASKED, 0, 0);
         log.resolve(2, TIMEOUT);
-        assert_eq!(log.recent(1000).3, 1);
+        assert_eq!(log.recent(1000).denied, 1);
         log.record(1000, 3, "app", 44, ASKED, 0, 0);
         log.resolve(3, CANCELLED);
         log.record(1000, 4, "app", 45, ASKED, 0, 0);
         log.resolve(4, FAILED);
-        assert_eq!(log.recent(1000).3, 3);
+        assert_eq!(log.recent(1000).denied, 3);
     }
 
     #[test]
@@ -322,12 +335,15 @@ mod tests {
         let log = Log::default();
         log.record(1000, 1, "mine", 1, TICKET, 0, 0);
         log.record(2000, 2, "theirs", 2, DENIED, 0, 0);
-        let (rows, requests, allowed, denied) = log.recent(1000);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].2, "mine");
-        assert_eq!((requests, allowed, denied), (1, 1, 0));
-        assert_eq!(log.recent(2000).1, 1);
-        assert_eq!(log.recent(3000).0.len(), 0);
+        let history = log.recent(1000);
+        assert_eq!(history.rows.len(), 1);
+        assert_eq!(history.rows[0].app_id, "mine");
+        assert_eq!(
+            (history.requests, history.allowed, history.denied),
+            (1, 1, 0)
+        );
+        assert_eq!(log.recent(2000).requests, 1);
+        assert_eq!(log.recent(3000).rows.len(), 0);
     }
 
     #[test]
@@ -340,13 +356,13 @@ mod tests {
         }
         log.resolve(1, DENIED);
         log.resolve(1, GRANTED);
-        let (rows, requests, allowed, denied) = log.recent(1000);
-        assert_eq!(rows.len(), KEEP);
-        assert_eq!(rows[0].0, 2);
-        assert_eq!(log.recent(2000).0.len(), KEEP);
-        assert_eq!(log.recent(2000).3, 0);
+        let history = log.recent(1000);
+        assert_eq!(history.rows.len(), KEEP);
+        assert_eq!(history.rows[0].id, 2);
+        assert_eq!(log.recent(2000).rows.len(), KEEP);
+        assert_eq!(log.recent(2000).denied, 0);
         assert_eq!(
-            (requests, allowed, denied),
+            (history.requests, history.allowed, history.denied),
             (KEEP as u64 + 1, KEEP as u64, 1)
         );
     }
@@ -355,7 +371,7 @@ mod tests {
     fn unknown_resolve_is_ignored() {
         let log = Log::default();
         log.resolve(9, GRANTED);
-        assert_eq!(log.recent(1000).1, 0);
+        assert_eq!(log.recent(1000).requests, 0);
     }
 
     #[test]
@@ -364,19 +380,40 @@ mod tests {
         // Refusals before any global lock are not part of a lending window.
         log.record(1000, 1, "wechat", 10, DENIED, 0, 0);
         log.record(1000, 2, "signal", 11, ASKED, 0, 0);
-        assert_eq!(log.refusals_since_lock(1000), (0, 0, vec![]));
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            LockRefusalReport {
+                generation: 0,
+                count: 0,
+                app_ids: vec![],
+            }
+        );
 
         // A global lock starts generation 1. A prompt that began before it and
         // is revoked or cancelled by the lock does not count as post-lock.
         log.note_global_lock(1000);
         log.resolve(2, REVOKED);
-        assert_eq!(log.refusals_since_lock(1000), (1, 0, vec![]));
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            LockRefusalReport {
+                generation: 1,
+                count: 0,
+                app_ids: vec![],
+            }
+        );
 
         // Allowed launches after the lock are ignored.
         log.record(1000, 3, "notes", 12, TICKET, 0, 1);
         log.record(1000, 4, "notes", 13, ASKED, 0, 1);
         log.resolve(4, GRANTED);
-        assert_eq!(log.refusals_since_lock(1000), (1, 0, vec![]));
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            LockRefusalReport {
+                generation: 1,
+                count: 0,
+                app_ids: vec![],
+            }
+        );
 
         // Post-lock refusals across all refusal kinds are counted once each,
         // keeping distinct app ids in order of first refusal.
@@ -393,22 +430,36 @@ mod tests {
         log.resolve(5, DENIED);
         assert_eq!(
             log.refusals_since_lock(1000),
-            (
-                1,
-                5,
-                vec!["wechat".into(), "telegram".into(), "mail".into()]
-            )
+            LockRefusalReport {
+                generation: 1,
+                count: 5,
+                app_ids: vec!["wechat".into(), "telegram".into(), "mail".into()],
+            }
         );
 
         // Another user's refusals and locks stay isolated.
         log.note_global_lock(2000);
         log.record(2000, 10, "other", 19, DENIED, 0, 1);
-        assert_eq!(log.refusals_since_lock(2000), (1, 1, vec!["other".into()]));
-        assert_eq!(log.refusals_since_lock(1000).1, 5);
+        assert_eq!(
+            log.refusals_since_lock(2000),
+            LockRefusalReport {
+                generation: 1,
+                count: 1,
+                app_ids: vec!["other".into()],
+            }
+        );
+        assert_eq!(log.refusals_since_lock(1000).count, 5);
 
         // A subsequent global lock clears the window and bumps the generation.
         log.note_global_lock(1000);
-        assert_eq!(log.refusals_since_lock(1000), (2, 0, vec![]));
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            LockRefusalReport {
+                generation: 2,
+                count: 0,
+                app_ids: vec![],
+            }
+        );
     }
 
     #[test]
@@ -421,11 +472,25 @@ mod tests {
         log.record(1000, 1, "waiting", 10, ASKED, 0, old_generation);
         log.resolve(1, REVOKED);
         log.record(1000, 2, "wechat", 11, DENIED, 0, old_generation);
-        assert_eq!(log.refusals_since_lock(1000), (2, 0, vec![]));
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            LockRefusalReport {
+                generation: 2,
+                count: 0,
+                app_ids: vec![],
+            }
+        );
 
         let current_generation = log.refusal_generation(1000);
         log.record(1000, 3, "wechat", 12, DENIED, 0, current_generation);
-        assert_eq!(log.refusals_since_lock(1000), (2, 1, vec!["wechat".into()]));
+        assert_eq!(
+            log.refusals_since_lock(1000),
+            LockRefusalReport {
+                generation: 2,
+                count: 1,
+                app_ids: vec!["wechat".into()],
+            }
+        );
     }
 
     #[test]
@@ -439,10 +504,10 @@ mod tests {
         // Row 1 was evicted from `entries`, yet resolving it still increments
         // the post-lock counter without growing `apps` past `KEEP`.
         log.resolve(1, TIMEOUT);
-        let (generation, count, apps) = log.refusals_since_lock(1000);
-        assert_eq!(generation, 1);
-        assert_eq!(count, KEEP as u64 + 5);
-        assert_eq!(apps.len(), KEEP);
-        assert_eq!(apps[0], "app-2");
+        let report = log.refusals_since_lock(1000);
+        assert_eq!(report.generation, 1);
+        assert_eq!(report.count, KEEP as u64 + 5);
+        assert_eq!(report.app_ids.len(), KEEP);
+        assert_eq!(report.app_ids[0], "app-2");
     }
 }

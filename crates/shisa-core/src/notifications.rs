@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
+use crate::dbus::{ManagerProxyBlocking, NotificationFileStatus};
+use crate::plasma_notifications::{Groups, plain_group_name};
 use serde::Serialize;
-use shisa_core::dbus::ManagerProxyBlocking;
-use shisa_core::plasma_notifications::{Groups, plain_group_name};
 use tracing::{debug, warn};
 
 use plasma::{ConfigLock, Edits, Image, Plasma};
@@ -75,13 +75,13 @@ pub fn coverage() -> Coverage {
 /// Orders the window-state reads that reach the notification layer. Only
 /// the newest read number is applied.
 #[derive(Default)]
-pub(crate) struct Concealer {
+pub struct Concealer {
     read: u64,
     coverage: Coverage,
 }
 
 impl Concealer {
-    pub(crate) fn sync(&mut self, read: u64, apply: impl FnOnce() -> io::Result<Coverage>) {
+    pub fn sync(&mut self, read: u64, apply: impl FnOnce() -> io::Result<Coverage>) {
         if read < self.read {
             debug!(read, last = self.read, "dropping an older window state");
             return;
@@ -106,7 +106,10 @@ fn apply(
     let journal = Journal::open(&recovery.dir)?;
     // Read policy after taking the journal lock. A queued refresh with
     // an older policy must not hide notifications again after reset.
-    let modes = manager.notification_hiding().map_err(io::Error::other)?;
+    let modes = manager
+        .get_agent_snapshot()
+        .map_err(io::Error::other)?
+        .notification_hiding;
     let (hidden, enabled) = hidden_apps(protected, allowed, &modes);
     let applied = recovery.sync(journal, &hidden)?;
     Ok(Coverage::confirmed(protected, &enabled, applied))
@@ -336,8 +339,9 @@ fn notification_hiding_disabled() -> io::Result<()> {
     let connection = zbus::blocking::Connection::system().map_err(io::Error::other)?;
     let manager = ManagerProxyBlocking::new(&connection).map_err(io::Error::other)?;
     if !manager
-        .notification_hiding()
+        .get_agent_snapshot()
         .map_err(io::Error::other)?
+        .notification_hiding
         .is_empty()
     {
         return Err(invalid(
@@ -430,10 +434,22 @@ fn print_toml(value: &impl Serialize) -> io::Result<()> {
     io::stdout().write_all(text.as_bytes())
 }
 
-pub(crate) fn status_toml() -> io::Result<String> {
+pub fn status() -> io::Result<NotificationFileStatus> {
     let recovery = Recovery::for_user()?;
     let status = recovery.status()?;
-    toml::to_string(&status).map_err(io::Error::other)
+    Ok(NotificationFileStatus {
+        config_path: status.config_path,
+        snapshot_available: status.snapshot_available,
+        snapshot_originally_absent: status.snapshot_originally_absent,
+        undo_pending: status.undo_pending,
+        apps: status.apps,
+        config_error: status.config_error.unwrap_or_default(),
+    })
+}
+
+pub fn reset() -> io::Result<()> {
+    let recovery = Recovery::for_user()?;
+    recovery.reset(notification_hiding_disabled)
 }
 
 pub fn command(args: &[String]) -> io::Result<()> {

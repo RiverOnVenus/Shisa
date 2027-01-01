@@ -12,7 +12,10 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, HeadlessAppContext, Render, TestAppContext,
     Window, px, size,
 };
-use shisa_core::dbus::AppRow;
+use shisa_core::dbus::{
+    AppConfigSnapshot, AppStatus, FolderStatus, GlobalConfigSnapshot, InstalledAppRow,
+    OptionChange, ResolvedApp,
+};
 use shisa_core::i18n::Language;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -24,7 +27,7 @@ const TELEGRAM: &str = "io.github.tdesktop_x64.TDesktop";
 #[derive(Default)]
 struct Mock {
     writes: Mutex<Vec<String>>,
-    folders: Mutex<Vec<shisa_core::dbus::FolderRow>>,
+    folders: Mutex<Vec<FolderStatus>>,
     folder_lists: Mutex<usize>,
     folder_gate: Mutex<Option<async_channel::Receiver<()>>>,
     has_folders_gate: Mutex<Option<async_channel::Receiver<()>>>,
@@ -42,7 +45,6 @@ struct Mock {
     keep_hidden: bool,
     duplicate_name: bool,
     offline: bool,
-    old: bool,
     delayed: Mutex<Option<async_channel::Receiver<u64>>>,
     write_gate: Mutex<Option<async_channel::Receiver<R<()>>>>,
     missing_password: bool,
@@ -51,6 +53,13 @@ struct Mock {
     grace_until_lock: Mutex<bool>,
     unlock_all_on_auth: Mutex<bool>,
     icons: bool,
+}
+
+fn folder_status(path: &str, state: &str) -> FolderStatus {
+    FolderStatus {
+        path: path.into(),
+        state: state.into(),
+    }
 }
 
 fn ready<T: Send + 'static>(value: T) -> BoxFuture<'static, T> {
@@ -78,7 +87,7 @@ impl SettingsBackend for Mock {
     fn agent_status(&self) -> BoxFuture<'_, R<bool>> {
         ready(Ok(!self.offline))
     }
-    fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppRow>>> {
+    fn list_apps(&self) -> BoxFuture<'_, R<Vec<AppStatus>>> {
         if self.offline {
             return ready(Err("offline".into()));
         }
@@ -88,17 +97,27 @@ impl SettingsBackend for Mock {
         let path = "/usr/bin/wechat".to_string();
         let ayugram_unlocked = self.applied_grace.lock().unwrap().is_none();
         ready(Ok(vec![
-            (CHAT.into(), false, vec![path.clone()], vec![path]),
-            (
-                TELEGRAM.into(),
-                false,
-                vec!["/usr/bin/64gram".into()],
-                vec!["/usr/bin/64gram".into()],
-            ),
-            ("ayugram".into(), ayugram_unlocked, vec![], vec![]),
+            AppStatus {
+                id: CHAT.into(),
+                unlocked: false,
+                configured_paths: vec![path.clone()],
+                effective_paths: vec![path],
+            },
+            AppStatus {
+                id: TELEGRAM.into(),
+                unlocked: false,
+                configured_paths: vec!["/usr/bin/64gram".into()],
+                effective_paths: vec!["/usr/bin/64gram".into()],
+            },
+            AppStatus {
+                id: "ayugram".into(),
+                unlocked: ayugram_unlocked,
+                configured_paths: vec![],
+                effective_paths: vec![],
+            },
         ]))
     }
-    fn list_folders(&self) -> BoxFuture<'_, R<Vec<shisa_core::dbus::FolderRow>>> {
+    fn list_folders(&self) -> BoxFuture<'_, R<Vec<FolderStatus>>> {
         *self.folder_lists.lock().unwrap() += 1;
         let gate = self.folder_gate.lock().unwrap().take();
         Box::pin(async move {
@@ -125,18 +144,21 @@ impl SettingsBackend for Mock {
     }
     fn folder(&self, action: &'static str, path: String) -> BoxFuture<'_, R<()>> {
         let mut folders = self.folders.lock().unwrap();
-        folders.retain(|row| row.0 != path);
+        folders.retain(|row| row.path != path);
         if action != "unprotect" {
             let status = if action == "unlock" {
                 "unlocked"
             } else {
                 "locked"
             };
-            folders.push((path.clone(), status.into()));
+            folders.push(FolderStatus {
+                path: path.clone(),
+                state: status.into(),
+            });
         }
         self.record(format!("{action} {path}"))
     }
-    fn list_installed(&self) -> BoxFuture<'_, R<Vec<(String, String, String)>>> {
+    fn list_installed(&self) -> BoxFuture<'_, R<Vec<InstalledAppRow>>> {
         *self.scans.lock().unwrap() += 1;
         let rows = [
             (
@@ -164,7 +186,11 @@ impl SettingsBackend for Mock {
             (CHAT, "WeChat", "wechat"),
         ]
         .into_iter()
-        .map(|(id, name, icon)| (id.into(), name.into(), icon.into()))
+        .map(|(id, name, icon)| InstalledAppRow {
+            id: id.into(),
+            name: name.into(),
+            icon: icon.into(),
+        })
         .collect();
         let gate = self.scan_gate.lock().unwrap().take();
         Box::pin(async move {
@@ -174,13 +200,22 @@ impl SettingsBackend for Mock {
             Ok(rows)
         })
     }
-    fn app_config(&self, id: String) -> BoxFuture<'_, R<(u64, bool, bool, u64)>> {
+    fn app_config(&self, id: String) -> BoxFuture<'_, R<AppConfigSnapshot>> {
         let pending = self.delayed.lock().unwrap().take();
+        let until_lock = *self.grace_until_lock.lock().unwrap();
+        let notification_hiding = if id == TELEGRAM { "off" } else { "always" }.to_string();
         if pending.is_none()
             && let Some(grace) = *self.applied_grace.lock().unwrap()
             && (id == "ayugram" || id == CHAT)
         {
-            return ready(Ok((grace, false, true, 1800)));
+            return ready(Ok(AppConfigSnapshot {
+                grace_seconds: grace,
+                grace_until_lock: until_lock,
+                autostart: false,
+                protected: true,
+                relock_after_unfocus_seconds: 1800,
+                notification_hiding,
+            }));
         }
         Box::pin(async move {
             let grace = if let Some(receiver) = pending {
@@ -189,26 +224,33 @@ impl SettingsBackend for Mock {
                 3600
             };
             if id == TELEGRAM {
-                return Ok((300, false, true, 1));
+                return Ok(AppConfigSnapshot {
+                    grace_seconds: 300,
+                    grace_until_lock: until_lock,
+                    autostart: false,
+                    protected: true,
+                    relock_after_unfocus_seconds: 1,
+                    notification_hiding,
+                });
             }
-            Ok((grace, false, id == CHAT || id == "ayugram", 1800))
+            Ok(AppConfigSnapshot {
+                grace_seconds: grace,
+                grace_until_lock: until_lock,
+                autostart: false,
+                protected: id == CHAT || id == "ayugram",
+                relock_after_unfocus_seconds: 1800,
+                notification_hiding,
+            })
         })
     }
-    fn resolve_app(&self, _: String) -> BoxFuture<'_, R<(Vec<String>, Vec<String>)>> {
-        ready(Ok((vec![], vec![])))
-    }
-    fn notification_settings(&self, id: String) -> BoxFuture<'_, R<NotificationSettings>> {
-        if self.old {
-            return ready(Err("unsupported".into()));
-        }
-        ready(Ok(NotificationSettings {
-            mode: if id == TELEGRAM {
-                NotificationMode::Off
-            } else {
-                NotificationMode::Always
-            },
-            recognized: true,
+    fn resolve_app(&self, _: String) -> BoxFuture<'_, R<ResolvedApp>> {
+        ready(Ok(ResolvedApp {
+            paths: vec![],
+            caveats: vec![],
         }))
+    }
+    fn notification_recognized(&self, _: String) -> BoxFuture<'_, bool> {
+        ready(true)
     }
     fn notification_status(&self) -> BoxFuture<'_, R<NotificationStatus>> {
         let pending = !self
@@ -230,12 +272,9 @@ impl SettingsBackend for Mock {
             })
         })
     }
-    fn recent_files_status(&self) -> BoxFuture<'_, R<Option<RecentFilesStatus>>> {
-        if self.old {
-            return ready(Ok(None));
-        }
+    fn recent_files_status(&self) -> BoxFuture<'_, R<RecentFilesStatus>> {
         let pending = *self.recent_files.lock().unwrap();
-        ready(Ok(Some(RecentFilesStatus {
+        ready(Ok(RecentFilesStatus {
             pending,
             files: if pending {
                 vec![
@@ -246,7 +285,7 @@ impl SettingsBackend for Mock {
                 vec![]
             },
             gsettings: pending,
-        })))
+        }))
     }
     fn undo_file_changes(&self) -> BoxFuture<'_, R<()>> {
         if let Some(error) = self.undo_error.lock().unwrap().take() {
@@ -255,24 +294,16 @@ impl SettingsBackend for Mock {
         *self.recent_files.lock().unwrap() = false;
         self.record("undo".into())
     }
-    fn global_config(&self) -> BoxFuture<'_, R<(u64, bool, u64)>> {
-        ready(Ok((300, true, 60)))
-    }
-    fn grace_until_lock(&self, _: String) -> BoxFuture<'_, R<Option<bool>>> {
-        ready(Ok(
-            (!self.old).then(|| *self.grace_until_lock.lock().unwrap())
-        ))
-    }
-    fn unlock_all_on_auth(&self) -> BoxFuture<'_, R<Option<bool>>> {
-        ready(Ok(
-            (!self.old).then(|| *self.unlock_all_on_auth.lock().unwrap())
-        ))
-    }
-    fn clipboard_on_lock(&self) -> BoxFuture<'_, R<Option<bool>>> {
-        ready(Ok((!self.old).then_some(false)))
-    }
-    fn recent_files_disabled(&self) -> BoxFuture<'_, R<Option<bool>>> {
-        ready(Ok((!self.old).then(|| *self.recent_files.lock().unwrap())))
+    fn global_config(&self) -> BoxFuture<'_, R<GlobalConfigSnapshot>> {
+        ready(Ok(GlobalConfigSnapshot {
+            grace_seconds: 300,
+            grace_until_lock: *self.grace_until_lock.lock().unwrap(),
+            clear_on_screen_lock: true,
+            prompt_timeout_seconds: 60,
+            unlock_all_on_auth: *self.unlock_all_on_auth.lock().unwrap(),
+            clear_clipboard_on_lock: false,
+            disable_recent_files: *self.recent_files.lock().unwrap(),
+        }))
     }
     fn recent_launches(&self) -> BoxFuture<'_, R<LaunchHistory>> {
         ready(Ok((
@@ -290,17 +321,21 @@ impl SettingsBackend for Mock {
             0,
         )))
     }
-    fn refusals_since_lock(&self) -> BoxFuture<'_, R<Option<LockRefusalSummary>>> {
-        ready(Ok(None))
+    fn refusals_since_lock(&self) -> BoxFuture<'_, R<LockRefusalSummary>> {
+        ready(Ok(LockRefusalSummary {
+            generation: 0,
+            count: 0,
+            apps: Vec::new(),
+        }))
     }
-    fn faillock_status(&self) -> BoxFuture<'_, R<Option<FaillockStatus>>> {
-        ready(Ok(Some(FaillockStatus {
+    fn faillock_status(&self) -> BoxFuture<'_, R<FaillockStatus>> {
+        ready(Ok(FaillockStatus {
             known: true,
             locked: self.locked,
             failures: 3,
             deny: 3,
             remaining_seconds: 8,
-        })))
+        }))
     }
     fn diagnostics(&self) -> BoxFuture<'_, R<DiagInfo>> {
         ready(Ok(DiagInfo {
@@ -324,57 +359,54 @@ impl SettingsBackend for Mock {
     fn set_protected(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
         self.record(format!("protect {id} {on}"))
     }
-    fn set_grace(&self, id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
-        self.writes
-            .lock()
-            .unwrap()
-            .push(format!("grace {id} {seconds}"));
-        let gate = self.write_gate.lock().unwrap().take();
-        Box::pin(async move {
-            let outcome = if let Some(receiver) = gate {
-                receiver.recv().await.unwrap()
-            } else {
-                Ok(())
-            };
-            if outcome.is_ok() {
-                *self.applied_grace.lock().unwrap() = Some(seconds);
-                *self.grace_until_lock.lock().unwrap() = false;
+    fn set_option(&self, id: String, option: OptionChange) -> BoxFuture<'_, R<()>> {
+        match option {
+            OptionChange::GraceSeconds(seconds) => {
+                self.writes
+                    .lock()
+                    .unwrap()
+                    .push(format!("grace {id} {seconds}"));
+                let gate = self.write_gate.lock().unwrap().take();
+                Box::pin(async move {
+                    let outcome = if let Some(receiver) = gate {
+                        receiver.recv().await.unwrap()
+                    } else {
+                        Ok(())
+                    };
+                    if outcome.is_ok() {
+                        *self.applied_grace.lock().unwrap() = Some(seconds);
+                        *self.grace_until_lock.lock().unwrap() = false;
+                    }
+                    outcome
+                })
             }
-            outcome
-        })
-    }
-    fn set_grace_until_lock(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
-        *self.grace_until_lock.lock().unwrap() = on;
-        self.record(format!("grace-until-lock {id} {on}"))
-    }
-    fn set_unlock_all_on_auth(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        *self.unlock_all_on_auth.lock().unwrap() = on;
-        self.record(format!("unlock-all {on}"))
-    }
-    fn set_autostart(&self, id: String, on: bool) -> BoxFuture<'_, R<()>> {
-        self.record(format!("autostart {id} {on}"))
-    }
-    fn set_relock(&self, id: String, seconds: u64) -> BoxFuture<'_, R<()>> {
-        self.record(format!("relock {id} {seconds}"))
-    }
-    fn set_notification_mode(&self, id: String, mode: NotificationMode) -> BoxFuture<'_, R<()>> {
-        self.record(format!("notifications {id} {mode:?}"))
-    }
-    fn set_paths(&self, id: String, paths: Vec<String>) -> BoxFuture<'_, R<()>> {
-        self.record(format!("paths {id} {paths:?}"))
-    }
-    fn set_clear_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        self.record(format!("clear {on}"))
-    }
-    fn set_clipboard_on_lock(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        self.record(format!("clipboard {on}"))
-    }
-    fn set_recent_files_disabled(&self, on: bool) -> BoxFuture<'_, R<()>> {
-        *self.recent_files.lock().unwrap() = on;
-        self.record(format!("recent-files {on}"))
-    }
-    fn set_prompt_timeout(&self, seconds: u64) -> BoxFuture<'_, R<()>> {
-        self.record(format!("timeout {seconds}"))
+            OptionChange::GraceUntilLock(on) => {
+                *self.grace_until_lock.lock().unwrap() = on;
+                self.record(format!("grace-until-lock {id} {on}"))
+            }
+            OptionChange::UnlockAllOnAuth(on) => {
+                *self.unlock_all_on_auth.lock().unwrap() = on;
+                self.record(format!("unlock-all {on}"))
+            }
+            OptionChange::Autostart(on) => self.record(format!("autostart {id} {on}")),
+            OptionChange::RelockAfterUnfocusSeconds(seconds) => {
+                self.record(format!("relock {id} {seconds}"))
+            }
+            OptionChange::NotificationHiding(mode) => {
+                let mode = NotificationMode::from_wire(&mode);
+                self.record(format!("notifications {id} {mode:?}"))
+            }
+            OptionChange::Paths(paths) => self.record(format!("paths {id} {paths:?}")),
+            OptionChange::ClearOnScreenLock(on) => self.record(format!("clear {on}")),
+            OptionChange::ClearClipboardOnLock(on) => self.record(format!("clipboard {on}")),
+            OptionChange::DisableRecentFiles(on) => {
+                *self.recent_files.lock().unwrap() = on;
+                self.record(format!("recent-files {on}"))
+            }
+            OptionChange::PromptTimeoutSeconds(seconds) => {
+                self.record(format!("timeout {seconds}"))
+            }
+        }
     }
     fn lock(&self, _: String, _: Option<Language>) -> BoxFuture<'_, R<Option<LockResult>>> {
         ready(Ok(Some(LockResult {
@@ -927,15 +959,19 @@ fn recent_files_control_toggles_from_extensions(cx: &mut TestAppContext) {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
     click(cx, handle, "extensions");
-    cx.update(|cx| assert_eq!(view.read(cx).recent_files, Some(false)));
+    cx.update(|cx| {
+        assert!(!view.read(cx).global.as_ref().unwrap().disable_recent_files);
+    });
     click(cx, handle, "recent-files");
     cx.update(|cx| {
         let view = view.read(cx);
-        assert_eq!(view.recent_files, Some(true));
+        assert!(view.global.as_ref().unwrap().disable_recent_files);
         assert!(!view.busy);
     });
     click(cx, handle, "recent-files");
-    cx.update(|cx| assert_eq!(view.read(cx).recent_files, Some(false)));
+    cx.update(|cx| {
+        assert!(!view.read(cx).global.as_ref().unwrap().disable_recent_files);
+    });
     assert_eq!(
         *mock.writes.lock().unwrap(),
         ["recent-files true", "recent-files false"]
@@ -948,7 +984,7 @@ fn folder_controls_refresh_after_each_change(cx: &mut TestAppContext) {
     mock.folders
         .lock()
         .unwrap()
-        .push(("/home/user/Video library".into(), "locked".into()));
+        .push(folder_status("/home/user/Video library", "locked"));
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
@@ -1044,15 +1080,15 @@ fn app_rows_do_not_wait_for_folder_reads(cx: &mut TestAppContext) {
 fn folder_search_matches_visible_rows_and_actions(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         folders: Mutex::new(vec![
-            (
-                "/home/user/Videos/Archive/Family/Original/Final/Camera-A".into(),
-                "locked".into(),
+            folder_status(
+                "/home/user/Videos/Archive/Family/Original/Final/Camera-A",
+                "locked",
             ),
-            (
-                "/home/user/Videos/Archive/Family/Original/Final/Camera-B".into(),
-                "locked".into(),
+            folder_status(
+                "/home/user/Videos/Archive/Family/Original/Final/Camera-B",
+                "locked",
             ),
-            ("/home/user/Videos/Other".into(), "unavailable".into()),
+            folder_status("/home/user/Videos/Other", "unavailable"),
         ]),
         ..Default::default()
     });
@@ -1096,7 +1132,7 @@ fn folder_search_matches_visible_rows_and_actions(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn folder_search_finds_unlock_action(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
-        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folders: Mutex::new(vec![folder_status("/home/user/Photos", "locked")]),
         ..Default::default()
     });
     let (handle, view) = mount(cx, |window, cx| {
@@ -1115,7 +1151,7 @@ fn folder_search_finds_unlock_action(cx: &mut TestAppContext) {
 fn folder_path_expands_to_the_full_path(cx: &mut TestAppContext) {
     let path = "/home/user/Videos/Archive/Family/Original/Final/Camera-A";
     let mock = Arc::new(Mock {
-        folders: Mutex::new(vec![(path.into(), "locked".into())]),
+        folders: Mutex::new(vec![folder_status(path, "locked")]),
         ..Default::default()
     });
     let (handle, view) = mount(cx, |window, cx| {
@@ -1131,7 +1167,7 @@ fn folder_path_expands_to_the_full_path(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn folder_change_keeps_controls_disabled_until_details_refresh(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
-        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folders: Mutex::new(vec![folder_status("/home/user/Photos", "locked")]),
         ..Default::default()
     });
     let (handle, view) = mount(cx, |window, cx| {
@@ -1156,7 +1192,7 @@ fn folder_change_keeps_controls_disabled_until_details_refresh(cx: &mut TestAppC
         assert!(!view.folder_refresh_pending);
         assert!(matches!(
             &view.folders,
-            Some(Ok(rows)) if rows.len() == 1 && rows[0].1 == "unlocked"
+            Some(Ok(rows)) if rows.len() == 1 && rows[0].state == "unlocked"
         ));
     });
 }
@@ -1165,7 +1201,7 @@ fn folder_change_keeps_controls_disabled_until_details_refresh(cx: &mut TestAppC
 fn folder_read_failure_keeps_lock_all_and_warns(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         no_protected_apps: true,
-        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folders: Mutex::new(vec![folder_status("/home/user/Photos", "locked")]),
         ..Default::default()
     });
     let (handle, view) = mount(cx, |window, cx| {
@@ -1188,7 +1224,7 @@ fn folder_read_failure_keeps_lock_all_and_warns(cx: &mut TestAppContext) {
 fn unknown_folder_status_warns_and_retries(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         no_protected_apps: true,
-        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folders: Mutex::new(vec![folder_status("/home/user/Photos", "locked")]),
         folder_error: Mutex::new(true),
         has_folders_error: Mutex::new(true),
         ..Default::default()
@@ -1220,7 +1256,7 @@ fn unknown_folder_status_warns_and_retries(cx: &mut TestAppContext) {
 fn unavailable_folder_warns_and_keeps_lock_all(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         no_protected_apps: true,
-        folders: Mutex::new(vec![("/home/user/Photos".into(), "unavailable".into())]),
+        folders: Mutex::new(vec![folder_status("/home/user/Photos", "unavailable")]),
         ..Default::default()
     });
     let (handle, view) = mount(cx, |window, cx| {
@@ -1434,7 +1470,7 @@ fn general_search_and_undo_confirmation(cx: &mut TestAppContext) {
         view.navigate(SettingsPage::General, window, cx)
     });
     update(cx, handle, &view, |view, window, cx| {
-        assert_eq!(view.global.as_ref().unwrap().clipboard_on_lock, Some(false));
+        assert!(!view.global.as_ref().unwrap().clipboard_on_lock);
         view.settings_search
             .update(cx, |state, cx| state.replace_all("APPS.TOML", window, cx));
     });
@@ -1476,27 +1512,16 @@ fn general_search_and_undo_confirmation(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn legacy_options_and_invalid_paths(cx: &mut TestAppContext) {
-    let mock = Arc::new(Mock {
-        old: true,
-        ..Default::default()
-    });
+fn invalid_paths_are_rejected(cx: &mut TestAppContext) {
+    let mock = Arc::new(Mock::default());
     let (handle, view) = mount(cx, |window, cx| {
         cx.new(|cx| SettingsView::new(mock.clone(), window, cx))
     });
     update(cx, handle, &view, |view, window, cx| {
-        assert!(view.config.notifications.is_none());
         view.path
             .update(cx, |state, cx| state.set_value("relative", window, cx));
         view.add_path(window, cx);
         assert!(!view.error.is_empty());
-        view.navigate(SettingsPage::General, window, cx);
-    });
-    cx.update(|cx| {
-        let global = view.read(cx).global.as_ref().unwrap();
-        assert_eq!(global.clipboard_on_lock, None);
-        assert_eq!(global.grace_until_lock, None);
-        assert_eq!(global.unlock_all_on_auth, None);
     });
     assert!(mock.writes.lock().unwrap().is_empty());
 }
@@ -1513,13 +1538,13 @@ fn unlock_all_and_grace_until_lock_controls(cx: &mut TestAppContext) {
     });
     click(cx, handle, ("grace", 4usize));
     cx.update(|cx| {
-        assert_eq!(view.read(cx).config.grace_until_lock, Some(true));
+        assert!(view.read(cx).config.grace_until_lock);
         assert!(!view.read(cx).custom_grace);
     });
     // Switching back to 5 minutes (index 1) from Until lock writes grace_seconds.
     click(cx, handle, ("grace", 1usize));
     cx.update(|cx| {
-        assert_eq!(view.read(cx).config.grace_until_lock, Some(false));
+        assert!(!view.read(cx).config.grace_until_lock);
     });
 
     // Global General page: Until lock, back to 5m (same numeric default 300), and unlock-all switch + help.
@@ -1527,20 +1552,20 @@ fn unlock_all_and_grace_until_lock_controls(cx: &mut TestAppContext) {
     click(cx, handle, ("grace", 4usize));
     cx.update(|cx| {
         let global = view.read(cx).global.as_ref().unwrap();
-        assert_eq!(global.grace_until_lock, Some(true));
+        assert!(global.grace_until_lock);
         assert!(!view.read(cx).custom_default);
     });
     click(cx, handle, ("grace", 1usize));
     cx.update(|cx| {
         let global = view.read(cx).global.as_ref().unwrap();
-        assert_eq!(global.grace_until_lock, Some(false));
+        assert!(!global.grace_until_lock);
     });
     click(cx, handle, "help-btn-unlock_all");
     cx.update(|cx| assert_eq!(view.read(cx).hint, Some("unlock_all")));
     click(cx, handle, "unlock-all");
     cx.update(|cx| {
         let global = view.read(cx).global.as_ref().unwrap();
-        assert_eq!(global.unlock_all_on_auth, Some(true));
+        assert!(global.unlock_all_on_auth);
     });
     let writes = mock.writes.lock().unwrap().clone();
     assert!(writes.contains(&format!("grace-until-lock {CHAT} true")));
@@ -1702,7 +1727,7 @@ fn failed_inventory_reads_cannot_confirm_a_restore(cx: &mut TestAppContext) {
 fn restore_keeps_known_folder_protection_when_refresh_fails(cx: &mut TestAppContext) {
     let mock = Arc::new(Mock {
         no_protected_apps: true,
-        folders: Mutex::new(vec![("/home/user/Photos".into(), "locked".into())]),
+        folders: Mutex::new(vec![folder_status("/home/user/Photos", "locked")]),
         ..Default::default()
     });
     let (handle, view) = mount(cx, |window, cx| {
@@ -1820,18 +1845,15 @@ fn render_settings_windows() {
     let mock = Arc::new(Mock {
         icons: true,
         folders: Mutex::new(vec![
-            (
-                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-A".into(),
-                "locked".into(),
+            folder_status(
+                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-A",
+                "locked",
             ),
-            (
-                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-B".into(),
-                "locked".into(),
+            folder_status(
+                "/home/user/Videos/Archive/Family recordings/Original footage/2026/December/Edited/Final/Camera-B",
+                "locked",
             ),
-            (
-                "/home/user/Videos/Other".into(),
-                "unavailable".into(),
-            ),
+            folder_status("/home/user/Videos/Other", "unavailable"),
         ]),
         ..Default::default()
     });

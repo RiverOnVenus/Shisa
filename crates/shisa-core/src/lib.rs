@@ -3,9 +3,14 @@
 pub mod config;
 pub mod dbus;
 pub mod desktop;
+pub mod error;
 pub mod files;
 pub mod i18n;
+#[cfg(feature = "session-files")]
+pub mod notifications;
 pub mod plasma_notifications;
+#[cfg(feature = "session-files")]
+pub mod recent_files;
 pub mod users;
 
 /// Per-user policy files live here, one `<username>.toml` each (docs/subsystems/configuration.md).

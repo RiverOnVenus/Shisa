@@ -10,5 +10,6 @@
 - [Code standards](code-standards.md)
 - [Reviewing contributions](reviewing-contributions.md)
 - [Tests and verification](testing.md)
+- [Verification log](verification-log.md)
 - [Packaging and installation verification](packaging.md)
 - [Subsystems](subsystems/README.md)

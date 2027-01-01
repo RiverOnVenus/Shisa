@@ -5,23 +5,13 @@ use super::{
 use crate::window::{NoReport, SharedBackend, WindowReport};
 use ksni::blocking::Handle;
 use shisa_core::dbus::{
-    AppRow, LockRefusals, LockReport, ManagerProxyBlocking, WindowSnapshot, method_absent,
+    AgentSnapshot, AppStatus, LockRefusalReport, ManagerProxyBlocking, WindowLockReport,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use tracing::warn;
 use zbus::blocking::Connection;
-
-fn snapshot_or_legacy(
-    result: zbus::Result<WindowSnapshot>,
-    legacy: impl FnOnce() -> zbus::Result<WindowSnapshot>,
-) -> zbus::Result<WindowSnapshot> {
-    match result {
-        Err(error) if method_absent(&error) => legacy(),
-        result => result,
-    }
-}
 
 #[derive(Clone)]
 pub(super) struct RefreshQueue {
@@ -88,10 +78,9 @@ impl RefreshQueue {
 /// fake daemon that can pause between calls.
 pub(super) trait DaemonReads {
     fn has_folders(&self) -> zbus::Result<bool>;
-    fn list_apps(&self) -> zbus::Result<Vec<AppRow>>;
-    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>>;
-    fn snapshot(&self) -> zbus::Result<WindowSnapshot>;
-    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals>;
+    fn list_apps(&self) -> zbus::Result<Vec<AppStatus>>;
+    fn agent_snapshot(&self) -> zbus::Result<AgentSnapshot>;
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusalReport>;
 }
 
 impl DaemonReads for ManagerProxyBlocking<'_> {
@@ -99,22 +88,15 @@ impl DaemonReads for ManagerProxyBlocking<'_> {
         ManagerProxyBlocking::has_folders(self)
     }
 
-    fn list_apps(&self) -> zbus::Result<Vec<AppRow>> {
+    fn list_apps(&self) -> zbus::Result<Vec<AppStatus>> {
         ManagerProxyBlocking::list_apps(self)
     }
 
-    fn relock_seconds(&self) -> zbus::Result<Vec<(String, u64)>> {
-        ManagerProxyBlocking::relock_seconds(self)
+    fn agent_snapshot(&self) -> zbus::Result<AgentSnapshot> {
+        ManagerProxyBlocking::get_agent_snapshot(self)
     }
 
-    fn snapshot(&self) -> zbus::Result<WindowSnapshot> {
-        snapshot_or_legacy(self.window_snapshot(), || {
-            let protected = self.list_apps()?.into_iter().map(|row| row.0).collect();
-            Ok((protected, self.window_states()?))
-        })
-    }
-
-    fn refusals_since_lock(&self) -> zbus::Result<LockRefusals> {
+    fn refusals_since_lock(&self) -> zbus::Result<LockRefusalReport> {
         ManagerProxyBlocking::refusals_since_lock(self)
     }
 }
@@ -149,32 +131,26 @@ pub(super) fn refresh_with(
         || read_refusals(manager.refusals_since_lock()),
         resolve_app_names,
     );
-    // The unfocus delays change with the settings, which a `StateChanged`
-    // does not cover. Read them on every refresh. A failed call keeps the
-    // last good map: a transient bus error is not a reason to drop the clock
-    // of every app.
-    match manager.relock_seconds() {
-        Ok(relock) => {
-            tracker.lock().unwrap().relock = relock.into_iter().collect();
-        }
-        Err(e) => warn!("relock seconds: {e}"),
-    }
     let (read, protected, allowed) = {
         let mut backend = backend.lock().unwrap();
         // A restore may have applied a newer policy during the tray read.
-        let (protected, allowed) = match manager.snapshot() {
+        let snapshot = match manager.agent_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                warn!("window snapshot: {error}");
+                warn!("agent snapshot: {error}");
                 return;
             }
         };
         let read = notifications::next_read();
-        tracker.lock().unwrap().retain_allowed(&allowed);
-        if let Some(backend) = backend.as_mut() {
-            backend.refresh(&protected, &allowed);
+        {
+            let mut tracker = tracker.lock().unwrap();
+            tracker.relock = snapshot.relock_seconds.into_iter().collect();
+            tracker.retain_allowed(&snapshot.window_allowed);
         }
-        (read, protected, allowed)
+        if let Some(backend) = backend.as_mut() {
+            backend.refresh(&snapshot.protected_apps, &snapshot.window_allowed);
+        }
+        (read, snapshot.protected_apps, snapshot.window_allowed)
     };
     publish(read, &protected, &allowed);
 }
@@ -188,11 +164,16 @@ pub(super) fn restore_with(
     let (read, protected, allowed, shown) = {
         let mut backend = backend.lock().unwrap();
         let backend = backend.as_mut()?;
-        let (protected, allowed) = manager.snapshot().ok()?;
+        let snapshot = manager.agent_snapshot().ok()?;
         let read = notifications::next_read();
-        let shown =
-            allowed.iter().any(|id| id == app) && backend.restore(&protected, &allowed, app);
-        (read, protected, allowed, shown)
+        let shown = snapshot.window_allowed.iter().any(|id| id == app)
+            && backend.restore(&snapshot.protected_apps, &snapshot.window_allowed, app);
+        (
+            read,
+            snapshot.protected_apps,
+            snapshot.window_allowed,
+            shown,
+        )
     };
     // Publish outside the backend lock: the notification writes start
     // kwriteconfig6. The policy is read under the notification journal lock.
@@ -200,7 +181,7 @@ pub(super) fn restore_with(
     Some(shown)
 }
 
-pub(super) fn check_lock(backend: &SharedBackend) -> LockReport {
+pub(super) fn check_lock(backend: &SharedBackend) -> WindowLockReport {
     let (generation, check) = (|| -> Option<(u64, Result<WindowReport, NoReport>)> {
         let mut backend = backend.lock().unwrap();
         // No backend means the agent has no window layer at all, for example
@@ -213,14 +194,14 @@ pub(super) fn check_lock(backend: &SharedBackend) -> LockReport {
         // action thread and the caller's report.
         let conn = daemon_reads().ok()?;
         let manager = ManagerProxyBlocking::new(&conn).ok()?;
-        let (protected, allowed) = manager.snapshot().ok()?;
-        if !allowed.is_empty() {
+        let snapshot = manager.agent_snapshot().ok()?;
+        if !snapshot.window_allowed.is_empty() {
             return None;
         }
-        let check = backend.verify(&protected, &allowed);
+        let check = backend.verify(&snapshot.protected_apps, &snapshot.window_allowed);
         // An unlock can complete while the backend is applying the check.
-        let (current, allowed) = manager.snapshot().ok()?;
-        if current != protected || !allowed.is_empty() {
+        let current = manager.agent_snapshot().ok()?;
+        if current.protected_apps != snapshot.protected_apps || !current.window_allowed.is_empty() {
             return None;
         }
         Some(check)
@@ -255,40 +236,6 @@ mod tests {
                 calls.recv_timeout(Duration::from_secs(5)),
                 Err(mpsc::RecvTimeoutError::Disconnected)
             );
-        }
-    }
-
-    #[test]
-    fn only_old_daemons_fall_back_to_separate_window_reads() {
-        let call = zbus::Message::method_call("/Test", "WindowSnapshot")
-            .unwrap()
-            .build(&())
-            .unwrap();
-        let error = |name: &str| {
-            let reply = zbus::Message::error(&call.header(), name)
-                .unwrap()
-                .build(&"failed")
-                .unwrap();
-            zbus::Error::from(reply)
-        };
-        let snapshot = (vec!["mail".to_owned()], vec![]);
-        assert_eq!(
-            snapshot_or_legacy(Ok(snapshot.clone()), || unreachable!()).unwrap(),
-            snapshot
-        );
-        assert_eq!(
-            snapshot_or_legacy(
-                Err(error("org.freedesktop.DBus.Error.UnknownMethod")),
-                || Ok(snapshot.clone())
-            )
-            .unwrap(),
-            snapshot
-        );
-        for name in [
-            "org.freedesktop.DBus.Error.TimedOut",
-            "org.freedesktop.DBus.Error.AccessDenied",
-        ] {
-            assert!(snapshot_or_legacy(Err(error(name)), || unreachable!()).is_err());
         }
     }
 }

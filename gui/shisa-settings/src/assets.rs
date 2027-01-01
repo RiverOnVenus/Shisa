@@ -1,5 +1,5 @@
-//! Embedded SVG icons bundled with the binary, falling back to `gpui-kit`'s
-//! default Lucide asset pack for standard component icons.
+//! Embedded SVG icons bundled with the binary, including the spinner asset
+//! required by `gpui-component`'s `Spinner`.
 
 use gpui_kit::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
@@ -14,6 +14,7 @@ pub const ICON_CLOSE: &str = "shisa/close.svg";
 pub const ICON_CHEVRON_DOWN: &str = "shisa/chevron-down.svg";
 pub const ICON_CHEVRON_RIGHT: &str = "shisa/chevron-right.svg";
 pub const ICON_HELP_CIRCLE: &str = "shisa/help-circle.svg";
+const ICON_LOADER: &str = "icons/loader.svg";
 
 const BUNDLED: &[(&str, &[u8])] = &[
     (
@@ -47,6 +48,7 @@ const BUNDLED: &[(&str, &[u8])] = &[
         ICON_HELP_CIRCLE,
         include_bytes!("../assets/icons/help-circle.svg"),
     ),
+    (ICON_LOADER, include_bytes!("../assets/icons/loader.svg")),
 ];
 
 #[derive(Default)]
@@ -54,19 +56,30 @@ pub struct ShisaAssets;
 
 impl AssetSource for ShisaAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = BUNDLED.iter().find(|(name, _)| *name == path) {
-            return Ok(Some(Cow::Borrowed(bytes)));
-        }
-        gpui_kit::assets::Assets.load(path)
+        Ok(BUNDLED
+            .iter()
+            .find(|(name, _)| *name == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_kit::assets::Assets.list(path)?;
-        for (name, _) in BUNDLED {
-            if name.starts_with(path) {
-                items.push((*name).into());
-            }
-        }
-        Ok(items)
+        Ok(BUNDLED
+            .iter()
+            .filter(|(name, _)| name.starts_with(path))
+            .map(|(name, _)| (*name).into())
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::component::{IconName, IconNamed};
+
+    #[test]
+    fn spinner_loader_icon_is_bundled() {
+        let loader_path = IconName::Loader.path();
+        assert_eq!(loader_path.as_ref(), ICON_LOADER);
+        assert!(ShisaAssets.load(&loader_path).unwrap().is_some());
     }
 }

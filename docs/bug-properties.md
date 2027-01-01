@@ -3,7 +3,7 @@
 This register keeps a concise account of failures that shaped current
 behavior. The [coverage registry](../tests/coverage.tsv) maps each stable
 defect ID to its test, source check, or manual gap. The dated
-[verification log](testing.md#verification-log) records the runs and
+[verification log](verification-log.md) records the runs and
 evidence.
 
 Visual-only changes such as spacing, color, and copy are omitted because

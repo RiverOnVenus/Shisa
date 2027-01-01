@@ -43,7 +43,7 @@ polkit converts the `system-bus-name` subject to the caller's `unix-process` (PI
 
 The settings process calls `RegisterSettings` on a dedicated system-bus connection and watches for `SettingsLocked`. A global `Lock`, including Lock protected apps from the tray or the CLI, and a screen lock send that signal to the registered process. When the process has attempted a settings change and may hold polkit's retained `auth_admin_keep` decision, it exits immediately to end that process-keyed decision, so a desktop handed over after Lock protected apps cannot change protection without the app-lock password. When the process has not attempted a change, it holds no retained decision, so it closes the invalidated registration connection (allowing the daemon to prune its slot), remains resident, and registers a fresh connection for future changes. A registered process whose change arrives after the lock is refused with `settings locked, reopen Shisa Settings`. The process snapshots `SettingsGeneration` before and after it subscribes and registers, so a lock in that gap invalidates the registration even though the daemon had no destination to signal. A second read that fails because the daemon vanished also invalidates it, exiting if a change was attempted or rewatching otherwise. If the process misses a later signal, the period still bounds the decision.
 
-The process stays resident after its windows close, and `shisa-agent` prewarms a windowless resident instance (`--background`) after graphical-session startup, so tray clicks open a window without repeating process startup and system font loading. Any settings change attempt marks the process before sending the privileged request because polkit can store its retained decision even when the change later fails or a lock arrives mid-prompt, so closing the last window or receiving an invalidation after a change attempt exits the process immediately and ends that decision. A process that has not made a change holds no retained decision.
+Any settings change attempt marks the process before sending the privileged request because polkit can store its retained decision even when the change later fails or a lock arrives mid-prompt, so closing the last window or receiving an invalidation after a change attempt exits the process immediately and ends that decision. A process that has not made a change holds no retained decision.
 
 The settings process also watches the owner of the daemon's bus name. A daemon restart creates an empty settings registry, and the bus keeps this subscription alive across the owner change, so an owner change invalidates the registration, exiting when a change was attempted and closing and reregistering otherwise. That ends any process-keyed decision instead of leaving a process whose later changes a lock cannot refuse.
 
@@ -79,6 +79,6 @@ When there is no graphical authentication agent, `shisa unlock <app-id>` can sta
 
 See [Tests and verification](../testing.md) for integration tests and live prompt checks.
 
-The [verification log](../testing.md#verification-log) records tests
+The [verification log](../verification-log.md) records tests
 against the real KDE agent, `pkttyagent`, and PAM. A live manual lock while
 an authentication request is already waiting remains a separate check.

@@ -1,4 +1,5 @@
-use shisa_core::dbus::FolderRow;
+use shisa_core::dbus::FolderStatus;
+use shisa_core::error::{ErrorCode, ShisaError, ShisaResult};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -29,12 +30,16 @@ impl Client {
         self.store.join(uid.to_string()).try_exists()
     }
 
-    pub fn request(&self, uid: u32, action: &str, path: &str) -> Result<Vec<FolderRow>, String> {
+    pub fn request(&self, uid: u32, action: &str, path: &str) -> ShisaResult<Vec<FolderStatus>> {
         if matches!(action, "list" | "lock-all") && matches!(self.registered(uid), Ok(false)) {
             return Ok(Vec::new());
         }
-        self.exchange(uid, action, path)
-            .map_err(|error| format!("folder service: {error}"))?
+        self.exchange(uid, action, path).map_err(|error| {
+            ShisaError::new(
+                ErrorCode::FolderServiceUnavailable,
+                format!("folder service: {error}"),
+            )
+        })?
     }
 
     fn exchange(
@@ -42,7 +47,7 @@ impl Client {
         uid: u32,
         action: &str,
         path: &str,
-    ) -> io::Result<Result<Vec<FolderRow>, String>> {
+    ) -> io::Result<ShisaResult<Vec<FolderStatus>>> {
         let mut socket = UnixStream::connect(&self.socket)?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
@@ -53,8 +58,15 @@ impl Client {
             if line == "ok" {
                 return Ok(Ok(rows));
             }
-            if let Some(message) = line.strip_prefix("error\t") {
-                return Ok(Err(message.into()));
+            if let Some(rest) = line.strip_prefix("error\t") {
+                let err = match rest.split_once('\t') {
+                    Some((code, detail)) => {
+                        let code = ErrorCode::from_wire_code(code).unwrap_or(ErrorCode::IoFailed);
+                        ShisaError::new(code, detail)
+                    }
+                    None => ShisaError::new(ErrorCode::IoFailed, rest),
+                };
+                return Ok(Err(err));
             }
             let Some((status, path)) = line.split_once('\t') else {
                 break;
@@ -62,7 +74,10 @@ impl Client {
             if !valid_path(path) || !matches!(status, "locked" | "unlocked" | "unavailable") {
                 break;
             }
-            rows.push((path.to_owned(), status.to_owned()));
+            rows.push(FolderStatus {
+                path: path.to_owned(),
+                state: status.to_owned(),
+            });
         }
         Err(io::Error::other("incomplete folder service response"))
     }
@@ -117,7 +132,8 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         let error = client.request(1000, "lock-all", "").unwrap_err();
-        assert!(error.starts_with("folder service:"), "{error}");
+        assert_eq!(error.code, ErrorCode::FolderServiceUnavailable);
+        assert!(error.detail.starts_with("folder service:"), "{error}");
         fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -142,7 +158,10 @@ mod tests {
         assert!(client.registered(1000).unwrap());
         assert_eq!(
             client.request(1000, "list", "").unwrap(),
-            vec![("/home/tester/Private".to_string(), "locked".to_string())]
+            vec![FolderStatus {
+                path: "/home/tester/Private".to_string(),
+                state: "locked".to_string(),
+            }]
         );
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);

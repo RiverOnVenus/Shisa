@@ -6,7 +6,7 @@ use crate::state::{
     AppEntry, FaillockStatus, InstalledApp, LaunchEntry, LockRefusalSummary, OutcomeClass,
     SidebarFilter,
 };
-use shisa_core::dbus::AppRow;
+use shisa_core::dbus::{AppStatus, InstalledAppRow};
 use shisa_core::i18n::Language;
 use std::collections::{HashMap, HashSet};
 
@@ -288,17 +288,17 @@ pub fn format_faillock_banner(
 /// Reconciles `rows` with the daemon's `list_apps` reply in place.
 /// Returns any protected rows not present in `rows`, which signals that a full
 /// list reload is needed to include desktop-less protected apps.
-pub fn apply_protection(rows: &mut [AppEntry], protected_list: &[AppRow]) -> Vec<AppRow> {
-    let mut by_id: HashMap<&str, &AppRow> = HashMap::with_capacity(protected_list.len());
+pub fn apply_protection(rows: &mut [AppEntry], protected_list: &[AppStatus]) -> Vec<AppStatus> {
+    let mut by_id: HashMap<&str, &AppStatus> = HashMap::with_capacity(protected_list.len());
     for entry in protected_list {
-        by_id.insert(entry.0.as_str(), entry);
+        by_id.insert(entry.id.as_str(), entry);
     }
     for row in rows.iter_mut() {
         if let Some(entry) = by_id.remove(row.id.as_str()) {
             row.protected = true;
-            row.unlocked = entry.1;
-            row.paths = entry.2.clone();
-            row.effective = entry.3.clone();
+            row.unlocked = entry.unlocked;
+            row.paths = entry.configured_paths.clone();
+            row.effective = entry.effective_paths.clone();
         } else {
             row.protected = false;
             row.unlocked = false;
@@ -308,18 +308,22 @@ pub fn apply_protection(rows: &mut [AppEntry], protected_list: &[AppRow]) -> Vec
     }
     protected_list
         .iter()
-        .filter(|entry| by_id.contains_key(entry.0.as_str()))
+        .filter(|entry| by_id.contains_key(entry.id.as_str()))
         .cloned()
         .collect()
 }
 
-pub fn merge_apps(installed: Vec<(String, String, String)>, protected: &[AppRow]) -> Vec<AppEntry> {
+pub fn merge_apps(installed: Vec<InstalledAppRow>, protected: &[AppStatus]) -> Vec<AppEntry> {
     let mut rows: Vec<AppEntry> = installed
         .into_iter()
-        .map(|(id, name, icon)| AppEntry {
-            name: if name.is_empty() { id.clone() } else { name },
-            id,
-            icon,
+        .map(|app| AppEntry {
+            name: if app.name.is_empty() {
+                app.id.clone()
+            } else {
+                app.name
+            },
+            id: app.id,
+            icon: app.icon,
             protected: false,
             unlocked: false,
             paths: Vec::new(),
@@ -327,15 +331,15 @@ pub fn merge_apps(installed: Vec<(String, String, String)>, protected: &[AppRow]
         })
         .collect();
     let missing = apply_protection(&mut rows, protected);
-    for (id, unlocked, paths, effective) in missing {
+    for app in missing {
         rows.push(AppEntry {
-            name: id.clone(),
-            id,
+            name: app.id.clone(),
+            id: app.id,
             icon: String::new(),
             protected: true,
-            unlocked,
-            paths,
-            effective,
+            unlocked: app.unlocked,
+            paths: app.configured_paths,
+            effective: app.effective_paths,
         });
     }
     rows
@@ -560,20 +564,24 @@ mod tests {
 
     #[test]
     fn merge_apps_and_apply_protection_keep_desktop_less_protected_apps() {
-        let installed = vec![("org.kde.kwrite".into(), "KWrite".into(), "kwrite".into())];
+        let installed = vec![InstalledAppRow {
+            id: "org.kde.kwrite".into(),
+            name: "KWrite".into(),
+            icon: "kwrite".into(),
+        }];
         let protected = vec![
-            (
-                "org.kde.kwrite".into(),
-                true,
-                vec!["/usr/bin/kwrite".into()],
-                vec!["/usr/bin/kwrite".into()],
-            ),
-            (
-                "custom.app".into(),
-                false,
-                vec!["/opt/custom".into()],
-                vec!["/opt/custom".into()],
-            ),
+            AppStatus {
+                id: "org.kde.kwrite".into(),
+                unlocked: true,
+                configured_paths: vec!["/usr/bin/kwrite".into()],
+                effective_paths: vec!["/usr/bin/kwrite".into()],
+            },
+            AppStatus {
+                id: "custom.app".into(),
+                unlocked: false,
+                configured_paths: vec!["/opt/custom".into()],
+                effective_paths: vec!["/opt/custom".into()],
+            },
         ];
         let mut rows = merge_apps(installed, &protected);
         assert_eq!(rows.len(), 2);
@@ -583,16 +591,16 @@ mod tests {
 
         let missing = apply_protection(
             &mut rows,
-            &[(
-                "another.app".into(),
-                false,
-                vec!["/opt/another".into()],
-                vec![],
-            )],
+            &[AppStatus {
+                id: "another.app".into(),
+                unlocked: false,
+                configured_paths: vec!["/opt/another".into()],
+                effective_paths: vec![],
+            }],
         );
         assert!(!rows[0].protected);
         assert!(!rows[1].protected);
         assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].0, "another.app");
+        assert_eq!(missing[0].id, "another.app");
     }
 }

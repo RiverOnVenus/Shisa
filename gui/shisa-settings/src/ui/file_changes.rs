@@ -254,8 +254,8 @@ impl FileChangesCard {
                 }
                 match recent {
                     Ok(status) => {
-                        if card.recent != status {
-                            card.recent = status;
+                        if card.recent.as_ref() != Some(&status) {
+                            card.recent = Some(status);
                             changed = true;
                         }
                     }

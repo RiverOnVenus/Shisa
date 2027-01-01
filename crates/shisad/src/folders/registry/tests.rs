@@ -67,12 +67,18 @@ fn folder_state_survives_restart_without_changing_the_path() {
         let mut registry = Registry::load(file).unwrap();
         assert_eq!(
             registry.apply(fake, "list", "").unwrap(),
-            [(FIRST.into(), "unlocked".into())]
+            [FolderStatus {
+                path: FIRST.into(),
+                state: "unlocked".into(),
+            }]
         );
         registry.apply(fake, "lock-all", "").unwrap();
         assert_eq!(
             registry.apply(fake, "list", "").unwrap(),
-            [(FIRST.into(), "locked".into())]
+            [FolderStatus {
+                path: FIRST.into(),
+                state: "locked".into(),
+            }]
         );
         registry.apply(fake, "release-all", "").unwrap();
         assert!(fake.mounted.borrow().is_empty());
@@ -120,8 +126,14 @@ fn global_lock_continues_after_failure_and_reports_partial_results() {
         assert_eq!(
             registry.apply(fake, "list", "").unwrap(),
             [
-                (FIRST.into(), "unavailable".into()),
-                (SECOND.into(), "locked".into())
+                FolderStatus {
+                    path: FIRST.into(),
+                    state: "unavailable".into(),
+                },
+                FolderStatus {
+                    path: SECOND.into(),
+                    state: "locked".into(),
+                },
             ]
         );
     });

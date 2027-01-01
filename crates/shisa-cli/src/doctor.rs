@@ -7,24 +7,24 @@
 //! accepts it, and the CLI never reads the credential files to find out.
 
 use shisa_core::dbus::{
-    DiagRow, FaillockRow, ManagerProxyBlocking, WINDOW_BUS_NAME, method_absent, service_absent,
+    DaemonDiagnostics, FaillockInfo, ManagerProxyBlocking, WINDOW_BUS_NAME, service_absent,
 };
 use shisa_core::i18n::{FAILLOCK_RESET_CMD, Language, faillock_remaining_text};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::{shown, text};
+use crate::{shown_zbus, text};
 
 /// The editor the agent runs to change Plasma's notification settings. Keep
 /// in step with `KWRITECONFIG` in the agent's notification layer.
 const KWRITECONFIG: &str = "/usr/bin/kwriteconfig6";
 
 /// What the checks found. `daemon` is the `Diagnostics` reply, or the
-/// error text. `faillock` is `None` when the daemon is unreachable or predates
-/// `FaillockStatus`. `agent` is `None` when the session bus could not be asked.
+/// error text. `faillock` is `None` when the daemon is unreachable.
+/// `agent` is `None` when the session bus could not be asked.
 pub(crate) struct Findings {
-    pub daemon: Result<DiagRow, DaemonError>,
-    pub faillock: Option<FaillockRow>,
+    pub daemon: Result<DaemonDiagnostics, DaemonError>,
+    pub faillock: Option<FaillockInfo>,
     pub agent: Option<bool>,
     pub editor: bool,
 }
@@ -65,24 +65,22 @@ pub(crate) fn connect() -> zbus::Result<ManagerProxyBlocking<'static>> {
     ManagerProxyBlocking::new(&conn)
 }
 
-fn read_daemon(language: Language) -> (Result<DiagRow, DaemonError>, Option<FaillockRow>) {
+fn read_daemon(
+    language: Language,
+) -> (Result<DaemonDiagnostics, DaemonError>, Option<FaillockInfo>) {
     let manager = match connect() {
         Ok(manager) => manager,
-        Err(e) => return (Err(DaemonError::Other(shown(e, language))), None),
+        Err(e) => return (Err(DaemonError::Other(shown_zbus(&e, language))), None),
     };
     let diag = manager.diagnostics().map_err(|e| {
         if service_absent(&e) {
             DaemonError::Absent
         } else {
-            DaemonError::Other(shown(e, language))
+            DaemonError::Other(shown_zbus(&e, language))
         }
     });
     let faillock = if diag.is_ok() {
-        match manager.faillock_status() {
-            Ok(row) => Some(row),
-            Err(e) if method_absent(&e) => None,
-            Err(_) => None,
-        }
+        manager.faillock_status().ok()
     } else {
         None
     };
@@ -143,7 +141,11 @@ pub(crate) fn report(
     let mut healthy = true;
     let t = |zh, en| text(language, zh, en);
     match &findings.daemon {
-        Ok((version, _, _, failed, apps, marked, config, ready, config_failed)) => {
+        Ok(diag) => {
+            let version = &diag.version;
+            let apps = diag.apps;
+            let marked = diag.marked;
+            let config = &diag.config_path;
             let what = match language {
                 Language::ZhCn => {
                     format!("shisad {version} 正在运行，{apps} 个受保护应用，{marked} 个路径已生效")
@@ -167,7 +169,7 @@ pub(crate) fn report(
                 );
                 line(&mut lines, false, what, Some(fix), language);
             }
-            if *ready {
+            if diag.admin_ready {
                 line(
                     &mut lines,
                     true,
@@ -189,7 +191,14 @@ pub(crate) fn report(
                     language,
                 );
             }
-            if let Some((true, true, failures, deny, remaining_seconds)) = findings.faillock {
+            if let Some(FaillockInfo {
+                known: true,
+                locked: true,
+                failures,
+                deny,
+                remaining_seconds,
+            }) = findings.faillock
+            {
                 healthy = false;
                 let remaining = faillock_remaining_text(remaining_seconds, language);
                 let what = match language {
@@ -208,7 +217,7 @@ pub(crate) fn report(
                 };
                 line(&mut lines, false, what, Some(FAILLOCK_RESET_CMD), language);
             }
-            if *config_failed != 0 {
+            if diag.config_failed_ms != 0 {
                 healthy = false;
                 let what = match language {
                     Language::ZhCn => format!("shisad 读不了配置文件 {config}，沿用上次可用的策略"),
@@ -224,7 +233,7 @@ pub(crate) fn report(
                     language,
                 );
             }
-            if *failed != 0 {
+            if diag.failed_ms != 0 {
                 healthy = false;
                 let what = t(
                     "上次重载有路径没能标记，见 shisa status 中的未生效路径",
@@ -317,15 +326,30 @@ pub(crate) fn report(
 mod tests {
     use super::*;
 
-    fn healthy_daemon() -> DiagRow {
-        let config = "/etc/shisa/users/me.toml".to_owned();
-        ("1.0.0".into(), 1, 1, 0, 2, 3, config, true, 0)
+    fn healthy_daemon() -> DaemonDiagnostics {
+        DaemonDiagnostics {
+            version: "1.0.0".into(),
+            started_ms: 1,
+            reloaded_ms: 1,
+            failed_ms: 0,
+            apps: 2,
+            marked: 3,
+            config_path: "/etc/shisa/users/me.toml".to_owned(),
+            admin_ready: true,
+            config_failed_ms: 0,
+        }
     }
 
-    fn findings(daemon: Result<DiagRow, DaemonError>, agent: Option<bool>) -> Findings {
+    fn findings(daemon: Result<DaemonDiagnostics, DaemonError>, agent: Option<bool>) -> Findings {
         Findings {
             daemon,
-            faillock: Some((true, false, 0, 3, 0)),
+            faillock: Some(FaillockInfo {
+                known: true,
+                locked: false,
+                failures: 0,
+                deny: 3,
+                remaining_seconds: 0,
+            }),
             agent,
             editor: true,
         }
@@ -353,10 +377,10 @@ mod tests {
     #[test]
     fn each_problem_is_named_with_its_fix() {
         let mut daemon = healthy_daemon();
-        daemon.0 = "0.9.0".into();
-        daemon.3 = 5;
-        daemon.7 = false;
-        daemon.8 = 7;
+        daemon.version = "0.9.0".into();
+        daemon.failed_ms = 5;
+        daemon.admin_ready = false;
+        daemon.config_failed_ms = 7;
         let (lines, healthy) = report(&findings(Ok(daemon), Some(false)), "1.0.0", Language::En);
         assert!(!healthy);
         assert_eq!(problems(&lines).len(), 5, "{lines:#?}");
@@ -407,7 +431,13 @@ mod tests {
     #[test]
     fn a_faillock_lockout_is_reported_as_a_problem_with_reset_command() {
         let mut timed = findings(Ok(healthy_daemon()), Some(true));
-        timed.faillock = Some((true, true, 3, 3, 420));
+        timed.faillock = Some(FaillockInfo {
+            known: true,
+            locked: true,
+            failures: 3,
+            deny: 3,
+            remaining_seconds: 420,
+        });
         for language in [Language::En, Language::ZhCn] {
             let (lines, healthy) = report(&timed, "1.0.0", language);
             assert!(!healthy, "{lines:#?}");
@@ -417,13 +447,19 @@ mod tests {
         }
 
         let mut permanent = findings(Ok(healthy_daemon()), Some(true));
-        permanent.faillock = Some((true, true, 3, 3, -1));
+        permanent.faillock = Some(FaillockInfo {
+            known: true,
+            locked: true,
+            failures: 3,
+            deny: 3,
+            remaining_seconds: -1,
+        });
         let (lines, healthy) = report(&permanent, "1.0.0", Language::ZhCn);
         assert!(!healthy, "{lines:#?}");
         assert!(lines.join("\n").contains("需手动解除"), "{lines:#?}");
 
         let mut unknown = findings(Ok(healthy_daemon()), Some(true));
-        unknown.faillock = Some((false, false, 0, 0, 0));
+        unknown.faillock = Some(FaillockInfo::default());
         assert!(report(&unknown, "1.0.0", Language::En).1);
 
         let mut old_daemon = findings(Ok(healthy_daemon()), Some(true));

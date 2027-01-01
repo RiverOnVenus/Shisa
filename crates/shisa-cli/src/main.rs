@@ -10,7 +10,7 @@
 mod doctor;
 mod report;
 
-use shisa_core::dbus::{AppRow, LockReport, ManagerProxyBlocking, service_absent};
+use shisa_core::dbus::{AppStatus, ManagerProxyBlocking, WindowLockReport, service_absent};
 use shisa_core::i18n::{self, Language, lock_report_text};
 use shisa_core::plasma_notifications;
 use std::collections::BTreeSet;
@@ -190,9 +190,9 @@ fn text(language: Language, zh: &'static str, en: &'static str) -> &'static str 
     }
 }
 
-/// The daemon's own errors are English. Show them in the caller's language.
-fn shown(error: impl std::fmt::Display, language: Language) -> String {
-    i18n::error_text(&error.to_string(), language)
+/// Format a D-Bus error using its structured error code in the caller's language.
+fn shown_zbus(error: &zbus::Error, language: Language) -> String {
+    i18n::zbus_error_text(error, language)
 }
 
 fn manager(language: Language) -> Result<ManagerProxyBlocking<'static>, String> {
@@ -291,9 +291,9 @@ fn status(language: Language) -> i32 {
             // (docs/subsystems/configuration.md).
             let config_failed = apps.is_empty()
                 && match manager.diagnostics() {
-                    Ok((_, _, _, _, _, _, _, _, failed)) => failed != 0,
+                    Ok(diag) => diag.config_failed_ms != 0,
                     Err(e) => {
-                        eprintln!("shisa: {}", shown(e, language));
+                        eprintln!("shisa: {}", shown_zbus(&e, language));
                         return 1;
                     }
                 };
@@ -308,7 +308,7 @@ fn status(language: Language) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("shisa: {}", shown(e, language));
+            eprintln!("shisa: {}", shown_zbus(&e, language));
             1
         }
     }
@@ -320,7 +320,7 @@ fn status(language: Language) -> i32 {
 /// daemon could not read: the second one used to print the same "no protected
 /// apps" hint and left the user looking for a setting that was never lost.
 fn status_lines(
-    apps: &[AppRow],
+    apps: &[AppStatus],
     config_failed: bool,
     recognized: &BTreeSet<String>,
     language: Language,
@@ -359,8 +359,9 @@ fn status_lines(
         };
     }
     let mut lines = Vec::new();
-    for (id, unlocked, paths, effective) in apps {
-        let state = match (unlocked, language) {
+    for app in apps {
+        let id = &app.id;
+        let state = match (app.unlocked, language) {
             (true, Language::ZhCn) => "已认证",
             (false, Language::ZhCn) => "需认证",
             (true, Language::En) => "authorized",
@@ -373,8 +374,8 @@ fn status_lines(
             Language::ZhCn => format!("{state} {id}"),
             Language::En => format!("{state:<10} {id}"),
         });
-        for path in paths {
-            if effective.contains(path) {
+        for path in &app.configured_paths {
+            if app.effective_paths.contains(path) {
                 lines.push(format!("       {path}"));
             } else {
                 lines.push(format!(
@@ -413,16 +414,17 @@ enum Effect {
     Missing,
 }
 
-fn effect_from_rows(apps: &[AppRow], app: &str) -> Effect {
-    let Some((_, _, paths, effective)) = apps.iter().find(|row| row.0 == app) else {
+fn effect_from_rows(apps: &[AppStatus], app: &str) -> Effect {
+    let Some(entry) = apps.iter().find(|row| row.id == app) else {
         return Effect::Missing;
     };
-    let missing: Vec<String> = paths
+    let missing: Vec<String> = entry
+        .configured_paths
         .iter()
-        .filter(|path| !effective.contains(path))
+        .filter(|path| !entry.effective_paths.contains(path))
         .cloned()
         .collect();
-    if effective.is_empty() {
+    if entry.effective_paths.is_empty() {
         Effect::Unmarked(missing)
     } else if missing.is_empty() {
         Effect::Full
@@ -532,7 +534,7 @@ fn protect(app: String, on: bool, language: Language) -> i32 {
             }
         }
         Err(e) => {
-            eprintln!("shisa: {}", shown(e, language));
+            eprintln!("shisa: {}", shown_zbus(&e, language));
             if !print_faillock_hint(&manager, language) {
                 eprintln!(
                     "{}",
@@ -556,17 +558,17 @@ fn resolve(app: String, language: Language) -> i32 {
     let env = shisa_core::desktop::Env::current();
     if let Ok(manager) = manager(language) {
         match manager.resolve_app(&app) {
-            Ok((paths, notes)) => {
+            Ok(resolved) => {
                 let name = shisa_core::desktop::display_name(&app, &env);
                 if name == app {
                     println!("{app}");
                 } else {
                     println!("{app}  {name}");
                 }
-                for path in &paths {
+                for path in &resolved.paths {
                     println!("  {path}");
                 }
-                for note in &notes {
+                for note in &resolved.caveats {
                     println!("  {} {note}", text(language, "注意：", "note:"));
                 }
                 return 0;
@@ -574,7 +576,7 @@ fn resolve(app: String, language: Language) -> i32 {
             // No daemon on the bus: the local scan is the best answer left.
             Err(e) if service_absent(&e) => {}
             Err(e) => {
-                eprintln!("shisa: {app}: {}", shown(e, language));
+                eprintln!("shisa: {app}: {}", shown_zbus(&e, language));
                 return 1;
             }
         }
@@ -596,7 +598,7 @@ fn resolve(app: String, language: Language) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("shisa: {app}: {}", shown(e, language));
+            eprintln!("shisa: {app}: {e}");
             1
         }
     }
@@ -616,20 +618,20 @@ fn folder(action: &str, path: &str, notify: bool, language: Language) -> i32 {
         if action == "list" {
             let rows = manager
                 .list_folders()
-                .map_err(|error| shown(error, language))?;
+                .map_err(|error| shown_zbus(&error, language))?;
             if rows.is_empty() {
                 println!(
                     "{}",
                     text(language, "没有受保护的文件夹", "No protected folders")
                 );
             }
-            for (path, status) in rows {
-                let label = match status.as_str() {
+            for row in rows {
+                let label = match row.state.as_str() {
                     "locked" => text(language, "已锁定", "locked"),
                     "unlocked" => text(language, "已解锁", "unlocked"),
                     _ => text(language, "不可用", "unavailable"),
                 };
-                println!("{label}\t{path}");
+                println!("{label}\t{}", row.path);
             }
             return Ok(());
         }
@@ -640,13 +642,13 @@ fn folder(action: &str, path: &str, notify: bool, language: Language) -> i32 {
             .trim_end_matches('/');
         let rows = manager
             .list_folders()
-            .map_err(|error| shown(error, language))?;
-        let registered = rows.iter().any(|(entry, _)| entry == path);
+            .map_err(|error| shown_zbus(&error, language))?;
+        let registered = rows.iter().any(|entry| entry.path == path);
         let action = folder_action(action, registered);
         let _agent = (!notify && action != "lock").then(PtyAgent::start);
         manager
             .folder(action, path)
-            .map_err(|error| shown(error, language))?;
+            .map_err(|error| shown_zbus(&error, language))?;
         let message = match action {
             "protect" | "lock" => text(
                 language,
@@ -717,13 +719,13 @@ fn lock(app: String, language: Language) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("shisa: {}", shown(e, language));
+            eprintln!("shisa: {}", shown_zbus(&e, language));
             1
         }
     }
 }
 
-fn verify_lock_report() -> zbus::Result<LockReport> {
+fn verify_lock_report() -> zbus::Result<WindowLockReport> {
     use shisa_core::dbus::{WINDOW_BUS_NAME, WINDOW_INTERFACE, WINDOW_PATH};
     let conn = zbus::blocking::connection::Builder::session()?
         .method_timeout(Duration::from_secs(5))
@@ -757,7 +759,7 @@ fn unlock_dbus(app: &str, language: Language) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("shisa: {}", shown(e, language));
+            eprintln!("shisa: {}", shown_zbus(&e, language));
             print_faillock_hint(&manager, language);
             1
         }
@@ -955,18 +957,18 @@ mod tests {
     #[test]
     fn status_marks_paths_without_a_mark() {
         let apps = vec![
-            (
-                "app".into(),
-                false,
-                vec!["/usr/bin/app".into(), "/opt/missing".into()],
-                vec!["/usr/bin/app".into()],
-            ),
-            (
-                "other".into(),
-                true,
-                vec!["/usr/bin/other".into()],
-                vec!["/usr/bin/other".into()],
-            ),
+            AppStatus {
+                id: "app".into(),
+                unlocked: false,
+                configured_paths: vec!["/usr/bin/app".into(), "/opt/missing".into()],
+                effective_paths: vec!["/usr/bin/app".into()],
+            },
+            AppStatus {
+                id: "other".into(),
+                unlocked: true,
+                configured_paths: vec!["/usr/bin/other".into()],
+                effective_paths: vec!["/usr/bin/other".into()],
+            },
         ];
         let recognized = BTreeSet::from(["app".into()]);
         assert_eq!(
@@ -1032,20 +1034,25 @@ mod tests {
 
     #[test]
     fn a_saved_protection_reports_paths_that_did_not_take_effect() {
-        let rows: Vec<AppRow> = vec![
-            (
-                "full".into(),
-                false,
-                vec!["/usr/bin/app".into()],
-                vec!["/usr/bin/app".into()],
-            ),
-            (
-                "partial".into(),
-                false,
-                vec!["/usr/bin/app".into(), "/opt/missing".into()],
-                vec!["/usr/bin/app".into()],
-            ),
-            ("none".into(), false, vec!["/opt/missing".into()], vec![]),
+        let rows = vec![
+            AppStatus {
+                id: "full".into(),
+                unlocked: false,
+                configured_paths: vec!["/usr/bin/app".into()],
+                effective_paths: vec!["/usr/bin/app".into()],
+            },
+            AppStatus {
+                id: "partial".into(),
+                unlocked: false,
+                configured_paths: vec!["/usr/bin/app".into(), "/opt/missing".into()],
+                effective_paths: vec!["/usr/bin/app".into()],
+            },
+            AppStatus {
+                id: "none".into(),
+                unlocked: false,
+                configured_paths: vec!["/opt/missing".into()],
+                effective_paths: vec![],
+            },
         ];
         assert_eq!(effect_from_rows(&rows, "full"), Effect::Full);
         assert_eq!(
@@ -1064,17 +1071,17 @@ mod tests {
         use shisa_core::dbus::{LOCK_CONFIRMED, LOCK_NO_LAYER, LOCK_PARTIAL, LOCK_UNCONFIRMED};
 
         let report =
-            |status: u8, matched: u64, hidden: u64, missed: Vec<(&str, u32)>| -> LockReport {
-                (
+            |status: u8, matched: u64, hidden: u64, missed: Vec<(&str, u32)>| -> WindowLockReport {
+                WindowLockReport {
                     status,
-                    1,
+                    generation: 1,
                     matched,
                     hidden,
-                    missed
+                    missed: missed
                         .into_iter()
                         .map(|(app, count)| (app.to_string(), count))
                         .collect(),
-                )
+                }
             };
         assert_eq!(
             lock_report_text(&report(LOCK_CONFIRMED, 2, 2, vec![]), Language::ZhCn),
