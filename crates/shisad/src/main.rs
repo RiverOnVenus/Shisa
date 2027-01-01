@@ -421,11 +421,13 @@ fn on_request(
         });
         return;
     }
-    let timeout = state
-        .lock()
-        .unwrap()
-        .prompt_timeout(uid)
-        .unwrap_or(DEFAULT_WAIT);
+    let (timeout, unlock_all) = {
+        let state = state.lock().unwrap();
+        (
+            state.prompt_timeout(uid).unwrap_or(DEFAULT_WAIT),
+            state.would_unlock_others(uid, &app),
+        )
+    };
     // polkit names this process as the subject. Without a start time the pid
     // could be reused before polkit looks at it.
     let Some(start) = RealProcs.stat(pid).map(|(_, start)| start) else {
@@ -463,6 +465,7 @@ fn on_request(
             uid,
             app: app.clone(),
             action: POLKIT_LAUNCH,
+            unlock_all,
             subject: polkit::Subject::Process {
                 pid: pid as u32,
                 start,
@@ -751,7 +754,10 @@ fn main() {
                         // refresh. Wake the agent so a setting change takes
                         // effect now instead of at the next 60 s refresh.
                         // Grace changes announce revoked tickets during reload.
-                        if applied && !app.is_empty() && !matches!(change, Change::Grace(_)) {
+                        if applied
+                            && !app.is_empty()
+                            && !matches!(change, Change::Grace(_) | Change::GraceUntilLock(_))
+                        {
                             let unlocked =
                                 state.lock().unwrap().has_ticket(uid, &app, Instant::now());
                             let _ = bus.send(Msg::StateChanged { uid, app, unlocked });
@@ -948,6 +954,7 @@ fn main() {
                             uid,
                             app: app.clone(),
                             action: POLKIT_CHANGE,
+                            unlock_all: false,
                             subject: polkit::Subject::BusName(sender),
                             deadline,
                         },
@@ -974,11 +981,13 @@ fn main() {
                         fail(id, "too many pending authentication requests");
                         continue;
                     }
-                    let timeout = state
-                        .lock()
-                        .unwrap()
-                        .prompt_timeout(uid)
-                        .unwrap_or(DEFAULT_WAIT);
+                    let (timeout, unlock_all) = {
+                        let state = state.lock().unwrap();
+                        (
+                            state.prompt_timeout(uid).unwrap_or(DEFAULT_WAIT),
+                            action == POLKIT_LAUNCH && state.would_unlock_others(uid, &app),
+                        )
+                    };
                     let deadline = Instant::now() + timeout;
                     polkit::spawn(
                         &checks,
@@ -989,6 +998,7 @@ fn main() {
                             uid,
                             app,
                             action,
+                            unlock_all,
                             subject: polkit::Subject::BusName(sender),
                             deadline,
                         },
@@ -1052,14 +1062,21 @@ fn main() {
                                 });
                                 continue;
                             }
-                            let result = match granted {
-                                Some(_) => Ok(()),
-                                None => Err("app is no longer protected".to_string()),
+                            let (result, also_unlocked) = match granted {
+                                Some(grant) => (Ok(()), grant.also_unlocked),
+                                None => (Err("app is no longer protected".to_string()), Vec::new()),
                             };
                             let _ = bus_tx.send(Msg::ChangeDone { id, result });
                             let unlocked =
                                 state.lock().unwrap().has_ticket(uid, &app, Instant::now());
                             let _ = bus_tx.send(Msg::StateChanged { uid, app, unlocked });
+                            for other in also_unlocked {
+                                let _ = bus_tx.send(Msg::StateChanged {
+                                    uid,
+                                    app: other,
+                                    unlocked: true,
+                                });
+                            }
                             continue;
                         }
                         // A launch request: only the execs that waited on this
@@ -1078,16 +1095,19 @@ fn main() {
                         // letting the answer reopen the app. The state lock
                         // holds the lock's own revocation, so the check and
                         // the grant cannot interleave with it.
-                        let revoked = {
+                        let (revoked, also_unlocked) = {
                             let mut st = state.lock().unwrap();
                             if held
                                 .iter()
                                 .any(|p| p.revocation != st.revocation(uid, &app))
                             {
-                                true
+                                (true, Vec::new())
                             } else {
-                                st.grant_for_held_exec(uid, &app, Instant::now());
-                                false
+                                let also = st
+                                    .grant_for_held_exec(uid, &app, Instant::now())
+                                    .map(|grant| grant.also_unlocked)
+                                    .unwrap_or_default();
+                                (false, also)
                             }
                         };
                         if revoked {
@@ -1103,6 +1123,13 @@ fn main() {
                         allow_held(&state, &activity, uid, &app, held);
                         let unlocked = state.lock().unwrap().has_ticket(uid, &app, Instant::now());
                         let _ = bus_tx.send(Msg::StateChanged { uid, app, unlocked });
+                        for other in also_unlocked {
+                            let _ = bus_tx.send(Msg::StateChanged {
+                                uid,
+                                app: other,
+                                unlocked: true,
+                            });
+                        }
                     }
                 }
             }
@@ -1218,7 +1245,7 @@ mod tests {
 
     #[test]
     fn a_complete_load_clears_an_earlier_mark_failure() {
-        use policy::{AppPolicy, UserPolicy};
+        use policy::{AppPolicy, Grace, UserPolicy};
         let diag = diag::Diag::new(PathBuf::from("/nonexistent"));
         diag.note_failure();
         assert!(diag.failed() > 0);
@@ -1233,13 +1260,14 @@ mod tests {
             UserPolicy {
                 name: "u".into(),
                 prompt_timeout: Duration::from_secs(60),
-                global_grace: Duration::from_secs(300),
+                global_grace: Grace::Timed(Duration::from_secs(300)),
+                unlock_all_on_auth: false,
                 clear_on_lock: true,
                 clear_clipboard_on_lock: false,
                 disable_recent_files: false,
                 apps: vec![AppPolicy {
                     id: "a".into(),
-                    grace: Duration::from_secs(300),
+                    grace: Grace::Timed(Duration::from_secs(300)),
                     autostart: false,
                     relock: Duration::ZERO,
                     hide_notifications: false,

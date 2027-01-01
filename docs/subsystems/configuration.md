@@ -30,6 +30,16 @@ start has no last good policy to fall back to. The
 global `Lock` clear the current clipboard and Klipper history in the user's
 session (see [Lock protected apps](window-management.md#lock-protected-apps-and-its-result)).
 
+`grace_until_lock` (in `[global]` or per `[[apps]]`) and `unlock_all_on_auth`
+(in `[global]`) are likewise omitted when false for downgrade compatibility.
+When `grace_until_lock = true`, granted tickets do not expire on a timer and
+remain valid until locked, changed, or restarted; an explicit per-app
+`grace_seconds` overrides a global `grace_until_lock`. When
+`unlock_all_on_auth = true`, authenticating one protected app also grants
+tickets (without revealing hidden windows) to every other protected app whose
+effective grace is non-zero. Both are exposed on the system bus through
+`GraceUntilLock(app_id)`, `UnlockAllOnAuth()`, and `SetOption`.
+
 `disable_recent_files` is omitted when false. Enabling it makes the settings
 window ask the agent to sync the user configuration after the authenticated
 change. The agent sets `[RecentDocuments] UseRecent=false` in `kdeglobals`,

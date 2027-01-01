@@ -196,6 +196,12 @@ pub trait Manager {
     /// Global grace period, whether the screen lock drops tickets, and the
     /// wait limit.
     fn global_config(&self) -> zbus::Result<(u64, bool, u64)>;
+    /// Whether the effective grace policy for `app_id` (or the global default
+    /// when empty) keeps tickets valid until locked.
+    fn grace_until_lock(&self, app_id: &str) -> zbus::Result<bool>;
+    /// Whether authenticating any protected app also grants tickets for every
+    /// other protected app whose grace period is non-zero.
+    fn unlock_all_on_auth(&self) -> zbus::Result<bool>;
     /// Whether a global lock clears the clipboard and Klipper history.
     fn clear_clipboard_on_lock(&self) -> zbus::Result<bool>;
     /// Whether recent files and locations tracking is disabled.

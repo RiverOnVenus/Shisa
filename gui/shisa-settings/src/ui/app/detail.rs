@@ -49,11 +49,12 @@ impl SettingsView {
         let mut section = section_block(false, colors)
             .child(section_heading(t(lang, "app.section.policy"), colors))
             .child(
-                setting_row(narrow || self.custom_grace)
+                setting_row(narrow || self.custom_grace || config.grace_until_lock.is_some())
                     .child(column().child(label(t(lang, "app.grace.name"), colors.fg)))
                     .child(self.grace_picker(false, narrow, window, cx)),
             );
-        let relock_keys: &[&str] = if config.grace == 0 {
+        let relock_keys: &[&str] = if config.grace == 0 && !config.grace_until_lock.unwrap_or(false)
+        {
             &["app.relock.authOnly"]
         } else {
             &["app.relock.help", "app.relock.warn"]

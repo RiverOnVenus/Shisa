@@ -10,7 +10,7 @@ use shisad::diag::Diag;
 use shisad::events::{Event, Events};
 use shisad::folders;
 use shisad::policy::Change;
-use shisad::policy::{AppPolicy, NotificationHidingMode, Policy, State, UserPolicy};
+use shisad::policy::{AppPolicy, Grace, NotificationHidingMode, Policy, State, UserPolicy};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -96,7 +96,7 @@ fn uid() -> u32 {
 fn state() -> Arc<Mutex<State>> {
     let app = AppPolicy {
         id: "app".into(),
-        grace: Duration::from_secs(300),
+        grace: Grace::Timed(Duration::from_secs(300)),
         autostart: false,
         relock: Duration::ZERO,
         hide_notifications: false,
@@ -108,7 +108,8 @@ fn state() -> Arc<Mutex<State>> {
     let user = UserPolicy {
         name: "tester".into(),
         prompt_timeout: Duration::from_secs(5),
-        global_grace: Duration::from_secs(300),
+        global_grace: Grace::Timed(Duration::from_secs(300)),
+        unlock_all_on_auth: false,
         clear_on_lock: true,
         clear_clipboard_on_lock: true,
         disable_recent_files: false,
@@ -118,7 +119,8 @@ fn state() -> Arc<Mutex<State>> {
     let other = UserPolicy {
         name: "nobody".into(),
         prompt_timeout: Duration::from_secs(5),
-        global_grace: Duration::from_secs(300),
+        global_grace: Grace::Timed(Duration::from_secs(300)),
+        unlock_all_on_auth: false,
         clear_on_lock: true,
         clear_clipboard_on_lock: false,
         disable_recent_files: false,
@@ -203,6 +205,9 @@ fn interface_and_settings_changes() {
     manager.lock("app").unwrap();
     manager.lock("").unwrap();
     assert_eq!(manager.global_config().unwrap(), (300, true, 5));
+    assert!(!manager.grace_until_lock("").unwrap());
+    assert!(!manager.grace_until_lock("app").unwrap());
+    assert!(!manager.unlock_all_on_auth().unwrap());
     assert!(manager.clear_clipboard_on_lock().unwrap());
     assert!(!manager.disable_recent_files().unwrap());
     // Unprivileged tests may not have permission on /run/faillock/shisa-lock,
@@ -410,6 +415,14 @@ fn interface_and_settings_changes() {
     );
     assert!(bad.is_err());
     // Values the daemon would not use as written never reach the event loop.
+    let bad = manager.set_option(
+        "app",
+        "unlock_all_on_auth",
+        zbus::zvariant::Value::from(true),
+    );
+    assert!(bad.is_err());
+    let bad = manager.set_option("", "grace_until_lock", zbus::zvariant::Value::from(1u64));
+    assert!(bad.is_err());
     let bad = manager.set_option("", "grace_seconds", zbus::zvariant::Value::from(u64::MAX));
     assert!(bad.is_err());
     let bad = manager.set_option(

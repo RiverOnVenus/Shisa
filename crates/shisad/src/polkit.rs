@@ -131,6 +131,7 @@ pub struct Request {
     pub uid: u32,
     pub app: String,
     pub action: &'static str,
+    pub unlock_all: bool,
     pub subject: Subject,
     pub deadline: Instant,
 }
@@ -169,6 +170,7 @@ fn run(request: Request, guard: Arc<Guard>) {
         uid,
         app,
         action,
+        unlock_all,
         subject,
         deadline,
     } = request;
@@ -236,9 +238,21 @@ fn run(request: Request, guard: Arc<Guard>) {
             _ => "Shisa Settings".to_string(),
         }
     } else {
-        desktop()
-            .map(|env| shisa_core::desktop::display_name(&app, &env))
-            .unwrap_or_else(|| app.clone())
+        let env = desktop();
+        let display = env
+            .as_ref()
+            .map(|env| shisa_core::desktop::display_name(&app, env))
+            .unwrap_or_else(|| app.clone());
+        if unlock_all && action == shisa_core::dbus::POLKIT_LAUNCH {
+            match env.map(|env| env.language()) {
+                Some(shisa_core::i18n::Language::ZhCn) => {
+                    format!("{display}（同时解锁其他受保护应用）")
+                }
+                _ => format!("{display} (and unlock other protected apps)"),
+            }
+        } else {
+            display
+        }
     };
     let details: HashMap<&str, &str> =
         HashMap::from([("app", name.as_str()), ("app_id", app.as_str())]);
