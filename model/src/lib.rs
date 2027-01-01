@@ -9,6 +9,8 @@
 
 use stateright::*;
 
+pub mod grace_unlock;
+
 pub const USERS: usize = 2;
 pub const APPS: usize = 2;
 pub const PROCS: usize = 6;
@@ -525,14 +527,14 @@ fn subtree_alive(state: &State, root: usize) -> bool {
 
 /// Actions that only change launch state must leave process liveness and
 /// policy presence alone.
-fn liveness_and_presence_unchanged(before: &State, after: &State) -> Option<&'static str> {
+fn liveness_and_presence_unchanged(before: &State, after: &State) -> Result<(), &'static str> {
     if after.alive != before.alive
         || after.present != before.present
         || after.users_present != before.users_present
     {
-        return Some("an action changed process liveness or policy presence");
+        return Err("an action changed process liveness or policy presence");
     }
-    None
+    Ok(())
 }
 
 fn target_user(action: Action) -> Option<usize> {
@@ -751,7 +753,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
                     return Some("an unlock changed another app");
                 }
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
         }
         Action::Resolve { user, app, allow } => {
             let pending = before.pending.expect("resolve requires a pending request");
@@ -806,7 +810,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
                     return Some("a resolve changed another app");
                 }
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
             if after.pending.is_some() {
                 return Some("LK-5 resolve did not clear the pending request");
             }
@@ -827,7 +833,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
             if after.instances[user] != before.instances[user] {
                 return Some("IN-3 a global lock ended an instance");
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
         }
         Action::LockApp { user, app } => {
             if before.is_present(user, app)
@@ -863,7 +871,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
                     return Some("LK-3 an app lock changed another app");
                 }
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
         }
         Action::ScreenLock { user } => {
             if before.clears_on_lock(user) {
@@ -886,7 +896,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
             if after.instances[user] != before.instances[user] {
                 return Some("IN-3 a screen lock ended an instance");
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
         }
         Action::Hide { user, app } => {
             if after.window(user, app) {
@@ -911,7 +923,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
             if after.user_gen != before.user_gen || after.app_gen != before.app_gen {
                 return Some("LK-7 hide changed a generation");
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
         }
         Action::Unhide { user, app } => {
             let valid = before.is_present(user, app)
@@ -941,7 +955,9 @@ fn check(before: &State, action: Action, after: &State) -> Option<&'static str> 
             if after.user_gen != before.user_gen || after.app_gen != before.app_gen {
                 return Some("WA-3 unhide changed a generation");
             }
-            liveness_and_presence_unchanged(before, after)?;
+            if let Err(violation) = liveness_and_presence_unchanged(before, after) {
+                return Some(violation);
+            }
         }
         Action::SetApp { user, app, present } => {
             if after.present[user][app] != present {

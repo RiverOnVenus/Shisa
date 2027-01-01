@@ -1117,13 +1117,13 @@ impl State {
     }
 
     /// Raw ticket state for the refinement test in `model/`. Not part of the
-    /// daemon interface.
+    /// daemon interface. `None` as the expiry means `Grace::UntilLock`.
     #[cfg(feature = "model")]
-    pub fn model_ticket(&self, uid: u32, app: &str) -> Option<(Instant, bool)> {
+    pub fn model_ticket(&self, uid: u32, app: &str) -> Option<(Option<Instant>, bool)> {
         self.tickets
             .get(&uid)
             .and_then(|apps| apps.get(app))
-            .and_then(|ticket| ticket.expires.map(|expires| (expires, ticket.one_shot)))
+            .map(|ticket| (ticket.expires, ticket.one_shot))
     }
 
     /// Raw instance identities for the refinement test in `model/`. Not part
